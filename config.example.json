@@ -17,6 +17,13 @@
     "server": "matrix.org",
     "token": ""
   },
+  "twitter": {
+    "username": "",
+    "authToken": "",
+    "ct0": "",
+    "pollIntervalMs": 3000,
+    "groupOnly": true
+  },
   "server": {
     "host": "example.com",
     "port": 8383,

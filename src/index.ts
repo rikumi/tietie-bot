@@ -22,7 +22,13 @@ const commandMap = new Map<string, any>();
 const handleMessage = async (message: GenericMessage) => {
   // filter out messages mentioning other bots
   if (/@(\w+bot)\b/.test(message.text)) {
-    if (![config.telegram.username, config.discord.username, config.matrix.username].includes(RegExp.$1)) {
+    const botUsernames = [
+      config.telegram?.username,
+      config.discord?.username,
+      config.matrix?.username,
+      config.twitter?.username,
+    ].filter(Boolean);
+    if (!botUsernames.includes(RegExp.$1)) {
       clients.bridgeMessage({ ...message });
       return;
     }

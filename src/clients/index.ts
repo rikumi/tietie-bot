@@ -21,7 +21,7 @@ export class DefaultClientSet extends EventEmitter {
   public readonly clients = new Map<string, GenericClient>();
   private recentBridgedMessages = new Map<string, [string, string | undefined]>();
   private recentBridgedReactions = new Map<string, GenericMessageReaction[]>();
-  public static readonly CLIENT_NAMES = ['telegram', 'discord', 'discord-bot', 'matrix'] as const;
+  public static readonly CLIENT_NAMES = ['telegram', 'discord', 'discord-bot', 'matrix', 'twitter'] as const;
 
   public async start() {
     for (const clientName of DefaultClientSet.CLIENT_NAMES) {
