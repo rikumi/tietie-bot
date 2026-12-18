@@ -558,7 +558,7 @@ export interface XChatOutgoingMediaAttachment {
   mediaType: number;
   width: number;
   height: number;
-  /** Size of the plaintext file */
+  /** Size of the encrypted file as uploaded, which is what X's own SDK puts in this field */
   filesizeBytes: number;
   filename: string;
   plaintextSha256: Buffer;
