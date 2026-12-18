@@ -17,7 +17,9 @@ const githubWebhookHandler = async (req: IncomingMessage, res: ServerResponse) =
   const changelog = commits.map((commit: any) => commit.message.split('\n')[0]).join('\n');
 
   if (ref === `refs/heads/${currentBranch}` && !headCommit?.message?.includes('skip ci')) {
-    await notifyAllUpdateReceivers('tietie-bot 正在接收更新：', changelog);
+    await notifyAllUpdateReceivers('tietie-bot 正在接收更新：', changelog).catch((e) => {
+      console.warn('/github-webhook notifyAllUpdateReceivers failed:', e);
+    });
     unsafeUpdateBot();
   }
   res.writeHead(200);
