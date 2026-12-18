@@ -14,7 +14,7 @@ const TWITTER_UPLOAD_URL = 'https://upload.x.com/i/media/upload.json';
 const TWITTER_USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-const DEFAULT_POLL_INTERVAL_MS = 3000;
+const DEFAULT_POLL_INTERVAL_MS = 4000;
 const MAX_BACKOFF_MS = 60000;
 const MAX_DM_TEXT_LENGTH = 10000;
 const MEDIA_UPLOAD_CHUNK_SIZE = 2 * 1024 * 1024;
@@ -97,6 +97,7 @@ export interface TwitterConversation {
   conversation_id: string;
   type?: 'GROUP_DM' | 'ONE_TO_ONE' | string;
   name?: string;
+  sort_event_id?: string;
   participants?: Array<{ user_id: string }>;
 }
 
@@ -162,6 +163,14 @@ export interface TwitterReplyData {
   attachment?: TwitterMessageAttachment;
 }
 
+export interface TwitterMessageReactionItem {
+  id?: string;
+  time?: string;
+  sender_id: string;
+  reaction_key?: string;
+  emoji_reaction?: string;
+}
+
 export interface TwitterMessageData {
   id: string;
   time?: string;
@@ -173,6 +182,7 @@ export interface TwitterMessageData {
   };
   attachment?: TwitterMessageAttachment;
   reply_data?: TwitterReplyData;
+  message_reactions?: TwitterMessageReactionItem[];
 }
 
 export interface TwitterDMMessageEntry {
@@ -320,6 +330,8 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   private selfDisplayName = '';
 
   private cursor: string | undefined;
+  private initialized = false;
+  private reactionWriteUnsupported = false;
   private running = false;
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
   private abortController: AbortController | undefined;
@@ -327,8 +339,10 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
   private usersCache = new Map<string, TwitterUser>();
   private conversationsCache = new Map<string, TwitterConversation>();
+  private conversationSortEventIds = new Map<string, string>();
   private processedMessageIds = new Set<string>();
   private recentMessages = new Map<string, GenericMessage>();
+  private knownMessageReactions = new Map<string, Map<string, GenericMessageReaction>>();
   private mediaProxyMap = new Map<string, MediaProxyRecord>();
   private messageReactionStackMap = new Map<string, string[]>();
 
@@ -563,58 +577,49 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   }
 
   public async pollOnce(): Promise<void> {
-    if (!this.cursor) {
+    if (!this.initialized) {
       await this.initializeSession();
       return;
     }
 
-    const params = new URLSearchParams({
-      ...DM_COMMON_QUERY_PARAMS,
-      dm_users: 'false',
-      cursor: this.cursor,
-    });
+    const state = await this.fetchInboxState(false);
+    const updatedConversations = this.collectConversationsNeedingBackfill(state);
+    this.hydrateInboxState(state, true);
 
-    const data = await this.twitterRequestJson<{
-      user_events?: TwitterInboxState;
-      inbox_initial_state?: TwitterInboxState;
-    }>(`${TWITTER_API_BASE}/dm/user_updates.json?${params.toString()}`, {
-      method: 'GET',
-      signal: this.abortController?.signal,
-    });
-
-    if (data.inbox_initial_state) {
-      // Cursor expired and server returned a full snapshot; refresh state without replaying old messages.
-      this.hydrateInboxState(data.inbox_initial_state, false);
-      return;
-    }
-
-    if (data.user_events) {
-      this.hydrateInboxState(data.user_events, true);
+    for (const conversationId of updatedConversations) {
+      if (!this.running) break;
+      try {
+        const timeline = await this.fetchConversationTimeline(conversationId);
+        if (timeline) {
+          this.hydrateInboxState(timeline, true);
+        }
+      } catch (e: any) {
+        if (e?.name === 'AbortError') return;
+        console.warn(`[TwitterGroupClient] Failed to backfill conversation ${conversationId}:`, e?.message ?? e);
+      }
     }
   }
 
   private async initializeSession(): Promise<void> {
-    try {
-      const me = await this.twitterRequestJson<TwitterUser>(
-        `${TWITTER_API_BASE}/account/verify_credentials.json?skip_status=true`,
-        {
-          method: 'GET',
-          signal: this.abortController?.signal,
-        },
-      );
-      if (me?.id_str) {
-        this.selfUserId = me.id_str;
-        this.selfScreenName = me.screen_name ?? this.selfScreenName;
-        this.selfDisplayName = me.name ?? this.selfScreenName;
-        this.usersCache.set(me.id_str, me);
-      }
-    } catch (e) {
-      console.warn('[TwitterGroupClient] verify_credentials failed, will infer identity from inbox state:', e);
+    const state = await this.fetchInboxState(true);
+    this.hydrateInboxState(state, false);
+    this.initialized = true;
+
+    if (!this.selfUserId) {
+      this.inferSelfUserId(state);
     }
 
+    for (const conv of this.conversationsCache.values()) {
+      if (this.isGroupConversation(conv.conversation_id)) {
+        console.log(`[TwitterGroupClient] Group conversation: ${conv.conversation_id} (${conv.name || 'Unnamed Group'})`);
+      }
+    }
+  }
+
+  private async fetchInboxState(includeDmUsers: boolean): Promise<TwitterInboxState> {
     const params = new URLSearchParams({
       ...DM_COMMON_QUERY_PARAMS,
-      dm_users: 'true',
+      dm_users: includeDmUsers ? 'true' : 'false',
     });
 
     const data = await this.twitterRequestJson<{ inbox_initial_state?: TwitterInboxState }>(
@@ -629,17 +634,51 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       throw new Error('Twitter inbox_initial_state response did not contain inbox_initial_state');
     }
 
-    this.hydrateInboxState(data.inbox_initial_state, false);
+    return data.inbox_initial_state;
+  }
 
-    if (!this.selfUserId) {
-      this.inferSelfUserId(data.inbox_initial_state);
+  private async fetchConversationTimeline(conversationId: string): Promise<TwitterInboxState | undefined> {
+    const params = new URLSearchParams({
+      ...DM_COMMON_QUERY_PARAMS,
+      dm_users: 'false',
+    });
+
+    const data = await this.twitterRequestJson<{ conversation_timeline?: TwitterInboxState }>(
+      `${TWITTER_API_BASE}/dm/conversation/${encodeURIComponent(conversationId)}.json?${params.toString()}`,
+      {
+        method: 'GET',
+        signal: this.abortController?.signal,
+      },
+    );
+
+    return data.conversation_timeline;
+  }
+
+  private collectConversationsNeedingBackfill(state: TwitterInboxState): string[] {
+    if (!state.conversations) return [];
+    const entryIdsInSnapshot = new Set<string>();
+    for (const entry of state.entries ?? []) {
+      const id = entry.message?.id || entry.message?.message_data?.id;
+      if (id) entryIdsInSnapshot.add(id);
     }
 
-    for (const conv of this.conversationsCache.values()) {
-      if (this.isGroupConversation(conv.conversation_id)) {
-        console.log(`[TwitterGroupClient] Group conversation: ${conv.conversation_id} (${conv.name || 'Unnamed Group'})`);
+    const toBackfill: string[] = [];
+    for (const [id, conv] of Object.entries(state.conversations)) {
+      const conversationId = conv.conversation_id || id;
+      const sortEventId = conv.sort_event_id;
+      if (!sortEventId) continue;
+
+      const prevSortEventId = this.conversationSortEventIds.get(conversationId);
+      if (
+        prevSortEventId !== sortEventId &&
+        this.shouldHandleConversation(conversationId, conv) &&
+        !this.processedMessageIds.has(sortEventId) &&
+        !entryIdsInSnapshot.has(sortEventId)
+      ) {
+        toBackfill.push(conversationId);
       }
     }
+    return toBackfill;
   }
 
   private inferSelfUserId(state: TwitterInboxState): void {
@@ -689,7 +728,15 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     }
     if (state.conversations) {
       for (const [id, conv] of Object.entries(state.conversations)) {
-        this.conversationsCache.set(id, { ...this.conversationsCache.get(id), ...conv, conversation_id: conv.conversation_id || id });
+        const conversationId = conv.conversation_id || id;
+        this.conversationsCache.set(conversationId, {
+          ...this.conversationsCache.get(conversationId),
+          ...conv,
+          conversation_id: conversationId,
+        });
+        if (conv.sort_event_id) {
+          this.conversationSortEventIds.set(conversationId, conv.sort_event_id);
+        }
       }
     }
 
@@ -712,7 +759,15 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
   private handleIncomingMessageEntry(entry: TwitterDMMessageEntry, emitEvent: boolean): void {
     const messageId = entry.id || entry.message_data?.id;
-    if (!messageId || this.processedMessageIds.has(messageId)) {
+    if (!messageId) {
+      return;
+    }
+
+    if (entry.message_data?.message_reactions !== undefined) {
+      this.syncMessageReactionsSnapshot(entry.conversation_id, messageId, entry.message_data.message_reactions, emitEvent);
+    }
+
+    if (this.processedMessageIds.has(messageId)) {
       return;
     }
     this.markMessageProcessed(messageId);
@@ -726,6 +781,55 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     if (!genericMessage.text && !genericMessage.media) return;
 
     this.emit('message', genericMessage);
+  }
+
+  private syncMessageReactionsSnapshot(
+    conversationId: string,
+    messageId: string,
+    reactions: TwitterMessageReactionItem[],
+    emitEvents: boolean,
+  ): void {
+    if (!this.shouldHandleConversation(conversationId)) return;
+
+    const nextMap = new Map<string, GenericMessageReaction>();
+    for (const item of reactions) {
+      if (item.sender_id === this.selfUserId) continue;
+      const emoji = resolveReactionEmoji(item.reaction_key, item.emoji_reaction);
+      if (!emoji) continue;
+      const user = this.usersCache.get(item.sender_id);
+      const key = `${item.sender_id}|${emoji}`;
+      nextMap.set(key, {
+        clientName: 'twitter',
+        chatId: conversationId,
+        messageId,
+        reaction: emoji,
+        isRetracted: false,
+        userId: item.sender_id,
+        userDisplayName: user?.name || user?.screen_name || item.sender_id,
+      });
+    }
+
+    const prevMap = this.knownMessageReactions.get(messageId);
+    this.knownMessageReactions.set(messageId, nextMap);
+    if (this.knownMessageReactions.size > MAX_RECENT_MESSAGES) {
+      const oldestKey = this.knownMessageReactions.keys().next().value;
+      if (oldestKey) this.knownMessageReactions.delete(oldestKey);
+    }
+
+    if (!emitEvents) return;
+
+    for (const [key, reaction] of nextMap.entries()) {
+      if (!prevMap?.has(key)) {
+        this.emit('reaction', reaction);
+      }
+    }
+    if (prevMap) {
+      for (const [key, prevReaction] of prevMap.entries()) {
+        if (!nextMap.has(key)) {
+          this.emit('reaction', { ...prevReaction, isRetracted: true });
+        }
+      }
+    }
   }
 
   private handleIncomingReactionEntry(entry: TwitterDMReactionEntry, isRetracted: boolean): void {
@@ -1006,8 +1110,11 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     dmId: string,
     emoji: string,
   ): Promise<void> {
+    if (this.reactionWriteUnsupported) return;
+
     const body = new URLSearchParams({
       conversation_id: conversationId,
+      id: dmId,
       dm_id: dmId,
       reaction_key: 'emoji',
       emoji_reaction: emoji,
@@ -1023,22 +1130,27 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
     if (!res.ok) {
       const errorText = await res.text().catch(() => '');
+      if (res.status === 401 || res.status === 404) {
+        this.reactionWriteUnsupported = true;
+        console.warn(`[TwitterGroupClient] Reaction write endpoint unavailable (HTTP ${res.status}), disabling outgoing reactions: ${errorText}`);
+        return;
+      }
       throw new Error(`Twitter DM reaction ${action} failed (HTTP ${res.status}): ${errorText}`);
     }
   }
 
-  private shouldHandleConversation(conversationId: string): boolean {
+  private shouldHandleConversation(conversationId: string, convOverride?: TwitterConversation): boolean {
     const twitterConfig = this.getConfig();
     if (twitterConfig.conversationIds && twitterConfig.conversationIds.length > 0) {
       return twitterConfig.conversationIds.includes(conversationId);
     }
     const groupOnly = twitterConfig.groupOnly !== false;
     if (!groupOnly) return true;
-    return this.isGroupConversation(conversationId);
+    return this.isGroupConversation(conversationId, convOverride);
   }
 
-  private isGroupConversation(conversationId: string): boolean {
-    const conv = this.conversationsCache.get(conversationId);
+  private isGroupConversation(conversationId: string, convOverride?: TwitterConversation): boolean {
+    const conv = convOverride ?? this.conversationsCache.get(conversationId);
     if (conv?.type) {
       return conv.type === 'GROUP_DM';
     }
