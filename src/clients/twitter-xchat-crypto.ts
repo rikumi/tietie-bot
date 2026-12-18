@@ -710,6 +710,52 @@ export const decodePlaintextMessageContents = (
   };
 };
 
+export interface XChatReactionContents {
+  /** Sequence id (not message id) of the message the reaction is on */
+  targetSequenceId: string;
+  emoji: string;
+  isRemoval: boolean;
+}
+
+/**
+ * Decode decrypted contents that are a reaction rather than a message:
+ * MessageEntryHolder { 1: MessageEntryContents { 2: reaction_add | 3: reaction_remove } },
+ * each { 1: message_sequence_id, 2: emoji }. Returns undefined for anything else.
+ */
+export const decodeReactionContents = (buf: Buffer): XChatReactionContents | undefined => {
+  const { fields } = decodeThriftStruct(buf);
+  const union = fields[1] as ThriftStructMap | undefined;
+  if (!union || typeof union !== 'object' || Buffer.isBuffer(union)) return undefined;
+  for (const [unionField, isRemoval] of [[2, false], [3, true]] as const) {
+    const reaction = union[unionField] as ThriftStructMap | undefined;
+    if (!reaction || typeof reaction !== 'object' || Buffer.isBuffer(reaction)) continue;
+    const targetSequenceId = thriftStr(reaction[1]);
+    const emoji = thriftStr(reaction[2]);
+    if (targetSequenceId && emoji) return { targetSequenceId, emoji, isRemoval };
+  }
+  return undefined;
+};
+
+/** Serialize the contents of a reaction (or of its removal) on the message with the given sequence id */
+export const encodeReactionContents = (reaction: XChatReactionContents): Buffer => {
+  const w = new ThriftWriter();
+  w.writeStructField(1, (union) => {
+    union.writeStructField(reaction.isRemoval ? 3 : 2, (fields) => {
+      fields.writeStringField(1, reaction.targetSequenceId);
+      fields.writeStringField(2, reaction.emoji);
+    });
+  });
+  w.writeStop();
+  return w.toBuffer();
+};
+
+/**
+ * Add the variation selector that makes an emoji fully qualified, which is the form X uses:
+ * Telegram reports some reactions without it (U+2764 for the red heart, not U+2764 U+FE0F).
+ */
+export const fullyQualifyEmoji = (emoji: string): string =>
+  emoji.replace(/(?![\x00-\x7f])(?!\p{Emoji_Presentation})\p{Emoji}(?![\uFE0F\p{Emoji_Modifier}])/gu, '$&\uFE0F');
+
 /**
  * The id an attachment's key is derived from: its own attachment_id when set, otherwise the
  * message id for the first attachment and `{message_id}#{index}` for later ones.
@@ -833,11 +879,13 @@ export const encodeMessageCreateEvent = (params: {
   conversationKeyVersion: string;
   frankingTag?: Buffer;
   encryptedNonce?: Buffer;
+  /** should_notify; true unless stated otherwise */
+  shouldNotify?: boolean;
 }): string => {
   const w = new ThriftWriter();
   w.writeBinaryField(100, params.encryptedContents);
   w.writeStringField(101, params.conversationKeyVersion);
-  w.writeBoolField(102, true);
+  w.writeBoolField(102, params.shouldNotify ?? true);
   w.writeBoolField(105, false);
   w.writeI32Field(106, 1);
   if (params.frankingTag && params.encryptedNonce) {

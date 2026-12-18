@@ -9,6 +9,7 @@ import {
   GenericMedia,
   GenericMediaThumbnail,
   GenericMessage,
+  GenericMessageReaction,
   MessageToEdit,
   MessageToSend,
 } from './base';
@@ -16,6 +17,7 @@ import { applyMessageBridgingPrefix, prependMessageBridgingPrefix } from '.';
 import {
   buildFrankingData,
   decodePlaintextMessageContents,
+  decodeReactionContents,
   decodeThriftStruct,
   decryptSecretStream,
   decryptWithSecretBox,
@@ -23,8 +25,10 @@ import {
   deriveMessageKey,
   encodeMessageCreateEvent,
   encodePlaintextMessageContents,
+  encodeReactionContents,
   encryptSecretStream,
   encryptWithSecretBox,
+  fullyQualifyEmoji,
   importP256PrivateKey,
   resolveAttachmentId,
   signAndEncodeMessageEventSignature,
@@ -64,6 +68,7 @@ const DEFAULT_POLL_INTERVAL_MS = 5500;
 const MAX_BACKOFF_MS = 60000;
 const MAX_RATE_LIMIT_WAIT_MS = 16 * 60 * 1000;
 const MAX_PROCESSED_EVENTS = 5000;
+const MAX_TRACKED_MESSAGES = 5000;
 const DEFAULT_MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const DEFAULT_MEDIA_CACHE_TTL_HOURS = 72;
 const MEDIA_CACHE_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
@@ -229,6 +234,11 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   private usersCache = new Map<string, XChatUserInfo>();
   private conversations = new Map<string, XChatConversationState>();
   private processedEventIds = new Set<string>();
+  // Reactions name their target by sequence id, the bridge knows messages by message id
+  private sequenceIdByMessageId = new Map<string, string>();
+  private messageIdBySequenceId = new Map<string, string>();
+  // Who asked for each reaction this account has put on a message, keyed by `${sequenceId}|${emoji}`
+  private outgoingReactionUsers = new Map<string, Set<string>>();
   private warnedMissingKeyConversations = new Set<string>();
 
   public constructor(options: TwitterClientOptions = {}) {
@@ -319,7 +329,6 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       applyMessageBridgingPrefix(message);
     }
 
-    const conv = this.conversations.get(message.chatId);
     const keyEntry = this.getLatestConversationKey(message.chatId);
     if (!keyEntry) {
       throw new Error(`No decrypted conversation key (cKey) available for XChat conversation ${message.chatId}`);
@@ -364,23 +373,118 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     }
 
     const plaintextBuf = encodePlaintextMessageContents(text, attachments);
-    const encryptedContents = encryptWithSecretBox(plaintextBuf, msgKey);
-    // The franking tag below covers messages without media only; messages with media go out
+    // The franking tag covers messages without media only; messages with media go out
     // without franking data, as the reference clients (chat-xdk, mautrix-twitter) send theirs.
-    const franking =
-      attachments.length === 0 ? buildFrankingData(plaintextBuf, keyEntry.key, messageId, message.chatId) : undefined;
+    const { decodedReturned, resData } = await this.sendEncryptedContents({
+      chatId: message.chatId,
+      messageId,
+      plaintextBuf,
+      keyEntry,
+      withFranking: attachments.length === 0,
+      shouldNotify: true,
+      extraVariables: message.platformMessageExtra,
+    });
+    const returnedId = decodedReturned?.messageId || messageId;
+
+    return {
+      ...message,
+      clientName: 'twitter',
+      text,
+      chatId: message.chatId,
+      messageId: returnedId,
+      userId: this.selfUserId,
+      userHandle: this.selfScreenName || this.selfUserId,
+      userDisplayName: this.selfDisplayName || this.selfScreenName || config.generalName,
+      userLink: this.selfScreenName ? `https://x.com/${this.selfScreenName}` : undefined,
+      unixDate: Math.floor((decodedReturned?.timestampMs ?? Date.now()) / 1000),
+      platformMessage: decodedReturned ?? resData,
+    };
+  }
+
+  public async editMessage(_message: MessageToEdit): Promise<void> {
+    // Plain-text v1 does not edit XChat messages.
+  }
+
+  /**
+   * Put a reaction on a message, or take it off again. Every bridged user reacts through this one
+   * account, so a reaction is added when the first of them asks for it and removed when the last
+   * one retracts it. Never throws: the bridge does not await reactions.
+   */
+  public async applyReaction(reaction: GenericMessageReaction): Promise<void> {
+    // A message with several images was bridged as `${id}#1`, `${id}#2`, ... of one X message
+    const targetSequenceId = this.sequenceIdByMessageId.get(reaction.messageId.replace(/#\d+$/, ''));
+    const keyEntry = this.getLatestConversationKey(reaction.chatId);
+    if (!targetSequenceId || !keyEntry) return;
+
+    const emoji = fullyQualifyEmoji(reaction.reaction);
+    const isRemoval = Boolean(reaction.isRetracted);
+    const user = reaction.userId ?? '';
+    const usersKey = `${targetSequenceId}|${emoji}`;
+    const users = this.outgoingReactionUsers.get(usersKey) ?? new Set<string>();
+    const held = users.has(user);
+    const setHeld = (hold: boolean) => {
+      if (hold) users.add(user);
+      else users.delete(user);
+      if (users.size > 0) this.outgoingReactionUsers.set(usersKey, users);
+      else this.outgoingReactionUsers.delete(usersKey);
+    };
+
+    const othersHoldIt = users.size - (held ? 1 : 0) > 0;
+    setHeld(!isRemoval);
+    // Nothing changes on X when this user repeats themself or someone else still holds the reaction
+    if (held === !isRemoval || othersHoldIt) return;
+
+    try {
+      await this.sendEncryptedContents({
+        chatId: reaction.chatId,
+        messageId: crypto.randomUUID(),
+        plaintextBuf: encodeReactionContents({ targetSequenceId, emoji, isRemoval }),
+        keyEntry,
+        withFranking: false,
+        // X's own clients notify about a new reaction in one-to-one chats only, and never about a removal
+        shouldNotify: !isRemoval && !this.conversations.get(reaction.chatId)?.isGroup,
+      });
+    } catch (e: any) {
+      // X did not take the change, so this user's reaction is back to what it was
+      setHeld(held);
+      console.warn('[TwitterGroupClient] Failed to send reaction:', e?.message ?? e);
+    }
+  }
+
+  /** Encrypt, sign and send one MessageCreateEvent: the shared tail of messages and reactions */
+  private async sendEncryptedContents(params: {
+    chatId: string;
+    messageId: string;
+    plaintextBuf: Buffer;
+    keyEntry: ConversationKeyEntry;
+    withFranking: boolean;
+    shouldNotify: boolean;
+    extraVariables?: Record<string, unknown>;
+  }): Promise<{ decodedReturned: DecodedXChatEvent | null; resData: unknown }> {
+    const { chatId, messageId, plaintextBuf, keyEntry } = params;
+    if (!this.signingPrivateKey || !this.publicKeyVersion) {
+      throw new Error('TwitterGroupClient requires signingPrivateKey and publicKeyVersion to send XChat messages');
+    }
+    if (!this.selfUserId) {
+      throw new Error('TwitterGroupClient selfUserId is not resolved');
+    }
+
+    const msgKey = deriveMessageKey(keyEntry.key, this.selfUserId, messageId);
+    const encryptedContents = encryptWithSecretBox(plaintextBuf, msgKey);
+    const franking = params.withFranking ? buildFrankingData(plaintextBuf, keyEntry.key, messageId, chatId) : undefined;
 
     const encodedCreateEvent = encodeMessageCreateEvent({
       encryptedContents,
       conversationKeyVersion: keyEntry.version,
       frankingTag: franking?.frankingTag,
       encryptedNonce: franking?.encryptedNonce,
+      shouldNotify: params.shouldNotify,
     });
 
     const encodedSignature = await signAndEncodeMessageEventSignature({
       messageId,
       senderUserId: this.selfUserId,
-      conversationId: message.chatId,
+      conversationId: chatId,
       conversationKeyVersion: keyEntry.version,
       encryptedContents,
       publicKeyVersion: this.publicKeyVersion,
@@ -388,12 +492,12 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     });
 
     const variables = {
-      conversation_id: message.chatId,
+      conversation_id: chatId,
       message_id: messageId,
-      conversation_token: conv?.conversationToken,
+      conversation_token: this.conversations.get(chatId)?.conversationToken,
       encoded_message_create_event: encodedCreateEvent,
       encoded_message_event_signature: encodedSignature,
-      ...(message.platformMessageExtra ?? {}),
+      ...(params.extraVariables ?? {}),
     };
 
     const resData = await this.xchatRequestJson<{
@@ -416,26 +520,23 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     const encodedReturned = resData.data?.xchat_send_create_message_event?.encoded_message_event;
     const decodedReturned = encodedReturned ? decodeXChatEncodedEvent(encodedReturned) : null;
     const returnedId = decodedReturned?.messageId || messageId;
-    if (decodedReturned?.sequenceId) this.markEventProcessed(decodedReturned.sequenceId);
+    if (decodedReturned?.sequenceId) {
+      this.markEventProcessed(decodedReturned.sequenceId);
+      this.trackMessageSequence(returnedId, decodedReturned.sequenceId);
+    }
     this.markEventProcessed(returnedId);
-
-    return {
-      ...message,
-      clientName: 'twitter',
-      text,
-      chatId: message.chatId,
-      messageId: returnedId,
-      userId: this.selfUserId,
-      userHandle: this.selfScreenName || this.selfUserId,
-      userDisplayName: this.selfDisplayName || this.selfScreenName || config.generalName,
-      userLink: this.selfScreenName ? `https://x.com/${this.selfScreenName}` : undefined,
-      unixDate: Math.floor((decodedReturned?.timestampMs ?? Date.now()) / 1000),
-      platformMessage: decodedReturned ?? resData,
-    };
+    return { decodedReturned, resData };
   }
 
-  public async editMessage(_message: MessageToEdit): Promise<void> {
-    // Plain-text v1 does not edit XChat messages.
+  private trackMessageSequence(messageId: string, sequenceId: string): void {
+    if (!messageId || !sequenceId || messageId === sequenceId) return;
+    this.sequenceIdByMessageId.set(messageId, sequenceId);
+    this.messageIdBySequenceId.set(sequenceId, messageId);
+    if (this.sequenceIdByMessageId.size > MAX_TRACKED_MESSAGES) {
+      const [oldestMessageId, oldestSequenceId] = this.sequenceIdByMessageId.entries().next().value!;
+      this.sequenceIdByMessageId.delete(oldestMessageId);
+      this.messageIdBySequenceId.delete(oldestSequenceId);
+    }
   }
 
   /** Serves decrypted XChat media from the local cache for src/server/routes/twitter-file.ts */
@@ -661,6 +762,10 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     ev: DecodedXChatEvent,
     emitEvents: boolean,
   ): Promise<void> {
+    // Learned from every event, this account's own messages coming back included: a reaction
+    // can only be bridged for a message whose two ids are both known.
+    this.trackMessageSequence(ev.messageId, ev.sequenceId);
+
     const dedupeKey = ev.sequenceId || ev.messageId;
     if (!dedupeKey || this.processedEventIds.has(dedupeKey) || this.processedEventIds.has(ev.messageId)) {
       return;
@@ -700,6 +805,24 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       console.warn(
         `[TwitterGroupClient] Failed to decrypt incoming message (contents encryption v${mc.contentsEncryptionVersion})`,
       );
+      return;
+    }
+
+    const reaction = decodeReactionContents(decrypted);
+    if (reaction) {
+      const targetMessageId = this.messageIdBySequenceId.get(reaction.targetSequenceId);
+      // A reaction on a message from before this process started cannot be placed
+      if (!targetMessageId) return;
+      const reactor = this.usersCache.get(ev.senderId);
+      this.emit('reaction', {
+        clientName: 'twitter',
+        chatId: conv.conversationId,
+        messageId: targetMessageId,
+        reaction: reaction.emoji,
+        isRetracted: reaction.isRemoval || undefined,
+        userId: ev.senderId,
+        userDisplayName: reactor?.name || reactor?.screenName || ev.senderId,
+      } satisfies GenericMessageReaction);
       return;
     }
 

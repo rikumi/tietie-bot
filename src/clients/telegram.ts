@@ -28,6 +28,16 @@ export const fileIdToUrl = async (fileId: string, fileUniqueId: string | null, m
   return `${serverRoot}/f/${fileId}.${extension}${gzipped ? '.gz' : ''}`;
 };
 
+/**
+ * The reaction Telegram accepts for an emoji from another platform. Telegram lists some of its
+ * reactions without the variation selector other platforms send (U+2764 for the red heart, not
+ * U+2764 U+FE0F); anything it does not offer becomes 👀.
+ */
+export const toTelegramReactionEmoji = (emoji: string): TelegramEmoji => {
+  const candidates = [emoji, emoji.replace(/\uFE0F/g, '')];
+  return (candidates.find(candidate => TELEGRAM_EMOJI.includes(candidate)) ?? '👀') as TelegramEmoji;
+};
+
 export const userIdToAvatarUrl = (userId: number) => {
   return `${serverRoot}/tavatar/${userId}`;
 };
@@ -176,7 +186,7 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
 
     await this.bot.telegram.setMessageReaction(chatId, Number(messageId), [{
       type: 'emoji',
-      emoji: TELEGRAM_EMOJI.includes(emoji) ? emoji as TelegramEmoji : '👀',
+      emoji: toTelegramReactionEmoji(emoji),
     }]);
   }
 
@@ -195,7 +205,7 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
 
     await this.bot.telegram.setMessageReaction(chatId, Number(messageId), newLastEmoji ? [{
       type: 'emoji',
-      emoji: TELEGRAM_EMOJI.includes(newLastEmoji) ? newLastEmoji as TelegramEmoji : '👀',
+      emoji: toTelegramReactionEmoji(newLastEmoji),
     }] : []);
   }
 
