@@ -240,13 +240,10 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     this.scheduleNextPoll(twitterConfig.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
 
     const groups = Array.from(this.conversations.values()).filter((c) => c.isGroup);
+    const unlockedCount = groups.filter((g) => Boolean(g.latestKeyVersion)).length;
     console.log(
-      `[TwitterGroupClient] Started XChat client as @${this.selfScreenName || this.selfUserId} (${groups.length} group conversations discovered)`,
+      `[TwitterGroupClient] Started XChat client (${groups.length} group(s) discovered, ${unlockedCount} unlocked)`,
     );
-    for (const g of groups) {
-      const unlocked = g.latestKeyVersion ? `unlocked v${g.latestKeyVersion}` : 'locked (missing identityPrivateKey / cKey)';
-      console.log(`[TwitterGroupClient] Group: ${g.conversationId} (${g.name || 'Unnamed Group'}) [${unlocked}]`);
-    }
   }
 
   public async stop(): Promise<void> {
@@ -404,10 +401,14 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       JSON.stringify(variables),
     )}&features=${encodeURIComponent(JSON.stringify(features))}`;
 
-    const data = await this.xchatRequestJson<{ data?: { get_initial_chat_page?: any }; errors?: any[] }>(url, {
-      method: 'GET',
-      signal: this.abortController?.signal,
-    });
+    const data = await this.xchatRequestJson<{ data?: { get_initial_chat_page?: any }; errors?: any[] }>(
+      url,
+      {
+        method: 'GET',
+        signal: this.abortController?.signal,
+      },
+      true,
+    );
 
     if (data.errors?.length && !data.data?.get_initial_chat_page) {
       throw new Error(`GetInitialXChatPageQuery failed: ${JSON.stringify(data.errors)}`);
@@ -429,6 +430,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
     // Incremental response: XChatGetMessageEventsPageResponse -> page.encoded_message_events
     if (Array.isArray(page.encoded_message_events) && page.encoded_message_events.length > 0) {
+      console.log(`[TwitterGroupClient] Delta poll received ${page.encoded_message_events.length} event(s)`);
       const decodedEvents = (page.encoded_message_events as unknown[])
         .filter((ev): ev is string => typeof ev === 'string')
         .map(decodeXChatEncodedEvent)
@@ -566,7 +568,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
         conv.latestKeyVersion = kc.keyVersion;
       }
     } catch (e: any) {
-      console.warn(`[TwitterGroupClient] Failed to unwrap cKey v${kc.keyVersion} for ${conv.conversationId}:`, e?.message ?? e);
+      console.warn('[TwitterGroupClient] Failed to unwrap conversation key:', e?.message ?? e);
     }
   }
 
@@ -594,7 +596,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       if (!this.warnedMissingKeyConversations.has(conv.conversationId)) {
         this.warnedMissingKeyConversations.add(conv.conversationId);
         console.warn(
-          `[TwitterGroupClient] Received encrypted message in ${conv.conversationId} (cKey v${mc.conversationKeyVersion}), but no decryption key is configured. Please set twitter.identityPrivateKey (or twitter.conversationKeys) in config.json.`,
+          '[TwitterGroupClient] Received encrypted message but no decryption key is configured. Please set twitter.identityPrivateKey (or twitter.conversationKeys) in config.json.',
         );
       }
       return;
@@ -603,7 +605,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     const msgKey = deriveMessageKey(cKey, ev.senderId, ev.messageId);
     const decrypted = decryptWithSecretBox(mc.encryptedContents, msgKey);
     if (!decrypted) {
-      console.warn(`[TwitterGroupClient] Failed to decrypt message ${ev.messageId} in ${conv.conversationId}`);
+      console.warn('[TwitterGroupClient] Failed to decrypt incoming message');
       return;
     }
 
@@ -750,10 +752,12 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     const timeUntilReset = this.rateLimitResetMs - Date.now();
     if (timeUntilReset <= 0) return baseInterval;
 
-    // Reserve 10 requests as buffer for sending messages or concurrent web sessions
+    // Reserve 10 requests as buffer for concurrent web sessions
     const usableRemaining = this.rateLimitRemaining - 10;
     if (usableRemaining <= 0) {
-      return Math.min(timeUntilReset + 1000, MAX_RATE_LIMIT_WAIT_MS);
+      const waitMs = Math.min(timeUntilReset + 1000, MAX_RATE_LIMIT_WAIT_MS);
+      console.warn(`[TwitterGroupClient] Poll rate-limit buffer reached (remaining=${this.rateLimitRemaining}), pausing ${waitMs}ms until reset`);
+      return waitMs;
     }
     const pacedInterval = Math.ceil(timeUntilReset / usableRemaining) + 250;
     return Math.max(baseInterval, Math.min(pacedInterval, 60000));
@@ -775,7 +779,11 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     };
   }
 
-  private async xchatRequestJson<T>(url: string, init: UndiciRequestInit = {}): Promise<T> {
+  private async xchatRequestJson<T>(
+    url: string,
+    init: UndiciRequestInit = {},
+    trackPollRateLimit = false,
+  ): Promise<T> {
     const extraHeaders = (init.headers as Record<string, string> | undefined) ?? {};
     const res = await this.fetchImpl(url, {
       ...init,
@@ -784,20 +792,22 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     });
 
     this.syncCsrfTokenFromResponse(res);
-    this.syncRateLimitFromResponse(res);
+    if (trackPollRateLimit) {
+      this.syncRateLimitFromResponse(res);
+    }
 
+    const endpointLabel = url.split('?')[0];
     if (res.status === 429) {
       const resetHeader = res.headers.get('x-rate-limit-reset');
       const retryAfterMs = resetHeader ? Math.max(5000, Number(resetHeader) * 1000 - Date.now() + 1500) : 60000;
-      const err: any = new Error(`XChat API rate limited (429) on ${url}`);
+      const err: any = new Error(`XChat API rate limited (429) on ${endpointLabel}`);
       err.status = 429;
       err.retryAfterMs = retryAfterMs;
       throw err;
     }
 
     if (!res.ok) {
-      const bodyText = await res.text().catch(() => '');
-      const err: any = new Error(`XChat API request failed (HTTP ${res.status}) on ${url}: ${bodyText.slice(0, 300)}`);
+      const err: any = new Error(`XChat API request failed (HTTP ${res.status}) on ${endpointLabel}`);
       err.status = res.status;
       throw err;
     }
