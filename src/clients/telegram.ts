@@ -271,6 +271,7 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
       height: Math.round(thumbnail.height * MEDIA_SCALING),
       size: thumbnail.file_size,
       mimeType: 'image/jpeg',
+      fetchData: () => this.downloadFile(thumbnail.file_id),
     };
     if (thumbnail) {
       thumbnailResult!.url = await fileIdToUrl(thumbnail.file_id, thumbnail.file_unique_id, thumbnailResult!.mimeType);
@@ -283,6 +284,7 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
       // Special processing of TGS (Lottie) animated stickers
       const url = await fileIdToTGSPreviewUrl(fileId, fileUniqueId!);
       prependMessageBridgingPrefix(result, `[${sticker.emoji ?? '🖼️'} TGS 贴纸] ${url} `);
+      result.stickerPreview = thumbnailResult;
     } else if (sticker) {
       // Static or WEBM stickers
       prependMessageBridgingPrefix(result, `[${sticker.emoji ?? '🖼️'} 贴纸] `);

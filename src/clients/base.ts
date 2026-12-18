@@ -15,6 +15,11 @@ export interface GenericMessage {
   entities?: GenericMessageEntity[];
   messageReplied?: GenericMessage;
   bridgingPrefix?: string;
+  /**
+   * Still image of a sticker that the message carries only as a link (an animated sticker),
+   * for targets that can show an image but not the sticker itself.
+   */
+  stickerPreview?: GenericMediaThumbnail;
 
   isServiceMessage?: boolean;
   messageIdReplied?: string;
@@ -46,6 +51,8 @@ export interface GenericMediaThumbnail {
   height?: number;
   size?: number;
   mimeType: string;
+  /** Reads the thumbnail from its source platform, like GenericMedia.fetchData */
+  fetchData?: () => Promise<Buffer>;
 }
 
 export interface GenericMessageEntity {
