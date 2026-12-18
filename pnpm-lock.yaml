@@ -13,7 +13,7 @@ importers:
         version: 0.1.3
       axios:
         specifier: ^1.4.0
-        version: 1.13.3
+        version: 1.13.3(debug@4.3.7(supports-color@7.2.0))
       cheerio:
         specifier: 1.0.0-rc.12
         version: 1.0.0-rc.12
@@ -25,37 +25,40 @@ importers:
         version: 2.5.3
       discord-user-bots:
         specifier: ^1.6.0
-        version: 1.6.0(encoding@0.1.13)
+        version: 1.6.0(encoding@0.1.13)(supports-color@7.2.0)
       discord.js:
         specifier: ^14.25.1
         version: 14.25.1
+      libsodium-wrappers:
+        specifier: ^0.8.4
+        version: 0.8.4
       mathjs:
         specifier: ^13.0.1
         version: 13.2.3
       matrix-bot-sdk:
         specifier: ^0.7.1
-        version: 0.7.1
+        version: 0.7.1(supports-color@7.2.0)
       mime-types:
         specifier: ^2.1.35
         version: 2.1.35
       nodejieba:
         specifier: ^2.6.0
-        version: 2.6.0(encoding@0.1.13)
+        version: 2.6.0(encoding@0.1.13)(supports-color@7.2.0)
       pm2:
         specifier: ^5.2.2
-        version: 5.4.3
+        version: 5.4.3(supports-color@7.2.0)
       prettier:
         specifier: ^2.7.1
         version: 2.8.8
       sqlite-async:
         specifier: ^1.1.5
-        version: 1.2.2
+        version: 1.2.2(bluebird@3.7.2)(supports-color@7.2.0)
       sqlite3:
         specifier: ^5.1.2
-        version: 5.1.7
+        version: 5.1.7(bluebird@3.7.2)(supports-color@7.2.0)
       telegraf:
         specifier: ^4.16.3
-        version: 4.16.3(encoding@0.1.13)
+        version: 4.16.3(encoding@0.1.13)(supports-color@7.2.0)
     devDependencies:
       '@types/mime-types':
         specifier: ^2.1.4
@@ -1215,6 +1218,12 @@ packages:
   leac@0.6.0:
     resolution: {integrity: sha512-y+SqErxb8h7nE/fiEX07jsbuhrpO9lL8eca7/Y1nuWV2moNlXhyd59iDGcRf6moVyDMbmTNzL40SUyrFU/yDpg==}
 
+  libsodium-wrappers@0.8.4:
+    resolution: {integrity: sha512-mu8aAWucZjTB5O/BtGXtW4e1agy7uHxNYG7zPthmmD1jU43LCDmSWZLN4JhflbdPXj3yDO4lxM1O9hLDgIOXDw==}
+
+  libsodium@0.8.4:
+    resolution: {integrity: sha512-lMcYaRi0zcs7tarATsQUYC7rstliIXZuoq0c6zXSgNtSNtdvBgkSegjWhpMJAXzKX3SUSwIp7+zEsob+j3LuRw==}
+
   lodash.snakecase@4.1.1:
     resolution: {integrity: sha512-QZ1d4xoBHYUeuouhEq3lk3Uq7ldgyFXGBhg04+oRLnIz8o9T65Eh+8YdroUwn846zchkA9yDsDl5CVVaV2nqYw==}
 
@@ -2164,10 +2173,10 @@ snapshots:
   '@gar/promisify@1.1.3':
     optional: true
 
-  '@mapbox/node-pre-gyp@1.0.11(encoding@0.1.13)':
+  '@mapbox/node-pre-gyp@1.0.11(encoding@0.1.13)(supports-color@7.2.0)':
     dependencies:
       detect-libc: 2.1.2
-      https-proxy-agent: 5.0.1
+      https-proxy-agent: 5.0.1(supports-color@7.2.0)
       make-dir: 3.1.0
       node-fetch: 2.7.0(encoding@0.1.13)
       nopt: 5.0.0
@@ -2179,9 +2188,9 @@ snapshots:
       - encoding
       - supports-color
 
-  '@matrix-org/matrix-sdk-crypto-nodejs@0.1.0-beta.6':
+  '@matrix-org/matrix-sdk-crypto-nodejs@0.1.0-beta.6(supports-color@7.2.0)':
     dependencies:
-      https-proxy-agent: 5.0.1
+      https-proxy-agent: 5.0.1(supports-color@7.2.0)
       node-downloader-helper: 2.1.10
     transitivePeerDependencies:
       - supports-color
@@ -2198,19 +2207,19 @@ snapshots:
       rimraf: 3.0.2
     optional: true
 
-  '@pm2/agent@2.0.4':
+  '@pm2/agent@2.0.4(supports-color@7.2.0)':
     dependencies:
       async: 3.2.6
       chalk: 3.0.0
       dayjs: 1.8.36
-      debug: 4.3.7
+      debug: 4.3.7(supports-color@7.2.0)
       eventemitter2: 5.0.1
       fast-json-patch: 3.1.1
       fclone: 1.0.11
       nssocket: 0.6.0
-      pm2-axon: 4.0.1
-      pm2-axon-rpc: 0.7.1
-      proxy-agent: 6.3.1
+      pm2-axon: 4.0.1(supports-color@7.2.0)
+      pm2-axon-rpc: 0.7.1(supports-color@7.2.0)
+      proxy-agent: 6.3.1(supports-color@7.2.0)
       semver: 7.5.4
       ws: 7.5.10
     transitivePeerDependencies:
@@ -2218,12 +2227,12 @@ snapshots:
       - supports-color
       - utf-8-validate
 
-  '@pm2/io@6.0.1':
+  '@pm2/io@6.0.1(supports-color@7.2.0)':
     dependencies:
       async: 2.6.4
-      debug: 4.3.7
+      debug: 4.3.7(supports-color@7.2.0)
       eventemitter2: 6.4.9
-      require-in-the-middle: 5.2.0
+      require-in-the-middle: 5.2.0(supports-color@7.2.0)
       semver: 7.5.4
       shimmer: 1.2.1
       signal-exit: 3.0.7
@@ -2231,21 +2240,21 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@pm2/js-api@0.8.0':
+  '@pm2/js-api@0.8.0(supports-color@7.2.0)':
     dependencies:
       async: 2.6.4
-      debug: 4.3.7
+      debug: 4.3.7(supports-color@7.2.0)
       eventemitter2: 6.4.9
-      extrareqp2: 1.0.0(debug@4.3.7)
+      extrareqp2: 1.0.0(debug@4.3.7(supports-color@7.2.0))
       ws: 7.5.10
     transitivePeerDependencies:
       - bufferutil
       - supports-color
       - utf-8-validate
 
-  '@pm2/pm2-version-check@1.0.4':
+  '@pm2/pm2-version-check@1.0.4(supports-color@7.2.0)':
     dependencies:
-      debug: 4.4.3
+      debug: 4.4.3(supports-color@7.2.0)
     transitivePeerDependencies:
       - supports-color
 
@@ -2339,9 +2348,9 @@ snapshots:
       mime-types: 2.1.35
       negotiator: 0.6.3
 
-  agent-base@6.0.2:
+  agent-base@6.0.2(supports-color@7.2.0):
     dependencies:
-      debug: 4.4.3
+      debug: 4.4.3(supports-color@7.2.0)
     transitivePeerDependencies:
       - supports-color
 
@@ -2429,9 +2438,9 @@ snapshots:
 
   aws4@1.13.2: {}
 
-  axios@1.13.3:
+  axios@1.13.3(debug@4.3.7(supports-color@7.2.0)):
     dependencies:
-      follow-redirects: 1.15.11(debug@4.3.7)
+      follow-redirects: 1.15.11(debug@4.3.7(supports-color@7.2.0))
       form-data: 4.0.5
       proxy-from-env: 1.1.0
     transitivePeerDependencies:
@@ -2469,11 +2478,11 @@ snapshots:
 
   bodec@0.1.0: {}
 
-  body-parser@1.20.4:
+  body-parser@1.20.4(supports-color@7.2.0):
     dependencies:
       bytes: 3.1.2
       content-type: 1.0.5
-      debug: 2.6.9
+      debug: 2.6.9(supports-color@7.2.0)
       depd: 2.0.0
       destroy: 1.2.0
       http-errors: 2.0.1
@@ -2515,7 +2524,7 @@ snapshots:
 
   bytes@3.1.2: {}
 
-  cacache@15.3.0:
+  cacache@15.3.0(bluebird@3.7.2):
     dependencies:
       '@npmcli/fs': 1.1.1
       '@npmcli/move-file': 1.1.2
@@ -2530,7 +2539,7 @@ snapshots:
       minipass-pipeline: 1.2.4
       mkdirp: 1.0.4
       p-map: 4.0.0
-      promise-inflight: 1.0.1
+      promise-inflight: 1.0.1(bluebird@3.7.2)
       rimraf: 3.0.2
       ssri: 8.0.1
       tar: 6.2.1
@@ -2661,21 +2670,29 @@ snapshots:
 
   dayjs@1.8.36: {}
 
-  debug@2.6.9:
+  debug@2.6.9(supports-color@7.2.0):
     dependencies:
       ms: 2.0.0
+    optionalDependencies:
+      supports-color: 7.2.0
 
-  debug@3.2.7:
+  debug@3.2.7(supports-color@7.2.0):
     dependencies:
       ms: 2.1.3
+    optionalDependencies:
+      supports-color: 7.2.0
 
-  debug@4.3.7:
+  debug@4.3.7(supports-color@7.2.0):
     dependencies:
       ms: 2.1.3
+    optionalDependencies:
+      supports-color: 7.2.0
 
-  debug@4.4.3:
+  debug@4.4.3(supports-color@7.2.0):
     dependencies:
       ms: 2.1.3
+    optionalDependencies:
+      supports-color: 7.2.0
 
   decimal.js@10.6.0: {}
 
@@ -2707,11 +2724,11 @@ snapshots:
 
   discord-emoji@2.5.3: {}
 
-  discord-user-bots@1.6.0(encoding@0.1.13):
+  discord-user-bots@1.6.0(encoding@0.1.13)(supports-color@7.2.0):
     dependencies:
       '@faker-js/faker': 7.6.0
       form-data: 4.0.5
-      https-proxy-agent: 5.0.1
+      https-proxy-agent: 5.0.1(supports-color@7.2.0)
       node-fetch: 2.7.0(encoding@0.1.13)
       ws: 8.19.0
     transitivePeerDependencies:
@@ -2873,21 +2890,21 @@ snapshots:
 
   expand-template@2.0.3: {}
 
-  express@4.22.1:
+  express@4.22.1(supports-color@7.2.0):
     dependencies:
       accepts: 1.3.8
       array-flatten: 1.1.1
-      body-parser: 1.20.4
+      body-parser: 1.20.4(supports-color@7.2.0)
       content-disposition: 0.5.4
       content-type: 1.0.5
       cookie: 0.7.2
       cookie-signature: 1.0.7
-      debug: 2.6.9
+      debug: 2.6.9(supports-color@7.2.0)
       depd: 2.0.0
       encodeurl: 2.0.0
       escape-html: 1.0.3
       etag: 1.8.1
-      finalhandler: 1.3.2
+      finalhandler: 1.3.2(supports-color@7.2.0)
       fresh: 0.5.2
       http-errors: 2.0.1
       merge-descriptors: 1.0.3
@@ -2899,8 +2916,8 @@ snapshots:
       qs: 6.14.1
       range-parser: 1.2.1
       safe-buffer: 5.2.1
-      send: 0.19.2
-      serve-static: 1.16.3
+      send: 0.19.2(supports-color@7.2.0)
+      serve-static: 1.16.3(supports-color@7.2.0)
       setprototypeof: 1.2.0
       statuses: 2.0.2
       type-is: 1.6.18
@@ -2911,9 +2928,9 @@ snapshots:
 
   extend@3.0.2: {}
 
-  extrareqp2@1.0.0(debug@4.3.7):
+  extrareqp2@1.0.0(debug@4.3.7(supports-color@7.2.0)):
     dependencies:
-      follow-redirects: 1.15.11(debug@4.3.7)
+      follow-redirects: 1.15.11(debug@4.3.7(supports-color@7.2.0))
     transitivePeerDependencies:
       - debug
 
@@ -2933,9 +2950,9 @@ snapshots:
     dependencies:
       to-regex-range: 5.0.1
 
-  finalhandler@1.3.2:
+  finalhandler@1.3.2(supports-color@7.2.0):
     dependencies:
-      debug: 2.6.9
+      debug: 2.6.9(supports-color@7.2.0)
       encodeurl: 2.0.0
       escape-html: 1.0.3
       on-finished: 2.4.1
@@ -2945,9 +2962,9 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  follow-redirects@1.15.11(debug@4.3.7):
+  follow-redirects@1.15.11(debug@4.3.7(supports-color@7.2.0)):
     optionalDependencies:
-      debug: 4.3.7
+      debug: 4.3.7(supports-color@7.2.0)
 
   forever-agent@0.6.1: {}
 
@@ -3030,11 +3047,11 @@ snapshots:
     dependencies:
       resolve-pkg-maps: 1.0.0
 
-  get-uri@6.0.5:
+  get-uri@6.0.5(supports-color@7.2.0):
     dependencies:
       basic-ftp: 5.1.0
       data-uri-to-buffer: 6.0.2
-      debug: 4.4.3
+      debug: 4.4.3(supports-color@7.2.0)
     transitivePeerDependencies:
       - supports-color
 
@@ -3123,19 +3140,19 @@ snapshots:
       statuses: 2.0.2
       toidentifier: 1.0.1
 
-  http-proxy-agent@4.0.1:
+  http-proxy-agent@4.0.1(supports-color@7.2.0):
     dependencies:
       '@tootallnate/once': 1.1.2
-      agent-base: 6.0.2
-      debug: 4.4.3
+      agent-base: 6.0.2(supports-color@7.2.0)
+      debug: 4.4.3(supports-color@7.2.0)
     transitivePeerDependencies:
       - supports-color
     optional: true
 
-  http-proxy-agent@7.0.2:
+  http-proxy-agent@7.0.2(supports-color@7.2.0):
     dependencies:
       agent-base: 7.1.4
-      debug: 4.4.3
+      debug: 4.4.3(supports-color@7.2.0)
     transitivePeerDependencies:
       - supports-color
 
@@ -3145,17 +3162,17 @@ snapshots:
       jsprim: 1.4.2
       sshpk: 1.18.0
 
-  https-proxy-agent@5.0.1:
+  https-proxy-agent@5.0.1(supports-color@7.2.0):
     dependencies:
-      agent-base: 6.0.2
-      debug: 4.4.3
+      agent-base: 6.0.2(supports-color@7.2.0)
+      debug: 4.4.3(supports-color@7.2.0)
     transitivePeerDependencies:
       - supports-color
 
-  https-proxy-agent@7.0.6:
+  https-proxy-agent@7.0.6(supports-color@7.2.0):
     dependencies:
       agent-base: 7.1.4
-      debug: 4.4.3
+      debug: 4.4.3(supports-color@7.2.0)
     transitivePeerDependencies:
       - supports-color
 
@@ -3261,6 +3278,12 @@ snapshots:
 
   leac@0.6.0: {}
 
+  libsodium-wrappers@0.8.4:
+    dependencies:
+      libsodium: 0.8.4
+
+  libsodium@0.8.4: {}
+
   lodash.snakecase@4.1.1: {}
 
   lodash@4.17.23: {}
@@ -3287,13 +3310,13 @@ snapshots:
     dependencies:
       semver: 6.3.1
 
-  make-fetch-happen@9.1.0:
+  make-fetch-happen@9.1.0(bluebird@3.7.2)(supports-color@7.2.0):
     dependencies:
       agentkeepalive: 4.6.0
-      cacache: 15.3.0
+      cacache: 15.3.0(bluebird@3.7.2)
       http-cache-semantics: 4.2.0
-      http-proxy-agent: 4.0.1
-      https-proxy-agent: 5.0.1
+      http-proxy-agent: 4.0.1(supports-color@7.2.0)
+      https-proxy-agent: 5.0.1(supports-color@7.2.0)
       is-lambda: 1.0.1
       lru-cache: 6.0.0
       minipass: 3.3.6
@@ -3303,7 +3326,7 @@ snapshots:
       minipass-pipeline: 1.2.4
       negotiator: 0.6.4
       promise-retry: 2.0.1
-      socks-proxy-agent: 6.2.1
+      socks-proxy-agent: 6.2.1(supports-color@7.2.0)
       ssri: 8.0.1
     transitivePeerDependencies:
       - bluebird
@@ -3324,14 +3347,14 @@ snapshots:
       tiny-emitter: 2.1.0
       typed-function: 4.2.2
 
-  matrix-bot-sdk@0.7.1:
+  matrix-bot-sdk@0.7.1(supports-color@7.2.0):
     dependencies:
-      '@matrix-org/matrix-sdk-crypto-nodejs': 0.1.0-beta.6
+      '@matrix-org/matrix-sdk-crypto-nodejs': 0.1.0-beta.6(supports-color@7.2.0)
       '@types/express': 4.17.25
       another-json: 0.2.0
       async-lock: 1.4.1
       chalk: 4.1.2
-      express: 4.22.1
+      express: 4.22.1(supports-color@7.2.0)
       glob-to-regexp: 0.4.1
       hash.js: 1.1.7
       html-to-text: 9.0.5
@@ -3339,7 +3362,7 @@ snapshots:
       lowdb: 1.0.0
       lru-cache: 10.4.3
       mkdirp: 3.0.1
-      morgan: 1.10.1
+      morgan: 1.10.1(supports-color@7.2.0)
       postgres: 3.4.8
       request: 2.88.2
       request-promise: 4.2.6(request@2.88.2)
@@ -3419,10 +3442,10 @@ snapshots:
 
   module-details-from-path@1.0.4: {}
 
-  morgan@1.10.1:
+  morgan@1.10.1(supports-color@7.2.0):
     dependencies:
       basic-auth: 2.0.1
-      debug: 2.6.9
+      debug: 2.6.9(supports-color@7.2.0)
       depd: 2.0.0
       on-finished: 2.3.0
       on-headers: 1.1.0
@@ -3441,9 +3464,9 @@ snapshots:
 
   napi-build-utils@2.0.0: {}
 
-  needle@2.4.0:
+  needle@2.4.0(supports-color@7.2.0):
     dependencies:
-      debug: 3.2.7
+      debug: 3.2.7(supports-color@7.2.0)
       iconv-lite: 0.4.24
       sax: 1.4.4
     transitivePeerDependencies:
@@ -3472,12 +3495,12 @@ snapshots:
     optionalDependencies:
       encoding: 0.1.13
 
-  node-gyp@8.4.1:
+  node-gyp@8.4.1(bluebird@3.7.2)(supports-color@7.2.0):
     dependencies:
       env-paths: 2.2.1
       glob: 7.2.3
       graceful-fs: 4.2.11
-      make-fetch-happen: 9.1.0
+      make-fetch-happen: 9.1.0(bluebird@3.7.2)(supports-color@7.2.0)
       nopt: 5.0.0
       npmlog: 6.0.2
       rimraf: 3.0.2
@@ -3489,9 +3512,9 @@ snapshots:
       - supports-color
     optional: true
 
-  nodejieba@2.6.0(encoding@0.1.13):
+  nodejieba@2.6.0(encoding@0.1.13)(supports-color@7.2.0):
     dependencies:
-      '@mapbox/node-pre-gyp': 1.0.11(encoding@0.1.13)
+      '@mapbox/node-pre-gyp': 1.0.11(encoding@0.1.13)(supports-color@7.2.0)
       node-addon-api: 3.2.1
     transitivePeerDependencies:
       - encoding
@@ -3554,16 +3577,16 @@ snapshots:
 
   p-timeout@4.1.0: {}
 
-  pac-proxy-agent@7.2.0:
+  pac-proxy-agent@7.2.0(supports-color@7.2.0):
     dependencies:
       '@tootallnate/quickjs-emscripten': 0.23.0
       agent-base: 7.1.4
-      debug: 4.4.3
-      get-uri: 6.0.5
-      http-proxy-agent: 7.0.2
-      https-proxy-agent: 7.0.6
+      debug: 4.4.3(supports-color@7.2.0)
+      get-uri: 6.0.5(supports-color@7.2.0)
+      http-proxy-agent: 7.0.2(supports-color@7.2.0)
+      https-proxy-agent: 7.0.6(supports-color@7.2.0)
       pac-resolver: 7.0.1
-      socks-proxy-agent: 8.0.5
+      socks-proxy-agent: 8.0.5(supports-color@7.2.0)
     transitivePeerDependencies:
       - supports-color
 
@@ -3617,17 +3640,17 @@ snapshots:
 
   pify@3.0.0: {}
 
-  pm2-axon-rpc@0.7.1:
+  pm2-axon-rpc@0.7.1(supports-color@7.2.0):
     dependencies:
-      debug: 4.4.3
+      debug: 4.4.3(supports-color@7.2.0)
     transitivePeerDependencies:
       - supports-color
 
-  pm2-axon@4.0.1:
+  pm2-axon@4.0.1(supports-color@7.2.0):
     dependencies:
       amp: 0.3.1
       amp-message: 0.1.2
-      debug: 4.4.3
+      debug: 4.4.3(supports-color@7.2.0)
       escape-string-regexp: 4.0.0
     transitivePeerDependencies:
       - supports-color
@@ -3641,10 +3664,10 @@ snapshots:
     dependencies:
       charm: 0.1.2
 
-  pm2-sysmonit@1.2.8:
+  pm2-sysmonit@1.2.8(supports-color@7.2.0):
     dependencies:
       async: 3.2.6
-      debug: 4.4.3
+      debug: 4.4.3(supports-color@7.2.0)
       pidusage: 2.0.21
       systeminformation: 5.30.6
       tx2: 1.0.5
@@ -3652,12 +3675,12 @@ snapshots:
       - supports-color
     optional: true
 
-  pm2@5.4.3:
+  pm2@5.4.3(supports-color@7.2.0):
     dependencies:
-      '@pm2/agent': 2.0.4
-      '@pm2/io': 6.0.1
-      '@pm2/js-api': 0.8.0
-      '@pm2/pm2-version-check': 1.0.4
+      '@pm2/agent': 2.0.4(supports-color@7.2.0)
+      '@pm2/io': 6.0.1(supports-color@7.2.0)
+      '@pm2/js-api': 0.8.0(supports-color@7.2.0)
+      '@pm2/pm2-version-check': 1.0.4(supports-color@7.2.0)
       async: 3.2.6
       blessed: 0.1.81
       chalk: 3.0.0
@@ -3666,16 +3689,16 @@ snapshots:
       commander: 2.15.1
       croner: 4.1.97
       dayjs: 1.11.19
-      debug: 4.4.3
+      debug: 4.4.3(supports-color@7.2.0)
       enquirer: 2.3.6
       eventemitter2: 5.0.1
       fclone: 1.0.11
       js-yaml: 4.1.1
       mkdirp: 1.0.4
-      needle: 2.4.0
+      needle: 2.4.0(supports-color@7.2.0)
       pidusage: 3.0.2
-      pm2-axon: 4.0.1
-      pm2-axon-rpc: 0.7.1
+      pm2-axon: 4.0.1(supports-color@7.2.0)
+      pm2-axon-rpc: 0.7.1(supports-color@7.2.0)
       pm2-deploy: 1.0.2
       pm2-multimeter: 0.1.2
       promptly: 2.2.0
@@ -3684,7 +3707,7 @@ snapshots:
       sprintf-js: 1.1.2
       vizion: 2.2.1
     optionalDependencies:
-      pm2-sysmonit: 1.2.8
+      pm2-sysmonit: 1.2.8(supports-color@7.2.0)
     transitivePeerDependencies:
       - bufferutil
       - supports-color
@@ -3715,7 +3738,9 @@ snapshots:
 
   prettier@2.8.8: {}
 
-  promise-inflight@1.0.1:
+  promise-inflight@1.0.1(bluebird@3.7.2):
+    optionalDependencies:
+      bluebird: 3.7.2
     optional: true
 
   promise-retry@2.0.1:
@@ -3733,16 +3758,16 @@ snapshots:
       forwarded: 0.2.0
       ipaddr.js: 1.9.1
 
-  proxy-agent@6.3.1:
+  proxy-agent@6.3.1(supports-color@7.2.0):
     dependencies:
       agent-base: 7.1.4
-      debug: 4.4.3
-      http-proxy-agent: 7.0.2
-      https-proxy-agent: 7.0.6
+      debug: 4.4.3(supports-color@7.2.0)
+      http-proxy-agent: 7.0.2(supports-color@7.2.0)
+      https-proxy-agent: 7.0.6(supports-color@7.2.0)
       lru-cache: 7.18.3
-      pac-proxy-agent: 7.2.0
+      pac-proxy-agent: 7.2.0(supports-color@7.2.0)
       proxy-from-env: 1.1.0
-      socks-proxy-agent: 8.0.5
+      socks-proxy-agent: 8.0.5(supports-color@7.2.0)
     transitivePeerDependencies:
       - supports-color
 
@@ -3831,9 +3856,9 @@ snapshots:
       tunnel-agent: 0.6.0
       uuid: 3.4.0
 
-  require-in-the-middle@5.2.0:
+  require-in-the-middle@5.2.0(supports-color@7.2.0):
     dependencies:
-      debug: 4.4.3
+      debug: 4.4.3(supports-color@7.2.0)
       module-details-from-path: 1.0.4
       resolve: 1.22.11
     transitivePeerDependencies:
@@ -3893,9 +3918,9 @@ snapshots:
 
   semver@7.7.3: {}
 
-  send@0.19.2:
+  send@0.19.2(supports-color@7.2.0):
     dependencies:
-      debug: 2.6.9
+      debug: 2.6.9(supports-color@7.2.0)
       depd: 2.0.0
       destroy: 1.2.0
       encodeurl: 2.0.0
@@ -3911,12 +3936,12 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  serve-static@1.16.3:
+  serve-static@1.16.3(supports-color@7.2.0):
     dependencies:
       encodeurl: 2.0.0
       escape-html: 1.0.3
       parseurl: 1.3.3
-      send: 0.19.2
+      send: 0.19.2(supports-color@7.2.0)
     transitivePeerDependencies:
       - supports-color
 
@@ -3966,19 +3991,19 @@ snapshots:
 
   smart-buffer@4.2.0: {}
 
-  socks-proxy-agent@6.2.1:
+  socks-proxy-agent@6.2.1(supports-color@7.2.0):
     dependencies:
-      agent-base: 6.0.2
-      debug: 4.4.3
+      agent-base: 6.0.2(supports-color@7.2.0)
+      debug: 4.4.3(supports-color@7.2.0)
       socks: 2.8.7
     transitivePeerDependencies:
       - supports-color
     optional: true
 
-  socks-proxy-agent@8.0.5:
+  socks-proxy-agent@8.0.5(supports-color@7.2.0):
     dependencies:
       agent-base: 7.1.4
-      debug: 4.4.3
+      debug: 4.4.3(supports-color@7.2.0)
       socks: 2.8.7
     transitivePeerDependencies:
       - supports-color
@@ -3999,21 +4024,21 @@ snapshots:
 
   sprintf-js@1.1.2: {}
 
-  sqlite-async@1.2.2:
+  sqlite-async@1.2.2(bluebird@3.7.2)(supports-color@7.2.0):
     dependencies:
-      sqlite3: 5.1.7
+      sqlite3: 5.1.7(bluebird@3.7.2)(supports-color@7.2.0)
     transitivePeerDependencies:
       - bluebird
       - supports-color
 
-  sqlite3@5.1.7:
+  sqlite3@5.1.7(bluebird@3.7.2)(supports-color@7.2.0):
     dependencies:
       bindings: 1.5.0
       node-addon-api: 7.1.1
       prebuild-install: 7.1.3
       tar: 6.2.1
     optionalDependencies:
-      node-gyp: 8.4.1
+      node-gyp: 8.4.1(bluebird@3.7.2)(supports-color@7.2.0)
     transitivePeerDependencies:
       - bluebird
       - supports-color
@@ -4092,11 +4117,11 @@ snapshots:
       mkdirp: 1.0.4
       yallist: 4.0.0
 
-  telegraf@4.16.3(encoding@0.1.13):
+  telegraf@4.16.3(encoding@0.1.13)(supports-color@7.2.0):
     dependencies:
       '@telegraf/types': 7.1.0
       abort-controller: 3.0.0
-      debug: 4.4.3
+      debug: 4.4.3(supports-color@7.2.0)
       mri: 1.2.0
       node-fetch: 2.7.0(encoding@0.1.13)
       p-timeout: 4.1.0
