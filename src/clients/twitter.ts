@@ -685,8 +685,15 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       return;
     }
 
-    const { text, mediaAttachments } = decodePlaintextMessageContents(decrypted);
-    const trimmedText = text.trim();
+    const { text, forwardedText, links, mediaAttachments } = decodePlaintextMessageContents(decrypted);
+    // X shows a forwarded message above the sender's own comment. A shared post or link may
+    // travel as an attachment only, so every link the text lacks is added on its own line.
+    let trimmedText = [forwardedText?.trim(), text.trim()].filter(Boolean).join('\n\n');
+    for (const link of links) {
+      if (!trimmedText.includes(link)) {
+        trimmedText = trimmedText ? `${trimmedText}\n${link}` : link;
+      }
+    }
 
     const mediaList: GenericMedia[] = [];
     const notes: string[] = [];
@@ -727,7 +734,9 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     // every further one becomes a follow-up message of its own.
     const [firstMedia, ...moreMedia] = mediaList;
     const firstMessage: GenericMessage = { ...baseMessage, media: firstMedia };
-    const firstPrefix = [...notes, firstMedia ? this.describeMedia(firstMedia) : ''].filter(Boolean).join(' ');
+    const firstPrefix = [forwardedText ? '[转发]' : '', ...notes, firstMedia ? this.describeMedia(firstMedia) : '']
+      .filter(Boolean)
+      .join(' ');
     if (firstPrefix) prependMessageBridgingPrefix(firstMessage, `${firstPrefix} `);
     this.emit('message', firstMessage);
 
