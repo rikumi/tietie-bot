@@ -881,7 +881,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       mediaType: XCHAT_MEDIA_TYPE_IMAGE,
       width: size.width,
       height: size.height,
-      filesizeBytes: plaintext.length,
+      filesizeBytes: encrypted.length,
       filename: `image.${mime.extension(mimeType) || 'bin'}`,
       plaintextSha256: crypto.createHash('sha256').update(plaintext).digest(),
     };
