@@ -36,6 +36,8 @@ export interface GenericMedia {
   width?: number;
   height?: number;
   telegramFileId?: string;
+  /** Reads the file from its source platform, for targets that re-upload it instead of linking `url` */
+  fetchData?: () => Promise<Buffer>;
 }
 
 export interface GenericMediaThumbnail {

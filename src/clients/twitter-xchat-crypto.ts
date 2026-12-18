@@ -291,6 +291,10 @@ export class ThriftWriter {
     return this.writeFieldHeader(THRIFT_I32, id).writeI32(v);
   }
 
+  public writeI64Field(id: number, v: bigint | number): this {
+    return this.writeFieldHeader(THRIFT_I64, id).writeI64(v);
+  }
+
   public writeStringField(id: number, v: string): this {
     const raw = Buffer.from(v, 'utf8');
     return this.writeBinaryField(id, raw);
@@ -547,8 +551,24 @@ export const decryptWithSecretBox = (payload: Uint8Array, key: Uint8Array): Buff
   return secretboxOpenEasy(boxed, nonce, key);
 };
 
-/** Serialize plaintext MessageContents Thrift struct for a text message */
-export const encodePlaintextMessageContents = (text: string): Buffer => {
+/** A media file that was already encrypted and uploaded, to be attached to an outgoing message */
+export interface XChatOutgoingMediaAttachment {
+  mediaHashKey: string;
+  attachmentId: string;
+  mediaType: number;
+  width: number;
+  height: number;
+  /** Size of the plaintext file */
+  filesizeBytes: number;
+  filename: string;
+  plaintextSha256: Buffer;
+}
+
+/** Serialize plaintext MessageContents Thrift struct for a message with text and, optionally, media */
+export const encodePlaintextMessageContents = (
+  text: string,
+  attachments: XChatOutgoingMediaAttachment[] = [],
+): Buffer => {
   const w = new ThriftWriter();
   w.writeStructField(1, (outer) => {
     outer.writeStructField(1, (contents) => {
@@ -556,7 +576,23 @@ export const encodePlaintextMessageContents = (text: string): Buffer => {
       contents.writeFieldHeader(THRIFT_LIST, 2);
       contents.writeListHeader(THRIFT_STRUCT, 0);
       contents.writeFieldHeader(THRIFT_LIST, 3);
-      contents.writeListHeader(THRIFT_STRUCT, 0);
+      contents.writeListHeader(THRIFT_STRUCT, attachments.length);
+      for (const attachment of attachments) {
+        // List element: MessageAttachment union, field 1 = MediaAttachment
+        contents.writeStructField(1, (media) => {
+          media.writeStringField(1, attachment.mediaHashKey);
+          media.writeStructField(2, (dimensions) => {
+            dimensions.writeI64Field(1, attachment.width);
+            dimensions.writeI64Field(2, attachment.height);
+          });
+          media.writeI32Field(3, attachment.mediaType);
+          media.writeI64Field(5, attachment.filesizeBytes);
+          media.writeStringField(6, attachment.filename);
+          media.writeStringField(7, attachment.attachmentId);
+          media.writeBinaryField(11, attachment.plaintextSha256);
+        });
+        contents.writeStop();
+      }
       contents.writeI32Field(7, 1);
     });
   });
@@ -670,6 +706,31 @@ export const deriveAttachmentKey = (messageKey: Uint8Array, attachmentId: string
 };
 
 const SECRETSTREAM_CHUNK_BYTES = 1024;
+
+/** Encrypt an XChat media file; the inverse of decryptSecretStream */
+export const encryptSecretStream = async (plaintext: Uint8Array, key: Uint8Array): Promise<Buffer> => {
+  await sodium.ready;
+  if (key.length !== sodium.crypto_secretstream_xchacha20poly1305_KEYBYTES) {
+    throw new Error(`Invalid secretstream key length: ${key.length}`);
+  }
+  const { state, header } = sodium.crypto_secretstream_xchacha20poly1305_init_push(key);
+  const parts: Uint8Array[] = [header];
+  // An empty file is still one (empty) chunk tagged FINAL
+  for (let offset = 0; offset === 0 || offset < plaintext.length; offset += SECRETSTREAM_CHUNK_BYTES) {
+    const isLast = offset + SECRETSTREAM_CHUNK_BYTES >= plaintext.length;
+    parts.push(
+      sodium.crypto_secretstream_xchacha20poly1305_push(
+        state,
+        plaintext.subarray(offset, offset + SECRETSTREAM_CHUNK_BYTES),
+        null,
+        isLast
+          ? sodium.crypto_secretstream_xchacha20poly1305_TAG_FINAL
+          : sodium.crypto_secretstream_xchacha20poly1305_TAG_MESSAGE,
+      ),
+    );
+  }
+  return Buffer.concat(parts);
+};
 
 /**
  * Decrypt an XChat media file: libsodium crypto_secretstream_xchacha20poly1305,

@@ -336,7 +336,20 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
       };
       result.media!.url = await fileIdToUrl(fileId, fileUniqueId!, result.media!.mimeType);
     }
+    if (result.media) {
+      result.media.fetchData = () => this.downloadFile(fileId);
+    }
     return result;
+  }
+
+  private async downloadFile(fileId: string): Promise<Buffer> {
+    // the link has the bot token and should never be exposed to the user
+    const url = await this.bot.telegram.getFileLink(fileId);
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(`Telegram file download failed (HTTP ${res.status})`);
+    }
+    return Buffer.from(await res.arrayBuffer());
   }
 
   private handleTagChange(chatMember: ChatMemberUpdated, newTag: string) {

@@ -16,6 +16,7 @@ import {
   deriveMessageKey,
   encodeMessageCreateEvent,
   encodePlaintextMessageContents,
+  encryptSecretStream,
   encryptWithSecretBox,
   importP256PrivateKey,
   resolveAttachmentId,
@@ -26,15 +27,28 @@ import {
   XCHAT_MEDIA_TYPE_IMAGE,
   XCHAT_MEDIA_TYPE_NAMES,
   type XChatMediaAttachment,
+  type XChatOutgoingMediaAttachment,
 } from './twitter-xchat-crypto';
-import { pruneXChatMediaCache, readXChatMedia, sniffMediaMimeType, storeXChatMedia } from './twitter-xchat-media';
+import {
+  probeImageSize,
+  pruneXChatMediaCache,
+  readXChatMedia,
+  sniffMediaMimeType,
+  storeXChatMedia,
+} from './twitter-xchat-media';
 
 const TWITTER_WEB_BEARER_TOKEN =
   'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
 const XCHAT_GRAPHQL_BASE = 'https://api.x.com/graphql';
 const QUERY_ID_GET_INITIAL_PAGE = 'YAfk8zGqRyZoqxfpotxgLA';
 const QUERY_ID_SEND_MESSAGE_CREATE = 'TWRPP7gnKwV_R8-tE-Dd3Q';
-const XCHAT_MEDIA_DOWNLOAD_BASE = 'https://ton.x.com/i/ton/data/xchat_media';
+const QUERY_ID_INITIALIZE_MEDIA_UPLOAD = '6M543IPabOfZm7-yyIczdw';
+const QUERY_ID_FINALIZE_MEDIA_UPLOAD = '3O4jPQ2hwW9LbqCc-wFmqA';
+const XCHAT_MEDIA_TON_BASE = 'https://ton.x.com/i/ton/data';
+const XCHAT_MEDIA_DOWNLOAD_BASE = `${XCHAT_MEDIA_TON_BASE}/xchat_media`;
+const XCHAT_MEDIA_UPLOAD_PART_BYTES = 512 * 1024;
+/** Image formats that are uploaded as XChat image attachments; anything else is sent as a link */
+const UPLOADABLE_IMAGE_MIME_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
 const DEFAULT_MESSAGE_PULL_VERSION = 1788882958;
 const TWITTER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
@@ -59,7 +73,7 @@ export interface TwitterClientConfig {
   groupOnly?: boolean;
   conversationIds?: string[];
   proxy?: string;
-  /** Incoming attachments larger than this are not downloaded (default 20 MB) */
+  /** Attachments larger than this are neither downloaded nor uploaded (default 20 MB) */
   maxMediaBytes?: number;
   /** How long decrypted media stays in the local cache behind /xmedia (default 72 hours) */
   mediaCacheTtlHours?: number;
@@ -298,11 +312,6 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       applyMessageBridgingPrefix(message);
     }
 
-    const text = `${message.text ?? ''} ${message.media?.url ?? ''}`.trim();
-    if (!text) {
-      throw new Error('Cannot send empty Twitter XChat message');
-    }
-
     const conv = this.conversations.get(message.chatId);
     const keyEntry = this.getLatestConversationKey(message.chatId);
     if (!keyEntry) {
@@ -315,17 +324,39 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       throw new Error('TwitterGroupClient selfUserId is not resolved');
     }
 
+    // The upload is bound to the id of the message that will carry it, so the id comes first
     const messageId = crypto.randomUUID();
-    const plaintextBuf = encodePlaintextMessageContents(text);
     const msgKey = deriveMessageKey(keyEntry.key, this.selfUserId, messageId);
+
+    // Photos travel as encrypted attachments. Any other media, and a photo whose upload
+    // fails, is sent as a link in the text instead.
+    const attachments: XChatOutgoingMediaAttachment[] = [];
+    if (message.media?.type === 'photo') {
+      try {
+        attachments.push(await this.uploadOutgoingImage(message.media, message.chatId, messageId, msgKey));
+      } catch (e: any) {
+        console.warn('[TwitterGroupClient] Image upload failed, sending it as a link:', e?.message ?? e);
+      }
+    }
+
+    const mediaLink = attachments.length === 0 ? message.media?.url ?? '' : '';
+    const text = `${message.text ?? ''} ${mediaLink}`.trim();
+    if (!text && attachments.length === 0) {
+      throw new Error('Cannot send empty Twitter XChat message');
+    }
+
+    const plaintextBuf = encodePlaintextMessageContents(text, attachments);
     const encryptedContents = encryptWithSecretBox(plaintextBuf, msgKey);
-    const { frankingTag, encryptedNonce } = buildFrankingData(plaintextBuf, keyEntry.key, messageId, message.chatId);
+    // The franking tag below covers messages without media only; messages with media go out
+    // without franking data, as the reference clients (chat-xdk, mautrix-twitter) send theirs.
+    const franking =
+      attachments.length === 0 ? buildFrankingData(plaintextBuf, keyEntry.key, messageId, message.chatId) : undefined;
 
     const encodedCreateEvent = encodeMessageCreateEvent({
       encryptedContents,
       conversationKeyVersion: keyEntry.version,
-      frankingTag,
-      encryptedNonce,
+      frankingTag: franking?.frankingTag,
+      encryptedNonce: franking?.encryptedNonce,
     });
 
     const encodedSignature = await signAndEncodeMessageEventSignature({
@@ -765,6 +796,153 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     };
   }
 
+  /** Read a photo, encrypt it for one message and upload it; returns the attachment to put in that message */
+  private async uploadOutgoingImage(
+    media: GenericMedia,
+    conversationId: string,
+    messageId: string,
+    messageKey: Buffer,
+  ): Promise<XChatOutgoingMediaAttachment> {
+    const maxBytes = this.getConfig().maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
+    if (media.size > maxBytes) {
+      throw new Error(`image is ${media.size} bytes, over the ${maxBytes} byte limit`);
+    }
+
+    const plaintext = await this.loadOutgoingMedia(media, maxBytes);
+    const mimeType = sniffMediaMimeType(plaintext);
+    if (!UPLOADABLE_IMAGE_MIME_TYPES.includes(mimeType)) {
+      throw new Error(`unsupported image format ${mimeType}`);
+    }
+    // Sizes on generic media may be scaled down for display, so the real one is read from the file
+    const size = probeImageSize(plaintext);
+    if (!size) {
+      throw new Error('could not read the image dimensions');
+    }
+
+    // The first attachment of a message is keyed by the message id itself
+    const attachmentId = messageId;
+    const encrypted = await encryptSecretStream(plaintext, deriveAttachmentKey(messageKey, attachmentId));
+    const mediaHashKey = await this.uploadXChatMedia(conversationId, messageId, encrypted);
+
+    return {
+      mediaHashKey,
+      attachmentId,
+      mediaType: XCHAT_MEDIA_TYPE_IMAGE,
+      width: size.width,
+      height: size.height,
+      filesizeBytes: plaintext.length,
+      filename: `image.${mime.extension(mimeType) || 'bin'}`,
+      plaintextSha256: crypto.createHash('sha256').update(plaintext).digest(),
+    };
+  }
+
+  private async loadOutgoingMedia(media: GenericMedia, maxBytes: number): Promise<Buffer> {
+    let data: Buffer;
+    if (media.fetchData) {
+      data = await media.fetchData();
+    } else {
+      const res = await this.fetchImpl(media.url, { method: 'GET', signal: this.abortController?.signal });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`could not read the image (HTTP ${res.status})`);
+      }
+      data = Buffer.from(await res.arrayBuffer());
+    }
+    if (data.length === 0 || data.length > maxBytes) {
+      throw new Error(`image is ${data.length} bytes, outside the 1..${maxBytes} byte range`);
+    }
+    return data;
+  }
+
+  /** Initialize, upload in parts and finalize one encrypted media file; returns its media hash key */
+  private async uploadXChatMedia(conversationId: string, messageId: string, encrypted: Buffer): Promise<string> {
+    const mutate = async <T>(queryId: string, operationName: string, variables: Record<string, unknown>) => {
+      const res = await this.xchatRequestJson<{ data?: T; errors?: Array<{ message?: string }> }>(
+        `${XCHAT_GRAPHQL_BASE}/${queryId}/${operationName}`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            operationName,
+            variables,
+            extensions: { persistedQuery: { version: 1, sha256Hash: queryId } },
+          }),
+          signal: this.abortController?.signal,
+        },
+      );
+      if (res.errors?.length) {
+        throw new Error(`${operationName} error: ${res.errors.map((e) => e.message).join('; ')}`);
+      }
+      return res.data;
+    };
+
+    const initData = await mutate<{
+      xchat_initialize_media_upload?: {
+        resume_upload_url?: string;
+        media_hash_key?: string;
+        resume_id?: string;
+        upload_error?: string;
+      };
+    }>(QUERY_ID_INITIALIZE_MEDIA_UPLOAD, 'InitializeXChatMediaUploadMutation', {
+      conversation_id: conversationId,
+      message_id: messageId,
+      total_bytes: String(encrypted.length),
+    });
+    const init = initData?.xchat_initialize_media_upload;
+    if (init?.upload_error) {
+      throw new Error(`upload refused: ${init.upload_error}`);
+    }
+    if (!init?.resume_upload_url?.startsWith('/') || !init.media_hash_key || !init.resume_id) {
+      throw new Error('upload initialization returned no upload target');
+    }
+
+    let numParts = 0;
+    for (let offset = 0; offset < encrypted.length; offset += XCHAT_MEDIA_UPLOAD_PART_BYTES) {
+      const res = await this.fetchImpl(`${XCHAT_MEDIA_TON_BASE}${init.resume_upload_url}&partNumber=${numParts}`, {
+        method: 'POST',
+        headers: { ...this.buildTonHeaders(), 'content-type': 'application/octet-stream' },
+        body: encrypted.subarray(offset, offset + XCHAT_MEDIA_UPLOAD_PART_BYTES),
+        dispatcher: this.dispatcher,
+        signal: this.abortController?.signal,
+      });
+      await res.body?.cancel().catch(() => {});
+      if (res.status > 204) {
+        throw new Error(`upload of part ${numParts} failed (HTTP ${res.status})`);
+      }
+      numParts += 1;
+    }
+
+    const finalizeData = await mutate<{ xchat_finalize_media_upload?: { upload_error?: string } }>(
+      QUERY_ID_FINALIZE_MEDIA_UPLOAD,
+      'FinalizeXChatMediaUploadMutation',
+      {
+        conversation_id: conversationId,
+        message_id: messageId,
+        media_hash_key: init.media_hash_key,
+        resume_id: init.resume_id,
+        num_parts: String(numParts),
+        ttl_msec: null,
+      },
+    );
+    if (finalizeData?.xchat_finalize_media_upload?.upload_error) {
+      throw new Error(`upload not finalized: ${finalizeData.xchat_finalize_media_upload.upload_error}`);
+    }
+    return init.media_hash_key;
+  }
+
+  /** ton.x.com takes the session credentials but none of the GraphQL client headers */
+  private buildTonHeaders(): Record<string, string> {
+    return {
+      authorization: `Bearer ${TWITTER_WEB_BEARER_TOKEN}`,
+      cookie: `auth_token=${this.authToken}; ct0=${this.ct0}`,
+      'x-csrf-token': this.ct0,
+      accept: '*/*',
+      origin: 'https://x.com',
+      referer: 'https://x.com/',
+      'user-agent': TWITTER_USER_AGENT,
+    };
+  }
+
   private async downloadXChatMedia(conversationId: string, mediaHashKey: string, maxBytes: number): Promise<Buffer> {
     // ton.x.com takes the conversation id in its usual colon form
     const escape = (segment: string) => encodeURIComponent(segment).replace(/%3A/gi, ':');
@@ -772,15 +950,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
     const res = await this.fetchImpl(url, {
       method: 'GET',
-      headers: {
-        authorization: `Bearer ${TWITTER_WEB_BEARER_TOKEN}`,
-        cookie: `auth_token=${this.authToken}; ct0=${this.ct0}`,
-        'x-csrf-token': this.ct0,
-        accept: '*/*',
-        origin: 'https://x.com',
-        referer: 'https://x.com/',
-        'user-agent': TWITTER_USER_AGENT,
-      },
+      headers: this.buildTonHeaders(),
       dispatcher: this.dispatcher,
       signal: this.abortController?.signal,
     });
