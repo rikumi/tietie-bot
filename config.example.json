@@ -25,7 +25,9 @@
     "signingPrivateKey": "",
     "publicKeyVersion": "",
     "pollIntervalMs": 5500,
-    "groupOnly": true
+    "groupOnly": true,
+    "maxMediaBytes": 20971520,
+    "mediaCacheTtlHours": 72
   },
   "server": {
     "host": "example.com",

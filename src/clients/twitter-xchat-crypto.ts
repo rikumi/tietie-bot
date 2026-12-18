@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import sodium from 'libsodium-wrappers';
 
 const subtle = crypto.webcrypto.subtle;
 
@@ -563,10 +564,42 @@ export const encodePlaintextMessageContents = (text: string): Buffer => {
   return w.toBuffer();
 };
 
+/** MediaType enum of MediaAttachment.type (thrift/product.thrift in xdevplatform/chat-xdk) */
+export const XCHAT_MEDIA_TYPE_IMAGE = 1;
+export const XCHAT_MEDIA_TYPE_NAMES: Record<number, string> = {
+  1: 'image',
+  2: 'gif',
+  3: 'video',
+  4: 'audio',
+  5: 'file',
+  6: 'svg',
+};
+
+export interface XChatMediaAttachment {
+  mediaHashKey: string;
+  /** Position among the message's attachments, payment receipts excluded; feeds the attachment key */
+  keyIndex: number;
+  /** MediaAttachment.attachment_id when the sender set one (an empty string counts as set) */
+  ownAttachmentId?: string;
+  mediaType?: number;
+  width?: number;
+  height?: number;
+  durationMillis?: number;
+  filesizeBytes?: number;
+  filename?: string;
+  plaintextSha256?: Buffer;
+}
+
+const thriftNum = (v: unknown): number | undefined => {
+  if (typeof v === 'bigint') return Number(v);
+  if (typeof v === 'number') return v;
+  return undefined;
+};
+
 /** Decode decrypted MessageContents Thrift struct */
 export const decodePlaintextMessageContents = (
   buf: Buffer,
-): { text: string; replySenderId?: string; replyText?: string } => {
+): { text: string; replySenderId?: string; replyText?: string; mediaAttachments: XChatMediaAttachment[] } => {
   const { fields } = decodeThriftStruct(buf);
   const inner =
     (fields[1] && typeof fields[1] === 'object' && !Buffer.isBuffer(fields[1])
@@ -574,11 +607,103 @@ export const decodePlaintextMessageContents = (
       : fields) as ThriftStructMap;
   const text = thriftStr(inner[1]) ?? '';
   const replyPreview = inner[4] as ThriftStructMap | undefined;
+
+  // MessageContents field 3 = list<MessageAttachment>; MessageAttachment is a union
+  // whose field 1 is MediaAttachment and field 7 is a payment receipt.
+  const mediaAttachments: XChatMediaAttachment[] = [];
+  const rawAttachments = Array.isArray(inner[3]) ? (inner[3] as ThriftStructMap[]) : [];
+  let keyIndex = 0;
+  for (const attachment of rawAttachments) {
+    if (!attachment || typeof attachment !== 'object') continue;
+    // X clients leave payment receipts out before numbering the rest
+    if (attachment[7] !== undefined) continue;
+    const media = attachment[1] as ThriftStructMap | undefined;
+    const mediaHashKey = media ? thriftStr(media[1]) : undefined;
+    if (media && mediaHashKey) {
+      const dimensions = media[2] as ThriftStructMap | undefined;
+      mediaAttachments.push({
+        mediaHashKey,
+        keyIndex,
+        ownAttachmentId: thriftStr(media[7]),
+        mediaType: thriftNum(media[3]),
+        width: thriftNum(dimensions?.[1]),
+        height: thriftNum(dimensions?.[2]),
+        durationMillis: thriftNum(media[4]),
+        filesizeBytes: thriftNum(media[5]),
+        filename: thriftStr(media[6]),
+        plaintextSha256: Buffer.isBuffer(media[11]) ? media[11] : undefined,
+      });
+    }
+    keyIndex += 1;
+  }
+
   return {
     text,
     replySenderId: replyPreview ? thriftStr(replyPreview[1]) : undefined,
     replyText: replyPreview ? thriftStr(replyPreview[2]) : undefined,
+    mediaAttachments,
   };
+};
+
+/**
+ * The id an attachment's key is derived from: its own attachment_id when set, otherwise the
+ * message id for the first attachment and `{message_id}#{index}` for later ones.
+ */
+export const resolveAttachmentId = (
+  attachment: Pick<XChatMediaAttachment, 'keyIndex' | 'ownAttachmentId'>,
+  messageId: string,
+): string => {
+  if (attachment.ownAttachmentId !== undefined) return attachment.ownAttachmentId;
+  return attachment.keyIndex > 0 ? `${messageId}#${attachment.keyIndex}` : messageId;
+};
+
+/** Derive the 32-byte key of one attachment of a message that uses a message key (contents_encryption_version >= 1) */
+export const deriveAttachmentKey = (messageKey: Uint8Array, attachmentId: string): Buffer => {
+  const derived = crypto.hkdfSync(
+    'sha256',
+    Buffer.from(messageKey),
+    Buffer.from('xchat-attachment-key', 'utf8'),
+    Buffer.from(attachmentId, 'utf8'),
+    32,
+  );
+  return Buffer.from(derived);
+};
+
+const SECRETSTREAM_CHUNK_BYTES = 1024;
+
+/**
+ * Decrypt an XChat media file: libsodium crypto_secretstream_xchacha20poly1305,
+ * [24-byte header || chunks of up to 1024 plaintext bytes + 17 bytes overhead], last chunk tagged FINAL.
+ * Returns null when authentication fails or the stream is truncated.
+ */
+export const decryptSecretStream = async (payload: Uint8Array, key: Uint8Array): Promise<Buffer | null> => {
+  await sodium.ready;
+  const headerBytes = sodium.crypto_secretstream_xchacha20poly1305_HEADERBYTES;
+  const overhead = sodium.crypto_secretstream_xchacha20poly1305_ABYTES;
+  if (key.length !== sodium.crypto_secretstream_xchacha20poly1305_KEYBYTES) return null;
+  if (payload.length < headerBytes + overhead) return null;
+
+  const encryptedChunkBytes = SECRETSTREAM_CHUNK_BYTES + overhead;
+  const chunks: Uint8Array[] = [];
+  let sawFinal = false;
+  try {
+    const state = sodium.crypto_secretstream_xchacha20poly1305_init_pull(payload.subarray(0, headerBytes), key);
+    for (let offset = headerBytes; offset < payload.length; offset += encryptedChunkBytes) {
+      // Nothing may follow the chunk tagged FINAL
+      if (sawFinal) return null;
+      const pulled = sodium.crypto_secretstream_xchacha20poly1305_pull(
+        state,
+        payload.subarray(offset, Math.min(offset + encryptedChunkBytes, payload.length)),
+        null,
+      );
+      if (!pulled) return null;
+      chunks.push(pulled.message);
+      sawFinal = pulled.tag === sodium.crypto_secretstream_xchacha20poly1305_TAG_FINAL;
+    }
+  } catch {
+    return null;
+  }
+  return sawFinal ? Buffer.concat(chunks) : null;
 };
 
 /** Compute FrankingData (tag + encrypted nonce) matching XChat web client Gmi/Exs */

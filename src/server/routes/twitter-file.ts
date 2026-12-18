@@ -26,6 +26,8 @@ const fileHandler = async (req: IncomingMessage, res: ServerResponse) => {
 
   const headers: Record<string, string> = {
     'Content-Type': result.contentType,
+    // The bytes come from other chat participants: never let a browser guess a type for them
+    'X-Content-Type-Options': 'nosniff',
   };
   if (result.contentLength) {
     headers['Content-Length'] = result.contentLength;

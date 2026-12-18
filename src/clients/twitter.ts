@@ -1,31 +1,40 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'events';
+import mime from 'mime-types';
 import { fetch as undiciFetch, ProxyAgent, type RequestInit as UndiciRequestInit, type Response as UndiciResponse } from 'undici';
 
 import config from '../config';
-import { GenericClient, GenericMessage, MessageToEdit, MessageToSend } from './base';
+import { GenericClient, GenericMedia, GenericMessage, MessageToEdit, MessageToSend } from './base';
 import { applyMessageBridgingPrefix, prependMessageBridgingPrefix } from '.';
 import {
   buildFrankingData,
   decodePlaintextMessageContents,
   decodeThriftStruct,
+  decryptSecretStream,
   decryptWithSecretBox,
+  deriveAttachmentKey,
   deriveMessageKey,
   encodeMessageCreateEvent,
   encodePlaintextMessageContents,
   encryptWithSecretBox,
   importP256PrivateKey,
+  resolveAttachmentId,
   signAndEncodeMessageEventSignature,
   thriftStr,
   type ThriftStructMap,
   unwrapConversationKey,
+  XCHAT_MEDIA_TYPE_IMAGE,
+  XCHAT_MEDIA_TYPE_NAMES,
+  type XChatMediaAttachment,
 } from './twitter-xchat-crypto';
+import { pruneXChatMediaCache, readXChatMedia, sniffMediaMimeType, storeXChatMedia } from './twitter-xchat-media';
 
 const TWITTER_WEB_BEARER_TOKEN =
   'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
 const XCHAT_GRAPHQL_BASE = 'https://api.x.com/graphql';
 const QUERY_ID_GET_INITIAL_PAGE = 'YAfk8zGqRyZoqxfpotxgLA';
 const QUERY_ID_SEND_MESSAGE_CREATE = 'TWRPP7gnKwV_R8-tE-Dd3Q';
+const XCHAT_MEDIA_DOWNLOAD_BASE = 'https://ton.x.com/i/ton/data/xchat_media';
 const DEFAULT_MESSAGE_PULL_VERSION = 1788882958;
 const TWITTER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
@@ -34,6 +43,9 @@ const DEFAULT_POLL_INTERVAL_MS = 5500;
 const MAX_BACKOFF_MS = 60000;
 const MAX_RATE_LIMIT_WAIT_MS = 16 * 60 * 1000;
 const MAX_PROCESSED_EVENTS = 5000;
+const DEFAULT_MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+const DEFAULT_MEDIA_CACHE_TTL_HOURS = 72;
+const MEDIA_CACHE_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 
 export interface TwitterClientConfig {
   username?: string;
@@ -47,6 +59,10 @@ export interface TwitterClientConfig {
   groupOnly?: boolean;
   conversationIds?: string[];
   proxy?: string;
+  /** Incoming attachments larger than this are not downloaded (default 20 MB) */
+  maxMediaBytes?: number;
+  /** How long decrypted media stays in the local cache behind /xmedia (default 72 hours) */
+  mediaCacheTtlHours?: number;
 }
 
 export interface XChatUserInfo {
@@ -81,6 +97,8 @@ interface DecodedXChatEvent {
   messageCreate?: {
     encryptedContents: Buffer;
     conversationKeyVersion: string;
+    /** 0 = contents and media under the conversation key, >= 1 = under a per-message key */
+    contentsEncryptionVersion: number;
   };
   keyChange?: {
     keyVersion: string;
@@ -129,6 +147,7 @@ export const decodeXChatEncodedEvent = (encodedBase64: string): DecodedXChatEven
       result.messageCreate = {
         encryptedContents: createStruct[100],
         conversationKeyVersion: thriftStr(createStruct[101]) ?? '',
+        contentsEncryptionVersion: typeof createStruct[112] === 'number' ? createStruct[112] : 0,
       };
     }
 
@@ -180,6 +199,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   private messagePullVersion = DEFAULT_MESSAGE_PULL_VERSION;
   private running = false;
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
+  private mediaCachePruneTimer: ReturnType<typeof setInterval> | undefined;
   private abortController: AbortController | undefined;
   private consecutiveErrors = 0;
   private rateLimitRemaining: number | undefined;
@@ -239,6 +259,10 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     await this.initializeSession();
     this.scheduleNextPoll(twitterConfig.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
 
+    void this.pruneMediaCache();
+    this.mediaCachePruneTimer = setInterval(() => void this.pruneMediaCache(), MEDIA_CACHE_PRUNE_INTERVAL_MS);
+    this.mediaCachePruneTimer.unref();
+
     const groups = Array.from(this.conversations.values()).filter((c) => c.isGroup);
     const unlockedCount = groups.filter((g) => Boolean(g.latestKeyVersion)).length;
     console.log(
@@ -251,6 +275,10 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = undefined;
+    }
+    if (this.mediaCachePruneTimer) {
+      clearInterval(this.mediaCachePruneTimer);
+      this.mediaCachePruneTimer = undefined;
     }
     this.abortController?.abort();
     this.abortController = undefined;
@@ -361,14 +389,21 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     // Plain-text v1 does not edit XChat messages.
   }
 
-  /** Retained for compatibility with src/server/routes/twitter-file.ts */
-  public async fetchProxiedMedia(_token: string): Promise<{
+  /** Serves decrypted XChat media from the local cache for src/server/routes/twitter-file.ts */
+  public async fetchProxiedMedia(token: string): Promise<{
     status: number;
     contentType: string;
     contentLength?: string;
     buffer: Buffer;
   } | null> {
-    return null;
+    const buffer = await readXChatMedia(token);
+    if (!buffer) return null;
+    return {
+      status: 200,
+      contentType: sniffMediaMimeType(buffer),
+      contentLength: String(buffer.length),
+      buffer,
+    };
   }
 
   public async pollOnce(): Promise<void> {
@@ -602,19 +637,48 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       return;
     }
 
-    const msgKey = deriveMessageKey(cKey, ev.senderId, ev.messageId);
-    const decrypted = decryptWithSecretBox(mc.encryptedContents, msgKey);
+    // contents_encryption_version 0 encrypts under the conversation key, >= 1 under a per-message key.
+    // The declared version is tried first; the other one only covers senders that mislabel it.
+    const messageKey = deriveMessageKey(cKey, ev.senderId, ev.messageId);
+    const declaresMessageKey = mc.contentsEncryptionVersion >= 1;
+    let usesMessageKey = declaresMessageKey;
+    let decrypted = decryptWithSecretBox(mc.encryptedContents, declaresMessageKey ? messageKey : cKey);
     if (!decrypted) {
-      console.warn('[TwitterGroupClient] Failed to decrypt incoming message');
+      decrypted = decryptWithSecretBox(mc.encryptedContents, declaresMessageKey ? cKey : messageKey);
+      usesMessageKey = !declaresMessageKey;
+    }
+    if (!decrypted) {
+      console.warn(
+        `[TwitterGroupClient] Failed to decrypt incoming message (contents encryption v${mc.contentsEncryptionVersion})`,
+      );
       return;
     }
 
-    const { text } = decodePlaintextMessageContents(decrypted);
+    const { text, mediaAttachments } = decodePlaintextMessageContents(decrypted);
     const trimmedText = text.trim();
-    if (!trimmedText) return;
+
+    const mediaList: GenericMedia[] = [];
+    const notes: string[] = [];
+    for (const attachment of mediaAttachments) {
+      const typeName = XCHAT_MEDIA_TYPE_NAMES[attachment.mediaType ?? XCHAT_MEDIA_TYPE_IMAGE] ?? 'unknown';
+      if ((attachment.mediaType ?? XCHAT_MEDIA_TYPE_IMAGE) !== XCHAT_MEDIA_TYPE_IMAGE) {
+        notes.push(`[不支持的附件: ${typeName}]`);
+        continue;
+      }
+      try {
+        mediaList.push(
+          await this.fetchIncomingMedia(conv.conversationId, ev.messageId, attachment, cKey, usesMessageKey ? messageKey : undefined),
+        );
+      } catch (e: any) {
+        console.warn('[TwitterGroupClient] Failed to fetch incoming media:', e?.message ?? e);
+        notes.push('[图片获取失败]');
+      }
+    }
+
+    if (!trimmedText && mediaList.length === 0 && notes.length === 0) return;
 
     const sender = this.usersCache.get(ev.senderId);
-    const genericMessage: GenericMessage = {
+    const baseMessage: GenericMessage = {
       clientName: 'twitter',
       text: trimmedText,
       userId: ev.senderId,
@@ -628,7 +692,134 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       platformMessage: ev,
     };
 
-    this.emit('message', genericMessage);
+    // A generic message carries one media item: the first one travels with the text,
+    // every further one becomes a follow-up message of its own.
+    const [firstMedia, ...moreMedia] = mediaList;
+    const firstMessage: GenericMessage = { ...baseMessage, media: firstMedia };
+    const firstPrefix = [...notes, firstMedia ? this.describeMedia(firstMedia) : ''].filter(Boolean).join(' ');
+    if (firstPrefix) prependMessageBridgingPrefix(firstMessage, `${firstPrefix} `);
+    this.emit('message', firstMessage);
+
+    moreMedia.forEach((media, index) => {
+      const followUp: GenericMessage = {
+        ...baseMessage,
+        text: '',
+        messageId: `${ev.messageId}#${index + 1}`,
+        media,
+      };
+      prependMessageBridgingPrefix(followUp, `${this.describeMedia(media)} `);
+      this.emit('message', followUp);
+    });
+  }
+
+  private describeMedia(media: GenericMedia): string {
+    return media.type === 'photo' ? '[图片]' : '[文件]';
+  }
+
+  /** Download one attachment, decrypt it, cache the plaintext and describe it as generic media */
+  private async fetchIncomingMedia(
+    conversationId: string,
+    messageId: string,
+    attachment: XChatMediaAttachment,
+    cKey: Buffer,
+    messageKey: Buffer | undefined,
+  ): Promise<GenericMedia> {
+    const maxBytes = this.getConfig().maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
+    if (attachment.filesizeBytes !== undefined && attachment.filesizeBytes > maxBytes) {
+      throw new Error(`attachment is ${attachment.filesizeBytes} bytes, over the ${maxBytes} byte limit`);
+    }
+
+    const encrypted = await this.downloadXChatMedia(conversationId, attachment.mediaHashKey, maxBytes);
+
+    // Media follows the key of the message that carries it: a per-attachment key derived from
+    // the message key, or the conversation key itself. The other one is a fallback only.
+    const candidateKeys = messageKey
+      ? [deriveAttachmentKey(messageKey, resolveAttachmentId(attachment, messageId)), cKey]
+      : [cKey];
+    let plaintext: Buffer | null = null;
+    for (const key of candidateKeys) {
+      plaintext = await decryptSecretStream(encrypted, key);
+      if (plaintext) break;
+    }
+    if (!plaintext) {
+      throw new Error('media decryption failed');
+    }
+
+    if (attachment.plaintextSha256) {
+      const actual = crypto.createHash('sha256').update(plaintext).digest();
+      if (!actual.equals(attachment.plaintextSha256)) {
+        throw new Error('decrypted media does not match the plaintext_sha256 of the message');
+      }
+    }
+
+    const mimeType = sniffMediaMimeType(plaintext, attachment.filename);
+    const token = await storeXChatMedia(plaintext);
+    const extension = mime.extension(mimeType);
+    return {
+      type: mimeType.startsWith('image/') ? 'photo' : 'file',
+      url: `${this.getServerRoot()}/xmedia/${token}${extension ? `.${extension}` : ''}`,
+      mimeType,
+      size: plaintext.length,
+      width: attachment.width,
+      height: attachment.height,
+    };
+  }
+
+  private async downloadXChatMedia(conversationId: string, mediaHashKey: string, maxBytes: number): Promise<Buffer> {
+    // ton.x.com takes the conversation id in its usual colon form
+    const escape = (segment: string) => encodeURIComponent(segment).replace(/%3A/gi, ':');
+    const url = `${XCHAT_MEDIA_DOWNLOAD_BASE}/${escape(conversationId)}/${escape(mediaHashKey)}`;
+
+    const res = await this.fetchImpl(url, {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${TWITTER_WEB_BEARER_TOKEN}`,
+        cookie: `auth_token=${this.authToken}; ct0=${this.ct0}`,
+        'x-csrf-token': this.ct0,
+        accept: '*/*',
+        origin: 'https://x.com',
+        referer: 'https://x.com/',
+        'user-agent': TWITTER_USER_AGENT,
+      },
+      dispatcher: this.dispatcher,
+      signal: this.abortController?.signal,
+    });
+
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`media download failed (HTTP ${res.status})`);
+    }
+
+    // Encryption adds a 24-byte header and 17 bytes per 1024-byte chunk, about 2% in all
+    const maxEncryptedBytes = Math.ceil(maxBytes * 1.02) + 64;
+    const declaredLength = Number(res.headers.get('content-length') ?? 0);
+    if (declaredLength > maxEncryptedBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`media is ${declaredLength} bytes, over the ${maxBytes} byte limit`);
+    }
+
+    const encrypted = Buffer.from(await res.arrayBuffer());
+    if (encrypted.length > maxEncryptedBytes) {
+      throw new Error(`media is ${encrypted.length} bytes, over the ${maxBytes} byte limit`);
+    }
+    return encrypted;
+  }
+
+  private getServerRoot(): string {
+    const host: string = config.server?.host ?? '';
+    return /^https?:/.test(host) ? host : `https://${host}`;
+  }
+
+  private async pruneMediaCache(): Promise<void> {
+    const ttlHours = this.getConfig().mediaCacheTtlHours ?? DEFAULT_MEDIA_CACHE_TTL_HOURS;
+    try {
+      const removed = await pruneXChatMediaCache(ttlHours * 60 * 60 * 1000);
+      if (removed > 0) {
+        console.log(`[TwitterGroupClient] Pruned ${removed} cached media file(s) older than ${ttlHours}h`);
+      }
+    } catch (e: any) {
+      console.warn('[TwitterGroupClient] Failed to prune media cache:', e?.message ?? e);
+    }
   }
 
   private getOrCreateConversation(conversationId: string, isGroup: boolean): XChatConversationState {
