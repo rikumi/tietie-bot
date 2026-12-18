@@ -602,6 +602,7 @@ export const encodePlaintextMessageContents = (
 
 /** MediaType enum of MediaAttachment.type (thrift/product.thrift in xdevplatform/chat-xdk) */
 export const XCHAT_MEDIA_TYPE_IMAGE = 1;
+export const XCHAT_MEDIA_TYPE_GIF = 2;
 export const XCHAT_MEDIA_TYPE_NAMES: Record<number, string> = {
   1: 'image',
   2: 'gif',

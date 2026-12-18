@@ -4,6 +4,7 @@ import mime from 'mime-types';
 import { fetch as undiciFetch, ProxyAgent, type RequestInit as UndiciRequestInit, type Response as UndiciResponse } from 'undici';
 
 import config from '../config';
+import { type FfmpegInfo, type GifProfile, probeFfmpeg, transcodeToGif } from '../utils/ffmpeg';
 import {
   GenericClient,
   GenericMedia,
@@ -35,6 +36,7 @@ import {
   thriftStr,
   type ThriftStructMap,
   unwrapConversationKey,
+  XCHAT_MEDIA_TYPE_GIF,
   XCHAT_MEDIA_TYPE_IMAGE,
   XCHAT_MEDIA_TYPE_NAMES,
   type XChatMediaAttachment,
@@ -60,6 +62,22 @@ const XCHAT_MEDIA_DOWNLOAD_BASE = `${XCHAT_MEDIA_TON_BASE}/xchat_media`;
 const XCHAT_MEDIA_UPLOAD_PART_BYTES = 512 * 1024;
 /** Image formats that are uploaded as XChat image attachments; anything else is sent as a link */
 const UPLOADABLE_IMAGE_MIME_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+/** A GIF attachment on X is a real .gif file; larger ones are not accepted */
+const MAX_GIF_BYTES = 15 * 1024 * 1024;
+/** How clips are turned into GIFs, tried in order until the result fits */
+const ANIMATION_GIF_PROFILES: GifProfile[] = [
+  { maxWidth: 480, fps: 20, transparent: false },
+  { maxWidth: 320, fps: 10, transparent: false },
+];
+const STICKER_GIF_PROFILES: GifProfile[] = [{ maxWidth: 384, fps: 20, transparent: true }];
+
+interface OutgoingImageCandidate {
+  source: GenericMedia | GenericMediaThumbnail;
+  /** False for a still preview standing in for media X cannot show */
+  isOriginal: boolean;
+  /** Set when the source is a clip that has to become a GIF first */
+  gifProfiles?: GifProfile[];
+}
 const DEFAULT_MESSAGE_PULL_VERSION = 1788882958;
 const TWITTER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
@@ -89,6 +107,8 @@ export interface TwitterClientConfig {
   maxMediaBytes?: number;
   /** How long decrypted media stays in the local cache behind /xmedia (default 72 hours) */
   mediaCacheTtlHours?: number;
+  /** ffmpeg binary used to turn GIFs and video stickers into .gif files (default "ffmpeg" on the PATH) */
+  ffmpegPath?: string;
 }
 
 export interface XChatUserInfo {
@@ -226,6 +246,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   private running = false;
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
   private mediaCachePruneTimer: ReturnType<typeof setInterval> | undefined;
+  private ffmpeg: FfmpegInfo | undefined;
   private abortController: AbortController | undefined;
   private consecutiveErrors = 0;
   private rateLimitRemaining: number | undefined;
@@ -290,6 +311,13 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     await this.initializeSession();
     this.scheduleNextPoll(twitterConfig.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
 
+    this.ffmpeg = await probeFfmpeg(twitterConfig.ffmpegPath || 'ffmpeg');
+    if (!this.ffmpeg) {
+      console.log('[TwitterGroupClient] ffmpeg not found: GIFs are sent as links and video stickers as still previews');
+    } else if (!this.ffmpeg.hasLibvpxVp9) {
+      console.log('[TwitterGroupClient] ffmpeg has no libvpx-vp9 decoder: video stickers are converted without transparency');
+    }
+
     void this.pruneMediaCache();
     this.mediaCachePruneTimer = setInterval(() => void this.pruneMediaCache(), MEDIA_CACHE_PRUNE_INTERVAL_MS);
     this.mediaCachePruneTimer.unref();
@@ -351,7 +379,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     const candidates = this.pickOutgoingImages(message);
     for (const candidate of candidates) {
       try {
-        attachments.push(await this.uploadOutgoingImage(candidate.source, message.chatId, messageId, msgKey));
+        attachments.push(await this.uploadOutgoingImage(candidate, message.chatId, messageId, msgKey));
         attachedOriginal = candidate.isOriginal;
         break;
       } catch (e: any) {
@@ -948,11 +976,9 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
   /**
    * The images that can stand for a message's media on X, best first: the media itself when it is
-   * an image, then a still preview for stickers X cannot show (video and animated ones).
+   * an image or can be turned into a GIF, then a still preview for stickers X cannot show.
    */
-  private pickOutgoingImages(
-    message: MessageToSend,
-  ): Array<{ source: GenericMedia | GenericMediaThumbnail; isOriginal: boolean }> {
+  private pickOutgoingImages(message: MessageToSend): OutgoingImageCandidate[] {
     const { media } = message;
     if (!media) {
       const preview = message.bridgedMessage?.stickerPreview;
@@ -962,27 +988,51 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       return [{ source: media, isOriginal: true }];
     }
     if (media.type === 'sticker') {
+      const isVideo = media.mimeType.startsWith('video/');
       return [
-        ...(media.mimeType.startsWith('video/') ? [] : [{ source: media, isOriginal: true }]),
+        ...(!isVideo ? [{ source: media, isOriginal: true }] : []),
+        ...(isVideo && this.ffmpeg ? [{ source: media, isOriginal: true, gifProfiles: STICKER_GIF_PROFILES }] : []),
         ...(media.thumbnail ? [{ source: media.thumbnail, isOriginal: false }] : []),
       ];
+    }
+    // A "GIF" from another platform is usually a silent MP4; one that is a real .gif needs no ffmpeg
+    if (media.type === 'video' && media.isAnimation && (this.ffmpeg || media.mimeType === 'image/gif')) {
+      return [{ source: media, isOriginal: true, gifProfiles: ANIMATION_GIF_PROFILES }];
     }
     return [];
   }
 
+  /** Turn a clip into a GIF X accepts, moving to a smaller profile while the result is too large */
+  private async convertToGif(clip: Buffer, profiles: GifProfile[], maxBytes: number): Promise<Buffer> {
+    if (!this.ffmpeg) {
+      throw new Error('ffmpeg is not available');
+    }
+    let size = 0;
+    for (const profile of profiles) {
+      const gif = await transcodeToGif(this.ffmpeg, clip, profile);
+      if (gif.length <= maxBytes) return gif;
+      size = gif.length;
+    }
+    throw new Error(`the converted GIF is ${size} bytes, over the ${maxBytes} byte limit`);
+  }
+
   /** Read an image, encrypt it for one message and upload it; returns the attachment to put in that message */
   private async uploadOutgoingImage(
-    media: GenericMedia | GenericMediaThumbnail,
+    candidate: OutgoingImageCandidate,
     conversationId: string,
     messageId: string,
     messageKey: Buffer,
   ): Promise<XChatOutgoingMediaAttachment> {
+    const media = candidate.source;
     const maxBytes = this.getConfig().maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
     if (media.size !== undefined && media.size > maxBytes) {
       throw new Error(`image is ${media.size} bytes, over the ${maxBytes} byte limit`);
     }
 
-    const plaintext = await this.loadOutgoingMedia(media, maxBytes);
+    let plaintext = await this.loadOutgoingMedia(media, maxBytes);
+    if (candidate.gifProfiles && sniffMediaMimeType(plaintext) !== 'image/gif') {
+      plaintext = await this.convertToGif(plaintext, candidate.gifProfiles, Math.min(MAX_GIF_BYTES, maxBytes));
+    }
     const mimeType = sniffMediaMimeType(plaintext);
     if (!UPLOADABLE_IMAGE_MIME_TYPES.includes(mimeType)) {
       throw new Error(`unsupported image format ${mimeType}`);
@@ -1001,7 +1051,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     return {
       mediaHashKey,
       attachmentId,
-      mediaType: XCHAT_MEDIA_TYPE_IMAGE,
+      mediaType: mimeType === 'image/gif' ? XCHAT_MEDIA_TYPE_GIF : XCHAT_MEDIA_TYPE_IMAGE,
       width: size.width,
       height: size.height,
       filesizeBytes: encrypted.length,
