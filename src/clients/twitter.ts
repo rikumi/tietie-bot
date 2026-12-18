@@ -4,7 +4,14 @@ import mime from 'mime-types';
 import { fetch as undiciFetch, ProxyAgent, type RequestInit as UndiciRequestInit, type Response as UndiciResponse } from 'undici';
 
 import config from '../config';
-import { GenericClient, GenericMedia, GenericMessage, MessageToEdit, MessageToSend } from './base';
+import {
+  GenericClient,
+  GenericMedia,
+  GenericMediaThumbnail,
+  GenericMessage,
+  MessageToEdit,
+  MessageToSend,
+} from './base';
 import { applyMessageBridgingPrefix, prependMessageBridgingPrefix } from '.';
 import {
   buildFrankingData,
@@ -328,18 +335,29 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     const messageId = crypto.randomUUID();
     const msgKey = deriveMessageKey(keyEntry.key, this.selfUserId, messageId);
 
-    // Photos travel as encrypted attachments. Any other media, and a photo whose upload
-    // fails, is sent as a link in the text instead.
+    // Photos and stickers travel as encrypted image attachments. Any other media, and an image
+    // whose upload fails, is sent as a link in the text instead.
     const attachments: XChatOutgoingMediaAttachment[] = [];
-    if (message.media?.type === 'photo') {
+    let attachedOriginal = false;
+    const candidates = this.pickOutgoingImages(message);
+    for (const candidate of candidates) {
       try {
-        attachments.push(await this.uploadOutgoingImage(message.media, message.chatId, messageId, msgKey));
+        attachments.push(await this.uploadOutgoingImage(candidate.source, message.chatId, messageId, msgKey));
+        attachedOriginal = candidate.isOriginal;
+        break;
       } catch (e: any) {
-        console.warn('[TwitterGroupClient] Image upload failed, sending it as a link:', e?.message ?? e);
+        console.warn(
+          `[TwitterGroupClient] Upload of the ${candidate.isOriginal ? 'image' : 'still preview'} failed:`,
+          e?.message ?? e,
+        );
       }
     }
+    if (candidates.length > 0 && attachments.length === 0) {
+      console.warn('[TwitterGroupClient] No image could be attached, sending the media as a link');
+    }
 
-    const mediaLink = attachments.length === 0 ? message.media?.url ?? '' : '';
+    // The link stays whenever the media itself did not make it: nothing was attached, or only a still preview was
+    const mediaLink = attachedOriginal ? '' : message.media?.url ?? '';
     const text = `${message.text ?? ''} ${mediaLink}`.trim();
     if (!text && attachments.length === 0) {
       throw new Error('Cannot send empty Twitter XChat message');
@@ -796,15 +814,39 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     };
   }
 
-  /** Read a photo, encrypt it for one message and upload it; returns the attachment to put in that message */
+  /**
+   * The images that can stand for a message's media on X, best first: the media itself when it is
+   * an image, then a still preview for stickers X cannot show (video and animated ones).
+   */
+  private pickOutgoingImages(
+    message: MessageToSend,
+  ): Array<{ source: GenericMedia | GenericMediaThumbnail; isOriginal: boolean }> {
+    const { media } = message;
+    if (!media) {
+      const preview = message.bridgedMessage?.stickerPreview;
+      return preview ? [{ source: preview, isOriginal: false }] : [];
+    }
+    if (media.type === 'photo') {
+      return [{ source: media, isOriginal: true }];
+    }
+    if (media.type === 'sticker') {
+      return [
+        ...(media.mimeType.startsWith('video/') ? [] : [{ source: media, isOriginal: true }]),
+        ...(media.thumbnail ? [{ source: media.thumbnail, isOriginal: false }] : []),
+      ];
+    }
+    return [];
+  }
+
+  /** Read an image, encrypt it for one message and upload it; returns the attachment to put in that message */
   private async uploadOutgoingImage(
-    media: GenericMedia,
+    media: GenericMedia | GenericMediaThumbnail,
     conversationId: string,
     messageId: string,
     messageKey: Buffer,
   ): Promise<XChatOutgoingMediaAttachment> {
     const maxBytes = this.getConfig().maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
-    if (media.size > maxBytes) {
+    if (media.size !== undefined && media.size > maxBytes) {
       throw new Error(`image is ${media.size} bytes, over the ${maxBytes} byte limit`);
     }
 
@@ -836,7 +878,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     };
   }
 
-  private async loadOutgoingMedia(media: GenericMedia, maxBytes: number): Promise<Buffer> {
+  private async loadOutgoingMedia(media: GenericMedia | GenericMediaThumbnail, maxBytes: number): Promise<Buffer> {
     let data: Buffer;
     if (media.fetchData) {
       data = await media.fetchData();
