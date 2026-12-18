@@ -27,7 +27,8 @@
     "pollIntervalMs": 5500,
     "groupOnly": true,
     "maxMediaBytes": 20971520,
-    "mediaCacheTtlHours": 72
+    "mediaCacheTtlHours": 72,
+    "ffmpegPath": "ffmpeg"
   },
   "server": {
     "host": "example.com",

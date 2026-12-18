@@ -41,6 +41,8 @@ export interface GenericMedia {
   width?: number;
   height?: number;
   telegramFileId?: string;
+  /** A short, silent, looping clip: what chat apps call a GIF, whatever the file format */
+  isAnimation?: boolean;
   /** Reads the file from its source platform, for targets that re-upload it instead of linking `url` */
   fetchData?: () => Promise<Buffer>;
 }

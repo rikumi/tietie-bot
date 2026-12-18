@@ -319,6 +319,7 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
         thumbnail: thumbnailResult,
         width: Math.round(video.width * MEDIA_SCALING),
         height: Math.round(video.height * MEDIA_SCALING),
+        isAnimation: 'animation' in message || undefined,
       };
       result.media.url = await fileIdToUrl(fileId, fileUniqueId!, result.media?.mimeType);
     } else if (photo) {
