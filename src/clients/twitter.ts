@@ -1,226 +1,95 @@
-import crypto from 'crypto';
+import crypto from 'node:crypto';
 import { EventEmitter } from 'events';
-import mime from 'mime-types';
-import { fetch as undiciFetch, FormData as UndiciFormData, ProxyAgent, type RequestInit as UndiciRequestInit, type Response as UndiciResponse } from 'undici';
+import { fetch as undiciFetch, ProxyAgent, type RequestInit as UndiciRequestInit, type Response as UndiciResponse } from 'undici';
 
 import config from '../config';
-import { GenericClient, GenericMedia, GenericMessage, GenericMessageEntity, GenericMessageReaction, MessageToEdit, MessageToSend } from './base';
+import { GenericClient, GenericMessage, MessageToEdit, MessageToSend } from './base';
 import { applyMessageBridgingPrefix, prependMessageBridgingPrefix } from '.';
+import {
+  buildFrankingData,
+  decodePlaintextMessageContents,
+  decodeThriftStruct,
+  decryptWithSecretBox,
+  deriveMessageKey,
+  encodeMessageCreateEvent,
+  encodePlaintextMessageContents,
+  encryptWithSecretBox,
+  importP256PrivateKey,
+  signAndEncodeMessageEventSignature,
+  thriftStr,
+  type ThriftStructMap,
+  unwrapConversationKey,
+} from './twitter-xchat-crypto';
 
 const TWITTER_WEB_BEARER_TOKEN =
   'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
-const TWITTER_API_BASE = 'https://x.com/i/api/1.1';
-const TWITTER_UPLOAD_URL = 'https://upload.x.com/i/media/upload.json';
+const XCHAT_GRAPHQL_BASE = 'https://api.x.com/graphql';
+const QUERY_ID_GET_INITIAL_PAGE = 'YAfk8zGqRyZoqxfpotxgLA';
+const QUERY_ID_SEND_MESSAGE_CREATE = 'TWRPP7gnKwV_R8-tE-Dd3Q';
+const DEFAULT_MESSAGE_PULL_VERSION = 1788882958;
 const TWITTER_USER_AGENT =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const DEFAULT_POLL_INTERVAL_MS = 4000;
 const MAX_BACKOFF_MS = 60000;
-const MAX_DM_TEXT_LENGTH = 10000;
-const MEDIA_UPLOAD_CHUNK_SIZE = 2 * 1024 * 1024;
-const MEDIA_PROXY_TTL_MS = 1000 * 60 * 60 * 6;
-const MAX_MEDIA_PROXY_ENTRIES = 1000;
-const MAX_PROCESSED_MESSAGE_IDS = 5000;
-const MAX_RECENT_MESSAGES = 2000;
-const REACTION_CACHE_TTL_MS = 1000 * 60 * 60;
-
-const MAX_MEDIA_SIZE_BYTES = {
-  dm_image: 5 * 1024 * 1024,
-  dm_gif: 15 * 1024 * 1024,
-  dm_video: 15 * 1024 * 1024,
-} as const;
-
-const LEGACY_REACTION_KEY_TO_EMOJI: Record<string, string> = {
-  funny: '😂',
-  surprised: '😲',
-  sad: '😢',
-  like: '❤️',
-  excited: '🔥',
-  agree: '👍',
-  disagree: '👎',
-};
-
-const DM_COMMON_QUERY_PARAMS: Record<string, string> = {
-  nsfw_filtering_enabled: 'false',
-  filter_low_quality: 'false',
-  include_quality: 'all',
-  include_profile_interstitial_type: '1',
-  include_blocking: '1',
-  include_blocked_by: '1',
-  include_followed_by: '1',
-  include_want_retweets: '1',
-  include_mute_edge: '1',
-  include_can_dm: '1',
-  include_can_media_tag: '1',
-  include_ext_is_blue_verified: '1',
-  include_ext_verified_type: '1',
-  include_ext_profile_image_shape: '1',
-  skip_status: '1',
-  dm_secret_conversations_enabled: 'false',
-  krs_registration_enabled: 'true',
-  cards_platform: 'Web-12',
-  include_cards: '1',
-  include_ext_alt_text: 'true',
-  include_ext_limited_action_results: 'true',
-  include_quote_count: 'true',
-  include_reply_count: '1',
-  tweet_mode: 'extended',
-  include_ext_views: 'true',
-  include_groups: 'true',
-  include_inbox_timelines: 'true',
-  include_ext_media_color: 'true',
-  supports_reactions: 'true',
-  supports_edit: 'true',
-  include_ext_edit_control: 'true',
-  ext: 'mediaColor,altText,mediaStats,highlightedLabel,voiceInfo,editControl',
-};
+const MAX_PROCESSED_EVENTS = 5000;
 
 export interface TwitterClientConfig {
   username?: string;
   authToken?: string;
   ct0?: string;
+  identityPrivateKey?: string;
+  signingPrivateKey?: string;
+  publicKeyVersion?: string;
+  conversationKeys?: Record<string, { key: string; version: string }>;
   pollIntervalMs?: number;
   groupOnly?: boolean;
   conversationIds?: string[];
   proxy?: string;
 }
 
-export interface TwitterUser {
-  id_str?: string;
-  id?: number | string;
+export interface XChatUserInfo {
+  userId: string;
+  screenName?: string;
   name?: string;
-  screen_name?: string;
-  profile_image_url_https?: string;
+  avatarUrl?: string;
 }
 
-export interface TwitterConversation {
-  conversation_id: string;
-  type?: 'GROUP_DM' | 'ONE_TO_ONE' | string;
+interface ConversationKeyEntry {
+  version: string;
+  key: Buffer;
+}
+
+interface XChatConversationState {
+  conversationId: string;
+  isGroup: boolean;
   name?: string;
-  sort_event_id?: string;
-  participants?: Array<{ user_id: string }>;
+  conversationToken?: string;
+  participantIds: string[];
+  latestKeyVersion?: string;
+  keys: Map<string, Buffer>;
 }
 
-export interface TwitterUrlEntity {
-  url: string;
-  expanded_url?: string;
-  display_url?: string;
-  indices?: [number, number];
-}
-
-export interface TwitterMediaVariant {
-  bitrate?: number;
-  content_type?: string;
-  url: string;
-}
-
-export interface TwitterMediaObject {
-  id_str?: string;
-  type?: 'photo' | 'video' | 'animated_gif' | string;
-  url?: string;
-  media_url_https?: string;
-  original_info?: {
-    width?: number;
-    height?: number;
+interface DecodedXChatEvent {
+  sequenceId: string;
+  messageId: string;
+  senderId: string;
+  conversationId: string;
+  conversationToken?: string;
+  timestampMs: number;
+  messageCreate?: {
+    encryptedContents: Buffer;
+    conversationKeyVersion: string;
   };
-  sizes?: {
-    large?: { w?: number; h?: number };
-    medium?: { w?: number; h?: number };
-    small?: { w?: number; h?: number };
-    thumb?: { w?: number; h?: number };
+  keyChange?: {
+    keyVersion: string;
+    participantKeys: Array<{
+      userId: string;
+      encryptedKeyB64: string;
+      publicKeyVersion?: string;
+    }>;
   };
-  video_info?: {
-    variants?: TwitterMediaVariant[];
-  };
-}
-
-export interface TwitterMessageAttachment {
-  photo?: TwitterMediaObject;
-  video?: TwitterMediaObject;
-  animated_gif?: TwitterMediaObject;
-  tweet?: {
-    id?: string;
-    url?: string;
-    expanded_url?: string;
-    status?: {
-      id_str?: string;
-      user?: TwitterUser;
-    };
-  };
-  card?: {
-    url?: string;
-  };
-}
-
-export interface TwitterReplyData {
-  id: string;
-  time?: string;
-  sender_id?: string;
-  text?: string;
-  entities?: {
-    urls?: TwitterUrlEntity[];
-  };
-  attachment?: TwitterMessageAttachment;
-}
-
-export interface TwitterMessageReactionItem {
-  id?: string;
-  time?: string;
-  sender_id: string;
-  reaction_key?: string;
-  emoji_reaction?: string;
-}
-
-export interface TwitterMessageData {
-  id: string;
-  time?: string;
-  sender_id: string;
-  recipient_id?: string;
-  text?: string;
-  entities?: {
-    urls?: TwitterUrlEntity[];
-  };
-  attachment?: TwitterMessageAttachment;
-  reply_data?: TwitterReplyData;
-  message_reactions?: TwitterMessageReactionItem[];
-}
-
-export interface TwitterDMMessageEntry {
-  id: string;
-  time?: string;
-  conversation_id: string;
-  request_id?: string;
-  message_data: TwitterMessageData;
-}
-
-export interface TwitterDMReactionEntry {
-  id?: string;
-  time?: string;
-  conversation_id: string;
-  message_id: string;
-  sender_id: string;
-  reaction_key?: string;
-  emoji_reaction?: string;
-}
-
-export interface TwitterDMEntry {
-  message?: TwitterDMMessageEntry;
-  reaction_create?: TwitterDMReactionEntry;
-  reaction_delete?: TwitterDMReactionEntry;
-}
-
-export interface TwitterInboxState {
-  cursor?: string;
-  last_seen_event_id?: string;
-  entries?: TwitterDMEntry[];
-  users?: Record<string, TwitterUser>;
-  conversations?: Record<string, TwitterConversation>;
-}
-
-interface MediaProxyRecord {
-  url: string;
-  mimeType: string;
-  expiresAt: number;
+  signaturePublicKeyVersion?: string;
 }
 
 export type FetchFunction = (input: string, init?: UndiciRequestInit) => Promise<UndiciResponse>;
@@ -228,99 +97,73 @@ export type FetchFunction = (input: string, init?: UndiciRequestInit) => Promise
 export interface TwitterClientOptions {
   config?: TwitterClientConfig;
   fetchImpl?: FetchFunction;
-  serverHost?: string;
 }
 
-export const decodeHtmlEntities = (text: string): string => {
-  return text
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&#x27;/gi, "'")
-    .replace(/&#x2F;/gi, '/');
-};
+export const decodeXChatEncodedEvent = (encodedBase64: string): DecodedXChatEvent | null => {
+  try {
+    const { fields } = decodeThriftStruct(Buffer.from(encodedBase64, 'base64'));
+    const sequenceId = thriftStr(fields[1]) ?? '';
+    const messageId = thriftStr(fields[2]) ?? sequenceId;
+    const senderId = thriftStr(fields[3]) ?? '';
+    const conversationId = thriftStr(fields[4]) ?? '';
+    const conversationToken = thriftStr(fields[5]);
+    const timestampStr = thriftStr(fields[6]);
+    const timestampMs = timestampStr ? Number(timestampStr) : Date.now();
+    const payload = fields[7] as ThriftStructMap | undefined;
+    const signature = fields[9] as ThriftStructMap | undefined;
 
-export const resolveReactionEmoji = (reactionKey?: string, emojiReaction?: string): string | undefined => {
-  if (emojiReaction && emojiReaction.trim()) {
-    return emojiReaction.trim();
-  }
-  if (!reactionKey) return undefined;
-  const trimmed = reactionKey.trim();
-  if (!trimmed || trimmed === 'emoji') return undefined;
-  return LEGACY_REACTION_KEY_TO_EMOJI[trimmed] ?? trimmed;
-};
+    const result: DecodedXChatEvent = {
+      sequenceId,
+      messageId,
+      senderId,
+      conversationId,
+      conversationToken,
+      timestampMs: Number.isFinite(timestampMs) ? timestampMs : Date.now(),
+      signaturePublicKeyVersion: signature ? thriftStr(signature[2]) : undefined,
+    };
 
-export const expandMessageText = (
-  rawText: string,
-  urls: TwitterUrlEntity[] = [],
-  attachmentMediaUrl?: string,
-): { text: string; entities: GenericMessageEntity[] } => {
-  let text = decodeHtmlEntities(rawText);
-  const entities: GenericMessageEntity[] = [];
-
-  if (attachmentMediaUrl) {
-    text = text.split(attachmentMediaUrl).join('');
-  }
-
-  for (const urlEntity of urls) {
-    if (!urlEntity.url) continue;
-    if (attachmentMediaUrl && urlEntity.url === attachmentMediaUrl) continue;
-    const replacement = urlEntity.expanded_url || urlEntity.url;
-    text = text.split(urlEntity.url).join(replacement);
-  }
-
-  text = text.trim();
-
-  // Build link entities for expanded URLs still present in the text
-  const seenOffsets = new Set<number>();
-  for (const urlEntity of urls) {
-    if (attachmentMediaUrl && urlEntity.url === attachmentMediaUrl) continue;
-    const target = urlEntity.expanded_url || urlEntity.url;
-    if (!target || target === attachmentMediaUrl) continue;
-    let searchFrom = 0;
-    while (searchFrom < text.length) {
-      const idx = text.indexOf(target, searchFrom);
-      if (idx === -1) break;
-      if (!seenOffsets.has(idx)) {
-        seenOffsets.add(idx);
-        entities.push({
-          type: 'link',
-          offset: idx,
-          length: target.length,
-          url: target,
-        });
-      }
-      searchFrom = idx + target.length;
+    // payload field 1 = MessageCreateEvent
+    const createStruct = payload?.[1] as ThriftStructMap | undefined;
+    if (createStruct && Buffer.isBuffer(createStruct[100])) {
+      result.messageCreate = {
+        encryptedContents: createStruct[100],
+        conversationKeyVersion: thriftStr(createStruct[101]) ?? '',
+      };
     }
-  }
 
-  entities.sort((a, b) => a.offset - b.offset);
-  return { text, entities };
+    // payload field 3 = ConversationKeyChangeEvent
+    const keyChangeStruct = payload?.[3] as ThriftStructMap | undefined;
+    if (keyChangeStruct) {
+      const keyVersion = thriftStr(keyChangeStruct[1]) ?? '';
+      const rawList = (keyChangeStruct[2] as ThriftStructMap[] | undefined) ?? [];
+      const participantKeys = rawList
+        .map((item) => ({
+          userId: thriftStr(item[1]) ?? '',
+          encryptedKeyB64: thriftStr(item[2]) ?? '',
+          publicKeyVersion: thriftStr(item[3]),
+        }))
+        .filter((item) => item.userId && item.encryptedKeyB64);
+
+      if (keyVersion) {
+        result.keyChange = { keyVersion, participantKeys };
+      }
+    }
+
+    return result;
+  } catch {
+    return null;
+  }
 };
 
-const getMediaCategoryForMime = (mimeType: string): keyof typeof MAX_MEDIA_SIZE_BYTES | undefined => {
-  const normalized = mimeType.split(';')[0].trim().toLowerCase();
-  if (normalized === 'image/gif') return 'dm_gif';
-  if (normalized === 'image/jpeg' || normalized === 'image/jpg' || normalized === 'image/png' || normalized === 'image/webp') {
-    return 'dm_image';
-  }
-  if (normalized === 'video/mp4' || normalized === 'video/quicktime') {
-    return 'dm_video';
-  }
-  return undefined;
-};
-
-const normalizeUploadMimeType = (mimeType: string): string => {
-  const normalized = mimeType.split(';')[0].trim().toLowerCase();
-  return normalized === 'image/jpg' ? 'image/jpeg' : normalized;
+const parseRawKeyBuffer = (input: string): Buffer => {
+  const trimmed = input.trim();
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) return Buffer.from(trimmed, 'hex');
+  return Buffer.from(trimmed.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
 };
 
 export class TwitterGroupClient extends EventEmitter implements GenericClient {
   private readonly customConfig?: TwitterClientConfig;
   private readonly fetchImpl: FetchFunction;
-  private readonly serverHostOverride?: string;
 
   private dispatcher: ProxyAgent | undefined;
   private authToken = '';
@@ -328,38 +171,30 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   private selfUserId = '';
   private selfScreenName = '';
   private selfDisplayName = '';
+  private publicKeyVersion = '';
+  private identityPrivateKey: crypto.webcrypto.CryptoKey | undefined;
+  private signingPrivateKey: crypto.webcrypto.CryptoKey | undefined;
 
-  private cursor: string | undefined;
-  private initialized = false;
-  private reactionWriteUnsupported = false;
+  private maxSequenceId: string | undefined;
+  private messagePullVersion = DEFAULT_MESSAGE_PULL_VERSION;
   private running = false;
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
   private abortController: AbortController | undefined;
   private consecutiveErrors = 0;
 
-  private usersCache = new Map<string, TwitterUser>();
-  private conversationsCache = new Map<string, TwitterConversation>();
-  private conversationSortEventIds = new Map<string, string>();
-  private processedMessageIds = new Set<string>();
-  private recentMessages = new Map<string, GenericMessage>();
-  private knownMessageReactions = new Map<string, Map<string, GenericMessageReaction>>();
-  private mediaProxyMap = new Map<string, MediaProxyRecord>();
-  private messageReactionStackMap = new Map<string, string[]>();
+  private usersCache = new Map<string, XChatUserInfo>();
+  private conversations = new Map<string, XChatConversationState>();
+  private processedEventIds = new Set<string>();
+  private warnedMissingKeyConversations = new Set<string>();
 
   public constructor(options: TwitterClientOptions = {}) {
     super();
     this.customConfig = options.config;
     this.fetchImpl = options.fetchImpl ?? undiciFetch;
-    this.serverHostOverride = options.serverHost;
   }
 
   private getConfig(): TwitterClientConfig {
     return this.customConfig ?? config.twitter ?? {};
-  }
-
-  private getServerRoot(): string {
-    const host = this.serverHostOverride ?? config.server?.host ?? 'localhost';
-    return /^https?:/.test(host) ? host : 'https://' + host;
   }
 
   public async start(): Promise<void> {
@@ -375,18 +210,40 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     this.authToken = twitterConfig.authToken.trim();
     this.ct0 = twitterConfig.ct0.trim();
     this.selfScreenName = twitterConfig.username?.replace(/^@/, '') ?? '';
+    this.publicKeyVersion = twitterConfig.publicKeyVersion?.trim() ?? '';
     this.dispatcher = twitterConfig.proxy ? new ProxyAgent(twitterConfig.proxy) : undefined;
     this.abortController = new AbortController();
     this.running = true;
     this.consecutiveErrors = 0;
 
+    if (twitterConfig.identityPrivateKey) {
+      this.identityPrivateKey = await importP256PrivateKey(twitterConfig.identityPrivateKey, 'ECDH');
+    }
+    if (twitterConfig.signingPrivateKey) {
+      this.signingPrivateKey = await importP256PrivateKey(twitterConfig.signingPrivateKey, 'ECDSA');
+    }
+
+    // Load any static conversation keys provided in config
+    if (twitterConfig.conversationKeys) {
+      for (const [convId, entry] of Object.entries(twitterConfig.conversationKeys)) {
+        if (!entry?.key || !entry?.version) continue;
+        const state = this.getOrCreateConversation(convId, convId.startsWith('g'));
+        state.keys.set(entry.version, parseRawKeyBuffer(entry.key));
+        state.latestKeyVersion = entry.version;
+      }
+    }
+
     await this.initializeSession();
     this.scheduleNextPoll(twitterConfig.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
 
-    const groupCount = Array.from(this.conversationsCache.values()).filter(c => this.isGroupConversation(c.conversation_id)).length;
+    const groups = Array.from(this.conversations.values()).filter((c) => c.isGroup);
     console.log(
-      `[TwitterGroupClient] Started as @${this.selfScreenName || this.selfUserId} (${groupCount} group conversations discovered)`,
+      `[TwitterGroupClient] Started XChat client as @${this.selfScreenName || this.selfUserId} (${groups.length} group conversations discovered)`,
     );
+    for (const g of groups) {
+      const unlocked = g.latestKeyVersion ? `unlocked v${g.latestKeyVersion}` : 'locked (missing identityPrivateKey / cKey)';
+      console.log(`[TwitterGroupClient] Group: ${g.conversationId} (${g.name || 'Unnamed Group'}) [${unlocked}]`);
+    }
   }
 
   public async stop(): Promise<void> {
@@ -413,749 +270,408 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       applyMessageBridgingPrefix(message);
     }
 
-    let text = message.text ?? '';
-    let mediaId: string | undefined;
-
-    if (message.media?.url) {
-      try {
-        mediaId = await this.uploadMediaFromUrl(message.media);
-      } catch (e) {
-        console.warn('[TwitterGroupClient] Media upload failed, falling back to URL:', e);
-      }
-      if (!mediaId) {
-        text = `${text} ${message.media.url}`.trim();
-      }
+    const text = `${message.text ?? ''} ${message.media?.url ?? ''}`.trim();
+    if (!text) {
+      throw new Error('Cannot send empty Twitter XChat message');
     }
 
-    if (!text && !mediaId) {
-      throw new Error('Cannot send empty Twitter DM without text or media');
+    const conv = this.conversations.get(message.chatId);
+    const keyEntry = this.getLatestConversationKey(message.chatId);
+    if (!keyEntry) {
+      throw new Error(`No decrypted conversation key (cKey) available for XChat conversation ${message.chatId}`);
+    }
+    if (!this.signingPrivateKey || !this.publicKeyVersion) {
+      throw new Error('TwitterGroupClient requires signingPrivateKey and publicKeyVersion to send XChat messages');
+    }
+    if (!this.selfUserId) {
+      throw new Error('TwitterGroupClient selfUserId is not resolved');
     }
 
-    if (text.length > MAX_DM_TEXT_LENGTH) {
-      text = text.slice(0, MAX_DM_TEXT_LENGTH - 3) + '...';
-    }
+    const messageId = crypto.randomUUID();
+    const plaintextBuf = encodePlaintextMessageContents(text);
+    const msgKey = deriveMessageKey(keyEntry.key, this.selfUserId, messageId);
+    const encryptedContents = encryptWithSecretBox(plaintextBuf, msgKey);
+    const { frankingTag, encryptedNonce } = buildFrankingData(plaintextBuf, keyEntry.key, messageId, message.chatId);
 
-    const requestId = crypto.randomUUID();
-    const payload: Record<string, any> = {
+    const encodedCreateEvent = encodeMessageCreateEvent({
+      encryptedContents,
+      conversationKeyVersion: keyEntry.version,
+      frankingTag,
+      encryptedNonce,
+    });
+
+    const encodedSignature = await signAndEncodeMessageEventSignature({
+      messageId,
+      senderUserId: this.selfUserId,
+      conversationId: message.chatId,
+      conversationKeyVersion: keyEntry.version,
+      encryptedContents,
+      publicKeyVersion: this.publicKeyVersion,
+      signingPrivateKey: this.signingPrivateKey,
+    });
+
+    const variables = {
       conversation_id: message.chatId,
-      text,
-      request_id: requestId,
-      dm_users: false,
-      include_groups: true,
-      include_inbox_timelines: true,
-      supports_reactions: true,
-      cards_platform: 'Web-12',
-      include_cards: 1,
-      ext: DM_COMMON_QUERY_PARAMS.ext,
+      message_id: messageId,
+      conversation_token: conv?.conversationToken,
+      encoded_message_create_event: encodedCreateEvent,
+      encoded_message_event_signature: encodedSignature,
       ...(message.platformMessageExtra ?? {}),
     };
 
-    if (mediaId) {
-      payload.media_id = mediaId;
-    }
-    if (message.messageIdReplied) {
-      payload.reply_to_dm_id = message.messageIdReplied;
-    }
+    const resData = await this.xchatRequestJson<{
+      data?: {
+        xchat_send_create_message_event?: {
+          encoded_message_event?: string;
+        };
+      };
+      errors?: Array<{ message?: string }>;
+    }>(`${XCHAT_GRAPHQL_BASE}/${QUERY_ID_SEND_MESSAGE_CREATE}/SendMessageCreateMutation`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ variables: JSON.stringify(variables) }),
+    });
 
-    const data = await this.twitterRequestJson<{ entries?: TwitterDMEntry[]; users?: Record<string, TwitterUser> }>(
-      `${TWITTER_API_BASE}/dm/new2.json`,
-      {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-      },
-    );
-
-    if (data.users) {
-      this.mergeUsers(data.users);
+    if (resData.errors?.length) {
+      throw new Error(`XChat SendMessageCreateMutation error: ${resData.errors.map((e) => e.message).join('; ')}`);
     }
 
-    const sentEntry = data.entries?.find(entry => entry.message?.request_id === requestId)?.message
-      ?? data.entries?.find(entry => entry.message)?.message;
+    const encodedReturned = resData.data?.xchat_send_create_message_event?.encoded_message_event;
+    const decodedReturned = encodedReturned ? decodeXChatEncodedEvent(encodedReturned) : null;
+    const returnedId = decodedReturned?.messageId || messageId;
+    if (decodedReturned?.sequenceId) this.markEventProcessed(decodedReturned.sequenceId);
+    this.markEventProcessed(returnedId);
 
-    const sentMessageId = sentEntry?.id ?? sentEntry?.message_data?.id ?? requestId;
-    this.markMessageProcessed(sentMessageId);
-
-    const genericMessage: GenericMessage = {
+    return {
       ...message,
       clientName: 'twitter',
       text,
       chatId: message.chatId,
-      messageId: sentMessageId,
+      messageId: returnedId,
       userId: this.selfUserId,
       userHandle: this.selfScreenName || this.selfUserId,
       userDisplayName: this.selfDisplayName || this.selfScreenName || config.generalName,
       userLink: this.selfScreenName ? `https://x.com/${this.selfScreenName}` : undefined,
-      unixDate: sentEntry?.time ? Math.floor(Number(sentEntry.time) / 1000) : Math.floor(Date.now() / 1000),
-      platformMessage: sentEntry ?? data,
+      unixDate: Math.floor((decodedReturned?.timestampMs ?? Date.now()) / 1000),
+      platformMessage: decodedReturned ?? resData,
     };
-
-    this.recordRecentMessage(genericMessage);
-    return genericMessage;
   }
 
   public async editMessage(_message: MessageToEdit): Promise<void> {
-    // Standard Twitter/X Web DM API does not reliably support editing messages across accounts.
+    // Plain-text v1 does not edit XChat messages.
   }
 
-  public async applyReaction(reaction: GenericMessageReaction): Promise<void> {
-    if (!this.authToken || !this.ct0) return;
-
-    if (reaction.isRetracted) {
-      await this.retractReaction(reaction);
-      return;
-    }
-
-    const { chatId, messageId, reaction: emoji } = reaction;
-    const key = `${chatId}|${messageId}`;
-    const existing = this.messageReactionStackMap.get(key) ?? [];
-    this.messageReactionStackMap.set(key, [...existing, emoji]);
-    const timer = setTimeout(() => this.messageReactionStackMap.delete(key), REACTION_CACHE_TTL_MS);
-    timer.unref?.();
-
-    await this.postReactionMutation('new', chatId, messageId, emoji);
-  }
-
-  public async retractReaction(reaction: GenericMessageReaction): Promise<void> {
-    if (!this.authToken || !this.ct0) return;
-
-    const { chatId, messageId, reaction: emoji } = reaction;
-    const key = `${chatId}|${messageId}`;
-    const existing = this.messageReactionStackMap.get(key) ?? [];
-    const remaining = existing.filter(e => e !== emoji);
-    const previousEmoji = remaining.slice(-1)[0];
-
-    if (previousEmoji) {
-      this.messageReactionStackMap.set(key, remaining);
-      await this.postReactionMutation('new', chatId, messageId, previousEmoji);
-      return;
-    }
-
-    this.messageReactionStackMap.delete(key);
-    await this.postReactionMutation('delete', chatId, messageId, emoji);
-  }
-
-  public registerMediaProxy(url: string, mimeType: string): string {
-    this.cleanupExpiredMediaProxies();
-    const token = crypto.randomBytes(16).toString('hex');
-    this.mediaProxyMap.set(token, {
-      url,
-      mimeType,
-      expiresAt: Date.now() + MEDIA_PROXY_TTL_MS,
-    });
-    if (this.mediaProxyMap.size > MAX_MEDIA_PROXY_ENTRIES) {
-      const oldestKey = this.mediaProxyMap.keys().next().value;
-      if (oldestKey) this.mediaProxyMap.delete(oldestKey);
-    }
-
-    const ext = mime.extension(mimeType);
-    return `${this.getServerRoot()}/xmedia/${token}${ext ? '.' + ext : ''}`;
-  }
-
-  public async fetchProxiedMedia(token: string): Promise<{
+  /** Retained for compatibility with src/server/routes/twitter-file.ts */
+  public async fetchProxiedMedia(_token: string): Promise<{
     status: number;
     contentType: string;
     contentLength?: string;
     buffer: Buffer;
   } | null> {
-    const record = this.mediaProxyMap.get(token);
-    if (!record || record.expiresAt < Date.now()) {
-      this.mediaProxyMap.delete(token);
-      return null;
-    }
-
-    const res = await this.twitterFetch(record.url, { method: 'GET' });
-    const arrayBuffer = await res.arrayBuffer();
-    return {
-      status: res.status,
-      contentType: res.headers.get('content-type') || record.mimeType || 'application/octet-stream',
-      contentLength: res.headers.get('content-length') ?? String(arrayBuffer.byteLength),
-      buffer: Buffer.from(arrayBuffer),
-    };
+    return null;
   }
 
   public async pollOnce(): Promise<void> {
-    if (!this.initialized) {
-      await this.initializeSession();
-      return;
-    }
-
-    const state = await this.fetchInboxState(false);
-    const updatedConversations = this.collectConversationsNeedingBackfill(state);
-    this.hydrateInboxState(state, true);
-
-    for (const conversationId of updatedConversations) {
-      if (!this.running) break;
-      try {
-        const timeline = await this.fetchConversationTimeline(conversationId);
-        if (timeline) {
-          this.hydrateInboxState(timeline, true);
-        }
-      } catch (e: any) {
-        if (e?.name === 'AbortError') return;
-        console.warn(`[TwitterGroupClient] Failed to backfill conversation ${conversationId}:`, e?.message ?? e);
-      }
-    }
+    const page = await this.fetchInitialXChatPage(this.maxSequenceId);
+    await this.processInboxPage(page, true);
   }
 
   private async initializeSession(): Promise<void> {
-    const state = await this.fetchInboxState(true);
-    this.hydrateInboxState(state, false);
-    this.initialized = true;
+    const page = await this.fetchInitialXChatPage(undefined);
+    await this.processInboxPage(page, false);
+  }
+
+  private async fetchInitialXChatPage(maxLocalSequenceId?: string): Promise<any> {
+    const variables: Record<string, any> = {
+      query_settings: {
+        conversation_event_limit: 50,
+        inbox_conversation_event_limit: 10,
+        inbox_conversation_limit: 20,
+        user_event_limit: 100,
+      },
+      message_pull_version: this.messagePullVersion,
+      include_all_group_member_user_objects: true,
+      include_participants_results_for_inbox_preview: true,
+    };
+    if (maxLocalSequenceId) {
+      variables.max_local_sequence_id = maxLocalSequenceId;
+    }
+    const features = { android_profile_dark_images_fetch_enabled: false };
+    const url = `${XCHAT_GRAPHQL_BASE}/${QUERY_ID_GET_INITIAL_PAGE}/GetInitialXChatPageQuery?variables=${encodeURIComponent(
+      JSON.stringify(variables),
+    )}&features=${encodeURIComponent(JSON.stringify(features))}`;
+
+    const data = await this.xchatRequestJson<{ data?: { get_initial_chat_page?: any }; errors?: any[] }>(url, {
+      method: 'GET',
+      signal: this.abortController?.signal,
+    });
+
+    if (data.errors?.length && !data.data?.get_initial_chat_page) {
+      throw new Error(`GetInitialXChatPageQuery failed: ${JSON.stringify(data.errors)}`);
+    }
+    const page = data.data?.get_initial_chat_page;
+    if (!page) {
+      throw new Error('GetInitialXChatPageQuery returned empty get_initial_chat_page');
+    }
+    return page;
+  }
+
+  private async processInboxPage(page: any, emitEvents: boolean): Promise<void> {
+    if (page.max_user_sequence_id) {
+      this.maxSequenceId = String(page.max_user_sequence_id);
+    }
+    if (typeof page.message_pull_version === 'number') {
+      this.messagePullVersion = page.message_pull_version;
+    }
+
+    const items: any[] = page.items ?? [];
+
+    // First pass: cache users, conversation metadata, and infer selfUserId
+    for (const item of items) {
+      const detail = item.conversation_detail;
+      const convId: string | undefined = detail?.conversation_id;
+      if (!convId) continue;
+
+      const isGroup = detail.__typename === 'XChatGroupConversationDetail' || convId.startsWith('g');
+      const conv = this.getOrCreateConversation(convId, isGroup);
+
+      const inviteName = detail.group_metadata?.group_invite_details?.group_name;
+      if (inviteName) conv.name = inviteName;
+
+      this.cacheUsersFromResults(detail.participants_results);
+      this.cacheUsersFromResults(detail.group_members_results);
+      if (detail.group_created_by_user_results) {
+        this.cacheUsersFromResults([detail.group_created_by_user_results]);
+      }
+
+      const memberIds: string[] = [
+        ...(detail.group_members_results ?? []).map((u: any) => String(u.rest_id)).filter(Boolean),
+        ...(detail.participants_results ?? []).map((u: any) => String(u.rest_id)).filter(Boolean),
+      ];
+      if (memberIds.length > 0) {
+        conv.participantIds = Array.from(new Set(memberIds));
+      }
+    }
 
     if (!this.selfUserId) {
-      this.inferSelfUserId(state);
+      this.inferSelfUserId();
     }
 
-    for (const conv of this.conversationsCache.values()) {
-      if (this.isGroupConversation(conv.conversation_id)) {
-        console.log(`[TwitterGroupClient] Group conversation: ${conv.conversation_id} (${conv.name || 'Unnamed Group'})`);
+    // Second pass: unwrap conversation keys and process message events
+    for (const item of items) {
+      const detail = item.conversation_detail;
+      const convId: string | undefined = detail?.conversation_id;
+      if (!convId) continue;
+      const conv = this.getOrCreateConversation(convId, detail.__typename === 'XChatGroupConversationDetail' || convId.startsWith('g'));
+
+      // Process key change events first so cKeys are ready before decrypting messages
+      const keyEvents: string[] = item.latest_conversation_key_change_events ?? [];
+      for (const rawEv of keyEvents) {
+        if (typeof rawEv !== 'string') continue;
+        const decoded = decodeXChatEncodedEvent(rawEv);
+        if (!decoded) continue;
+        if (decoded.conversationToken) conv.conversationToken = decoded.conversationToken;
+        if (decoded.keyChange) {
+          await this.handleKeyChangeEvent(conv, decoded);
+        }
+      }
+
+      // Process message events in chronological order
+      const rawMessages: string[] = item.latest_message_events ?? [];
+      const decodedMessages = rawMessages
+        .filter((ev): ev is string => typeof ev === 'string')
+        .map(decodeXChatEncodedEvent)
+        .filter((ev): ev is DecodedXChatEvent => ev !== null)
+        .sort((a, b) => a.timestampMs - b.timestampMs);
+
+      for (const ev of decodedMessages) {
+        if (ev.conversationToken) conv.conversationToken = ev.conversationToken;
+        if (!this.publicKeyVersion && ev.senderId === this.selfUserId && ev.signaturePublicKeyVersion) {
+          this.publicKeyVersion = ev.signaturePublicKeyVersion;
+        }
+        if (ev.keyChange) {
+          await this.handleKeyChangeEvent(conv, ev);
+        }
+        if (ev.messageCreate) {
+          await this.handleMessageCreateEvent(conv, ev, emitEvents);
+        }
       }
     }
   }
 
-  private async fetchInboxState(includeDmUsers: boolean): Promise<TwitterInboxState> {
-    const params = new URLSearchParams({
-      ...DM_COMMON_QUERY_PARAMS,
-      dm_users: includeDmUsers ? 'true' : 'false',
-    });
+  private async handleKeyChangeEvent(conv: XChatConversationState, ev: DecodedXChatEvent): Promise<void> {
+    const kc = ev.keyChange;
+    if (!kc) return;
 
-    const data = await this.twitterRequestJson<{ inbox_initial_state?: TwitterInboxState }>(
-      `${TWITTER_API_BASE}/dm/inbox_initial_state.json?${params.toString()}`,
-      {
-        method: 'GET',
-        signal: this.abortController?.signal,
-      },
-    );
-
-    if (!data.inbox_initial_state) {
-      throw new Error('Twitter inbox_initial_state response did not contain inbox_initial_state');
+    const myEntry = kc.participantKeys.find((p) => p.userId === this.selfUserId);
+    if (myEntry?.publicKeyVersion && !this.publicKeyVersion) {
+      this.publicKeyVersion = myEntry.publicKeyVersion;
     }
 
-    return data.inbox_initial_state;
-  }
-
-  private async fetchConversationTimeline(conversationId: string): Promise<TwitterInboxState | undefined> {
-    const params = new URLSearchParams({
-      ...DM_COMMON_QUERY_PARAMS,
-      dm_users: 'false',
-    });
-
-    const data = await this.twitterRequestJson<{ conversation_timeline?: TwitterInboxState }>(
-      `${TWITTER_API_BASE}/dm/conversation/${encodeURIComponent(conversationId)}.json?${params.toString()}`,
-      {
-        method: 'GET',
-        signal: this.abortController?.signal,
-      },
-    );
-
-    return data.conversation_timeline;
-  }
-
-  private collectConversationsNeedingBackfill(state: TwitterInboxState): string[] {
-    if (!state.conversations) return [];
-    const entryIdsInSnapshot = new Set<string>();
-    for (const entry of state.entries ?? []) {
-      const id = entry.message?.id || entry.message?.message_data?.id;
-      if (id) entryIdsInSnapshot.add(id);
+    if (conv.keys.has(kc.keyVersion)) {
+      conv.latestKeyVersion = kc.keyVersion;
+      return;
     }
 
-    const toBackfill: string[] = [];
-    for (const [id, conv] of Object.entries(state.conversations)) {
-      const conversationId = conv.conversation_id || id;
-      const sortEventId = conv.sort_event_id;
-      if (!sortEventId) continue;
+    if (!myEntry || !this.identityPrivateKey) return;
 
-      const prevSortEventId = this.conversationSortEventIds.get(conversationId);
-      if (
-        prevSortEventId !== sortEventId &&
-        this.shouldHandleConversation(conversationId, conv) &&
-        !this.processedMessageIds.has(sortEventId) &&
-        !entryIdsInSnapshot.has(sortEventId)
-      ) {
-        toBackfill.push(conversationId);
+    try {
+      const encryptedBytes = Buffer.from(myEntry.encryptedKeyB64, 'base64');
+      const unwrapped = await unwrapConversationKey(encryptedBytes, this.identityPrivateKey);
+      if (unwrapped && unwrapped.length === 32) {
+        conv.keys.set(kc.keyVersion, unwrapped);
+        conv.latestKeyVersion = kc.keyVersion;
       }
+    } catch (e: any) {
+      console.warn(`[TwitterGroupClient] Failed to unwrap cKey v${kc.keyVersion} for ${conv.conversationId}:`, e?.message ?? e);
     }
-    return toBackfill;
   }
 
-  private inferSelfUserId(state: TwitterInboxState): void {
-    const configuredUsername = this.selfScreenName.toLowerCase();
-    if (configuredUsername && state.users) {
-      for (const user of Object.values(state.users)) {
-        if (user.screen_name?.toLowerCase() === configuredUsername && user.id_str) {
-          this.selfUserId = user.id_str;
-          this.selfScreenName = user.screen_name;
-          this.selfDisplayName = user.name ?? user.screen_name;
+  private async handleMessageCreateEvent(
+    conv: XChatConversationState,
+    ev: DecodedXChatEvent,
+    emitEvents: boolean,
+  ): Promise<void> {
+    const dedupeKey = ev.sequenceId || ev.messageId;
+    if (!dedupeKey || this.processedEventIds.has(dedupeKey) || this.processedEventIds.has(ev.messageId)) {
+      return;
+    }
+    this.markEventProcessed(dedupeKey);
+    if (ev.messageId) this.markEventProcessed(ev.messageId);
+
+    if (!emitEvents) return;
+    if (!this.shouldHandleConversation(conv)) return;
+    if (ev.senderId === this.selfUserId) return;
+
+    const mc = ev.messageCreate;
+    if (!mc) return;
+
+    const cKey = conv.keys.get(mc.conversationKeyVersion) ?? this.getLatestConversationKey(conv.conversationId)?.key;
+    if (!cKey) {
+      if (!this.warnedMissingKeyConversations.has(conv.conversationId)) {
+        this.warnedMissingKeyConversations.add(conv.conversationId);
+        console.warn(
+          `[TwitterGroupClient] Received encrypted message in ${conv.conversationId} (cKey v${mc.conversationKeyVersion}), but no decryption key is configured. Please set twitter.identityPrivateKey (or twitter.conversationKeys) in config.json.`,
+        );
+      }
+      return;
+    }
+
+    const msgKey = deriveMessageKey(cKey, ev.senderId, ev.messageId);
+    const decrypted = decryptWithSecretBox(mc.encryptedContents, msgKey);
+    if (!decrypted) {
+      console.warn(`[TwitterGroupClient] Failed to decrypt message ${ev.messageId} in ${conv.conversationId}`);
+      return;
+    }
+
+    const { text } = decodePlaintextMessageContents(decrypted);
+    const trimmedText = text.trim();
+    if (!trimmedText) return;
+
+    const sender = this.usersCache.get(ev.senderId);
+    const genericMessage: GenericMessage = {
+      clientName: 'twitter',
+      text: trimmedText,
+      userId: ev.senderId,
+      userHandle: sender?.screenName || ev.senderId,
+      userDisplayName: sender?.name || sender?.screenName || ev.senderId,
+      userLink: sender?.screenName ? `https://x.com/${sender.screenName}` : undefined,
+      userAvatarUrl: sender?.avatarUrl,
+      chatId: conv.conversationId,
+      messageId: ev.messageId,
+      unixDate: Math.floor(ev.timestampMs / 1000),
+      platformMessage: ev,
+    };
+
+    this.emit('message', genericMessage);
+  }
+
+  private getOrCreateConversation(conversationId: string, isGroup: boolean): XChatConversationState {
+    let state = this.conversations.get(conversationId);
+    if (!state) {
+      state = {
+        conversationId,
+        isGroup,
+        participantIds: [],
+        keys: new Map(),
+      };
+      this.conversations.set(conversationId, state);
+    } else if (isGroup) {
+      state.isGroup = true;
+    }
+    return state;
+  }
+
+  private getLatestConversationKey(conversationId: string): ConversationKeyEntry | undefined {
+    const conv = this.conversations.get(conversationId);
+    if (!conv || conv.keys.size === 0) return undefined;
+    if (conv.latestKeyVersion && conv.keys.has(conv.latestKeyVersion)) {
+      return { version: conv.latestKeyVersion, key: conv.keys.get(conv.latestKeyVersion)! };
+    }
+    const [version, key] = Array.from(conv.keys.entries()).slice(-1)[0];
+    return { version, key };
+  }
+
+  private cacheUsersFromResults(results: any[] | undefined): void {
+    if (!Array.isArray(results)) return;
+    for (const item of results) {
+      const userId = item?.rest_id ? String(item.rest_id) : item?.result?.rest_id ? String(item.result.rest_id) : '';
+      if (!userId) continue;
+      const core = item?.result?.core;
+      const avatar = item?.result?.avatar?.image_url as string | undefined;
+      const prev = this.usersCache.get(userId);
+      this.usersCache.set(userId, {
+        userId,
+        screenName: core?.screen_name ?? prev?.screenName,
+        name: core?.name ?? prev?.name,
+        avatarUrl: avatar ? avatar.replace(/_normal(\.\w+)$/, '_400x400$1') : prev?.avatarUrl,
+      });
+    }
+  }
+
+  private inferSelfUserId(): void {
+    const configuredScreenName = this.selfScreenName.toLowerCase();
+    if (configuredScreenName) {
+      for (const user of this.usersCache.values()) {
+        if (user.screenName?.toLowerCase() === configuredScreenName) {
+          this.selfUserId = user.userId;
+          this.selfScreenName = user.screenName;
+          this.selfDisplayName = user.name || user.screenName;
           return;
         }
       }
     }
 
-    // Fallback: user present in every conversation is the authenticated account
-    const conversations = Object.values(state.conversations ?? {}).filter(c => (c.participants?.length ?? 0) > 0);
-    if (conversations.length === 0) return;
+    // Fallback: user present in every discovered conversation
+    const convsWithMembers = Array.from(this.conversations.values()).filter((c) => c.participantIds.length > 0);
+    if (convsWithMembers.length === 0) return;
 
-    const candidateIds = new Set(conversations[0].participants!.map(p => p.user_id));
-    for (const conv of conversations.slice(1)) {
-      const participantIds = new Set(conv.participants!.map(p => p.user_id));
-      for (const id of candidateIds) {
-        if (!participantIds.has(id)) {
-          candidateIds.delete(id);
-        }
+    const candidates = new Set(convsWithMembers[0].participantIds);
+    for (const conv of convsWithMembers.slice(1)) {
+      const members = new Set(conv.participantIds);
+      for (const id of candidates) {
+        if (!members.has(id)) candidates.delete(id);
       }
     }
 
-    if (candidateIds.size === 1) {
-      const [id] = candidateIds;
+    if (candidates.size === 1) {
+      const [id] = candidates;
       this.selfUserId = id;
       const user = this.usersCache.get(id);
       if (user) {
-        this.selfScreenName = user.screen_name ?? this.selfScreenName;
-        this.selfDisplayName = user.name ?? this.selfScreenName;
+        this.selfScreenName = user.screenName ?? this.selfScreenName;
+        this.selfDisplayName = user.name ?? user.screenName ?? this.selfDisplayName;
       }
     }
   }
 
-  private hydrateInboxState(state: TwitterInboxState, emitEvents: boolean): void {
-    if (state.cursor) {
-      this.cursor = state.cursor;
-    }
-    if (state.users) {
-      this.mergeUsers(state.users);
-    }
-    if (state.conversations) {
-      for (const [id, conv] of Object.entries(state.conversations)) {
-        const conversationId = conv.conversation_id || id;
-        this.conversationsCache.set(conversationId, {
-          ...this.conversationsCache.get(conversationId),
-          ...conv,
-          conversation_id: conversationId,
-        });
-        if (conv.sort_event_id) {
-          this.conversationSortEventIds.set(conversationId, conv.sort_event_id);
-        }
-      }
-    }
-
-    const entries = [...(state.entries ?? [])].sort((a, b) => {
-      const timeA = Number(a.message?.time ?? a.reaction_create?.time ?? a.reaction_delete?.time ?? 0);
-      const timeB = Number(b.message?.time ?? b.reaction_create?.time ?? b.reaction_delete?.time ?? 0);
-      return timeA - timeB;
-    });
-
-    for (const entry of entries) {
-      if (entry.message) {
-        this.handleIncomingMessageEntry(entry.message, emitEvents);
-      } else if (entry.reaction_create && emitEvents) {
-        this.handleIncomingReactionEntry(entry.reaction_create, false);
-      } else if (entry.reaction_delete && emitEvents) {
-        this.handleIncomingReactionEntry(entry.reaction_delete, true);
-      }
-    }
-  }
-
-  private handleIncomingMessageEntry(entry: TwitterDMMessageEntry, emitEvent: boolean): void {
-    const messageId = entry.id || entry.message_data?.id;
-    if (!messageId) {
-      return;
-    }
-
-    if (entry.message_data?.message_reactions !== undefined) {
-      this.syncMessageReactionsSnapshot(entry.conversation_id, messageId, entry.message_data.message_reactions, emitEvent);
-    }
-
-    if (this.processedMessageIds.has(messageId)) {
-      return;
-    }
-    this.markMessageProcessed(messageId);
-
-    const genericMessage = this.transformMessageEntry(entry);
-    this.recordRecentMessage(genericMessage);
-
-    if (!emitEvent) return;
-    if (!this.shouldHandleConversation(entry.conversation_id)) return;
-    if (entry.message_data.sender_id === this.selfUserId) return;
-    if (!genericMessage.text && !genericMessage.media) return;
-
-    this.emit('message', genericMessage);
-  }
-
-  private syncMessageReactionsSnapshot(
-    conversationId: string,
-    messageId: string,
-    reactions: TwitterMessageReactionItem[],
-    emitEvents: boolean,
-  ): void {
-    if (!this.shouldHandleConversation(conversationId)) return;
-
-    const nextMap = new Map<string, GenericMessageReaction>();
-    for (const item of reactions) {
-      if (item.sender_id === this.selfUserId) continue;
-      const emoji = resolveReactionEmoji(item.reaction_key, item.emoji_reaction);
-      if (!emoji) continue;
-      const user = this.usersCache.get(item.sender_id);
-      const key = `${item.sender_id}|${emoji}`;
-      nextMap.set(key, {
-        clientName: 'twitter',
-        chatId: conversationId,
-        messageId,
-        reaction: emoji,
-        isRetracted: false,
-        userId: item.sender_id,
-        userDisplayName: user?.name || user?.screen_name || item.sender_id,
-      });
-    }
-
-    const prevMap = this.knownMessageReactions.get(messageId);
-    this.knownMessageReactions.set(messageId, nextMap);
-    if (this.knownMessageReactions.size > MAX_RECENT_MESSAGES) {
-      const oldestKey = this.knownMessageReactions.keys().next().value;
-      if (oldestKey) this.knownMessageReactions.delete(oldestKey);
-    }
-
-    if (!emitEvents) return;
-
-    for (const [key, reaction] of nextMap.entries()) {
-      if (!prevMap?.has(key)) {
-        this.emit('reaction', reaction);
-      }
-    }
-    if (prevMap) {
-      for (const [key, prevReaction] of prevMap.entries()) {
-        if (!nextMap.has(key)) {
-          this.emit('reaction', { ...prevReaction, isRetracted: true });
-        }
-      }
-    }
-  }
-
-  private handleIncomingReactionEntry(entry: TwitterDMReactionEntry, isRetracted: boolean): void {
-    if (!this.shouldHandleConversation(entry.conversation_id)) return;
-    if (entry.sender_id === this.selfUserId) return;
-
-    const emoji = resolveReactionEmoji(entry.reaction_key, entry.emoji_reaction);
-    if (!emoji) return;
-
-    const user = this.usersCache.get(entry.sender_id);
-    const reaction: GenericMessageReaction = {
-      clientName: 'twitter',
-      chatId: entry.conversation_id,
-      messageId: entry.message_id,
-      reaction: emoji,
-      isRetracted,
-      userId: entry.sender_id,
-      userDisplayName: user?.name || user?.screen_name || entry.sender_id,
-    };
-
-    this.emit('reaction', reaction);
-  }
-
-  private transformMessageEntry(entry: TwitterDMMessageEntry): GenericMessage {
-    const data = entry.message_data;
-    const sender = this.usersCache.get(data.sender_id);
-    const media = this.extractMedia(data.attachment);
-    const attachmentShortUrl =
-      data.attachment?.photo?.url ??
-      data.attachment?.video?.url ??
-      data.attachment?.animated_gif?.url;
-
-    const { text: baseText, entities } = expandMessageText(
-      data.text ?? '',
-      data.entities?.urls ?? [],
-      media ? attachmentShortUrl : undefined,
-    );
-
-    let text = baseText;
-    const tweetUrl = this.extractAttachedTweetUrl(data.attachment);
-    if (tweetUrl && !text.includes(tweetUrl)) {
-      text = text ? `${text}\n${tweetUrl}` : tweetUrl;
-    }
-
-    const messageReplied = data.reply_data
-      ? this.resolveRepliedMessage(entry.conversation_id, data.reply_data)
-      : undefined;
-
-    const replyAuthor = data.reply_data?.sender_id ? this.usersCache.get(data.reply_data.sender_id) : undefined;
-    const timestampMs = Number(data.time ?? entry.time ?? Date.now());
-
-    return {
-      clientName: 'twitter',
-      text,
-      userId: data.sender_id,
-      userHandle: sender?.screen_name ?? data.sender_id,
-      userDisplayName: sender?.name || sender?.screen_name || data.sender_id,
-      userLink: sender?.screen_name ? `https://x.com/${sender.screen_name}` : undefined,
-      userAvatarUrl: sender?.profile_image_url_https?.replace(/_normal(\.\w+)$/, '_400x400$1'),
-      chatId: entry.conversation_id,
-      messageId: entry.id || data.id,
-      unixDate: Number.isFinite(timestampMs) ? Math.floor(timestampMs / 1000) : Math.floor(Date.now() / 1000),
-      media,
-      entities: entities.length > 0 ? entities : undefined,
-      messageIdReplied: data.reply_data?.id,
-      userIdReplied: data.reply_data?.sender_id,
-      userNameReplied: replyAuthor?.name || replyAuthor?.screen_name || data.reply_data?.sender_id,
-      userLinkReplied: replyAuthor?.screen_name ? `https://x.com/${replyAuthor.screen_name}` : undefined,
-      messageReplied,
-      platformMessage: entry,
-    };
-  }
-
-  private resolveRepliedMessage(conversationId: string, replyData: TwitterReplyData): GenericMessage {
-    const cached = this.recentMessages.get(replyData.id);
-    if (cached) return cached;
-
-    const sender = replyData.sender_id ? this.usersCache.get(replyData.sender_id) : undefined;
-    const media = this.extractMedia(replyData.attachment);
-    const { text } = expandMessageText(replyData.text ?? '', replyData.entities?.urls ?? []);
-
-    return {
-      clientName: 'twitter',
-      text,
-      userId: replyData.sender_id ?? '',
-      userHandle: sender?.screen_name ?? replyData.sender_id,
-      userDisplayName: sender?.name || sender?.screen_name || replyData.sender_id,
-      userLink: sender?.screen_name ? `https://x.com/${sender.screen_name}` : undefined,
-      chatId: conversationId,
-      messageId: replyData.id,
-      unixDate: replyData.time ? Math.floor(Number(replyData.time) / 1000) : undefined,
-      media,
-    };
-  }
-
-  private extractMedia(attachment?: TwitterMessageAttachment): GenericMedia | undefined {
-    if (!attachment) return undefined;
-
-    if (attachment.photo?.media_url_https) {
-      const photo = attachment.photo;
-      const sourceUrl = photo.media_url_https!;
-      const mimeType = (mime.lookup(sourceUrl.split('?')[0]) || 'image/jpeg') as string;
-      const width = photo.original_info?.width ?? photo.sizes?.large?.w;
-      const height = photo.original_info?.height ?? photo.sizes?.large?.h;
-      return {
-        type: 'photo',
-        url: this.registerMediaProxy(sourceUrl, mimeType),
-        mimeType,
-        size: 0,
-        width,
-        height,
-      };
-    }
-
-    const videoObj = attachment.video ?? attachment.animated_gif;
-    if (videoObj) {
-      const mp4Variants = (videoObj.video_info?.variants ?? [])
-        .filter(v => v.url && (!v.content_type || v.content_type.startsWith('video/')))
-        .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0));
-      const bestVariant = mp4Variants[0];
-      if (!bestVariant) return undefined;
-
-      const mimeType = bestVariant.content_type || 'video/mp4';
-      const width = videoObj.original_info?.width ?? videoObj.sizes?.large?.w;
-      const height = videoObj.original_info?.height ?? videoObj.sizes?.large?.h;
-      const thumbnailUrl = videoObj.media_url_https
-        ? this.registerMediaProxy(videoObj.media_url_https, (mime.lookup(videoObj.media_url_https.split('?')[0]) || 'image/jpeg') as string)
-        : undefined;
-
-      return {
-        type: 'video',
-        url: this.registerMediaProxy(bestVariant.url, mimeType),
-        mimeType,
-        size: 0,
-        width,
-        height,
-        thumbnail: thumbnailUrl
-          ? {
-              url: thumbnailUrl,
-              width,
-              height,
-              mimeType: 'image/jpeg',
-            }
-          : undefined,
-      };
-    }
-
-    return undefined;
-  }
-
-  private extractAttachedTweetUrl(attachment?: TwitterMessageAttachment): string | undefined {
-    const tweet = attachment?.tweet;
-    if (!tweet) return undefined;
-    if (tweet.expanded_url) return tweet.expanded_url;
-    const tweetId = tweet.status?.id_str ?? tweet.id;
-    const screenName = tweet.status?.user?.screen_name;
-    if (tweetId && screenName) {
-      return `https://x.com/${screenName}/status/${tweetId}`;
-    }
-    return tweet.url;
-  }
-
-  private async uploadMediaFromUrl(media: GenericMedia): Promise<string | undefined> {
-    const response = await this.fetchImpl(media.url, {
-      method: 'GET',
-      dispatcher: this.dispatcher,
-    });
-    if (!response.ok) {
-      throw new Error(`Failed to download media ${media.url}: HTTP ${response.status}`);
-    }
-
-    const rawBuffer = Buffer.from(await response.arrayBuffer());
-    const detectedMime =
-      media.mimeType ||
-      response.headers.get('content-type')?.split(';')[0]?.trim() ||
-      (mime.lookup(media.url.split('?')[0]) || 'application/octet-stream');
-
-    const mediaCategory = getMediaCategoryForMime(detectedMime);
-    if (!mediaCategory) {
-      return undefined;
-    }
-
-    if (rawBuffer.length === 0 || rawBuffer.length > MAX_MEDIA_SIZE_BYTES[mediaCategory]) {
-      return undefined;
-    }
-
-    const uploadMime = normalizeUploadMimeType(detectedMime);
-
-    // Step 1: INIT
-    const initParams = new URLSearchParams({
-      command: 'INIT',
-      total_bytes: String(rawBuffer.length),
-      media_type: uploadMime,
-      media_category: mediaCategory,
-      shared: 'true',
-    });
-    const initRes = await this.twitterRequestJson<{ media_id_string?: string; media_id?: number }>(
-      `${TWITTER_UPLOAD_URL}?${initParams.toString()}`,
-      { method: 'POST' },
-    );
-    const mediaId = initRes.media_id_string ?? (initRes.media_id ? String(initRes.media_id) : undefined);
-    if (!mediaId) {
-      throw new Error('Twitter media INIT did not return media_id');
-    }
-
-    // Step 2: APPEND chunks
-    let segmentIndex = 0;
-    for (let offset = 0; offset < rawBuffer.length; offset += MEDIA_UPLOAD_CHUNK_SIZE) {
-      const chunk = rawBuffer.subarray(offset, Math.min(offset + MEDIA_UPLOAD_CHUNK_SIZE, rawBuffer.length));
-      const formData = new UndiciFormData();
-      formData.append('media', new Blob([chunk], { type: uploadMime }), `chunk_${segmentIndex}`);
-
-      const appendParams = new URLSearchParams({
-        command: 'APPEND',
-        media_id: mediaId,
-        segment_index: String(segmentIndex),
-      });
-      const appendRes = await this.twitterFetch(`${TWITTER_UPLOAD_URL}?${appendParams.toString()}`, {
-        method: 'POST',
-        body: formData as any,
-      });
-      if (!appendRes.ok) {
-        const bodyText = await appendRes.text().catch(() => '');
-        throw new Error(`Twitter media APPEND failed (HTTP ${appendRes.status}): ${bodyText}`);
-      }
-      segmentIndex += 1;
-    }
-
-    // Step 3: FINALIZE
-    const finalizeParams = new URLSearchParams({
-      command: 'FINALIZE',
-      media_id: mediaId,
-    });
-    const finalizeRes = await this.twitterRequestJson<{
-      media_id_string?: string;
-      processing_info?: {
-        state: 'pending' | 'in_progress' | 'succeeded' | 'failed';
-        check_after_secs?: number;
-        error?: { message?: string };
-      };
-    }>(`${TWITTER_UPLOAD_URL}?${finalizeParams.toString()}`, { method: 'POST' });
-
-    // Step 4: STATUS polling for video / GIF processing
-    let processingInfo = finalizeRes.processing_info;
-    let statusChecks = 0;
-    while (processingInfo && (processingInfo.state === 'pending' || processingInfo.state === 'in_progress')) {
-      statusChecks += 1;
-      if (statusChecks > 30) {
-        throw new Error('Twitter media processing timed out');
-      }
-      const waitMs = Math.max(1, processingInfo.check_after_secs ?? 2) * 1000;
-      await new Promise(resolve => setTimeout(resolve, waitMs));
-
-      const statusParams = new URLSearchParams({
-        command: 'STATUS',
-        media_id: mediaId,
-      });
-      const statusRes = await this.twitterRequestJson<{
-        processing_info?: {
-          state: 'pending' | 'in_progress' | 'succeeded' | 'failed';
-          check_after_secs?: number;
-          error?: { message?: string };
-        };
-      }>(`${TWITTER_UPLOAD_URL}?${statusParams.toString()}`, { method: 'GET' });
-      processingInfo = statusRes.processing_info;
-    }
-
-    if (processingInfo?.state === 'failed') {
-      throw new Error(`Twitter media processing failed: ${processingInfo.error?.message || 'unknown error'}`);
-    }
-
-    return finalizeRes.media_id_string ?? mediaId;
-  }
-
-  private async postReactionMutation(
-    action: 'new' | 'delete',
-    conversationId: string,
-    dmId: string,
-    emoji: string,
-  ): Promise<void> {
-    if (this.reactionWriteUnsupported) return;
-
-    const body = new URLSearchParams({
-      conversation_id: conversationId,
-      id: dmId,
-      dm_id: dmId,
-      reaction_key: 'emoji',
-      emoji_reaction: emoji,
-    });
-
-    const res = await this.twitterFetch(`${TWITTER_API_BASE}/dm/reaction/${action}.json`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/x-www-form-urlencoded',
-      },
-      body: body.toString(),
-    });
-
-    if (!res.ok) {
-      const errorText = await res.text().catch(() => '');
-      if (res.status === 401 || res.status === 404) {
-        this.reactionWriteUnsupported = true;
-        console.warn(`[TwitterGroupClient] Reaction write endpoint unavailable (HTTP ${res.status}), disabling outgoing reactions: ${errorText}`);
-        return;
-      }
-      throw new Error(`Twitter DM reaction ${action} failed (HTTP ${res.status}): ${errorText}`);
-    }
-  }
-
-  private shouldHandleConversation(conversationId: string, convOverride?: TwitterConversation): boolean {
+  private shouldHandleConversation(conv: XChatConversationState): boolean {
     const twitterConfig = this.getConfig();
     if (twitterConfig.conversationIds && twitterConfig.conversationIds.length > 0) {
-      return twitterConfig.conversationIds.includes(conversationId);
+      return twitterConfig.conversationIds.includes(conv.conversationId);
     }
     const groupOnly = twitterConfig.groupOnly !== false;
-    if (!groupOnly) return true;
-    return this.isGroupConversation(conversationId, convOverride);
-  }
-
-  private isGroupConversation(conversationId: string, convOverride?: TwitterConversation): boolean {
-    const conv = convOverride ?? this.conversationsCache.get(conversationId);
-    if (conv?.type) {
-      return conv.type === 'GROUP_DM';
-    }
-    // 1-on-1 DM conversation IDs are formatted as "<smallerUserId>-<largerUserId>"
-    return !conversationId.includes('-');
+    return groupOnly ? conv.isGroup : true;
   }
 
   private scheduleNextPoll(delayMs: number): void {
@@ -1190,15 +706,16 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       'x-csrf-token': this.ct0,
       'x-twitter-auth-type': 'OAuth2Session',
       'x-twitter-active-user': 'yes',
-      'x-twitter-client-language': 'en',
-      'user-agent': TWITTER_USER_AGENT,
+      accept: 'application/json',
+      'apollo-require-preflight': 'true',
       origin: 'https://x.com',
-      referer: 'https://x.com/messages',
+      referer: 'https://x.com/',
+      'user-agent': TWITTER_USER_AGENT,
       ...(extraHeaders ?? {}),
     };
   }
 
-  private async twitterFetch(url: string, init: UndiciRequestInit = {}): Promise<UndiciResponse> {
+  private async xchatRequestJson<T>(url: string, init: UndiciRequestInit = {}): Promise<T> {
     const extraHeaders = (init.headers as Record<string, string> | undefined) ?? {};
     const res = await this.fetchImpl(url, {
       ...init,
@@ -1207,17 +724,11 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     });
 
     this.syncCsrfTokenFromResponse(res);
-    return res;
-  }
 
-  private async twitterRequestJson<T>(url: string, init: UndiciRequestInit = {}): Promise<T> {
-    const res = await this.twitterFetch(url, init);
     if (res.status === 429) {
       const resetHeader = res.headers.get('x-rate-limit-reset');
-      const retryAfterMs = resetHeader
-        ? Math.max(1000, Number(resetHeader) * 1000 - Date.now() + 1000)
-        : 15000;
-      const err: any = new Error(`Twitter API rate limited (429) on ${url}`);
+      const retryAfterMs = resetHeader ? Math.max(1000, Number(resetHeader) * 1000 - Date.now() + 1000) : 15000;
+      const err: any = new Error(`XChat API rate limited (429) on ${url}`);
       err.status = 429;
       err.retryAfterMs = retryAfterMs;
       throw err;
@@ -1225,7 +736,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
     if (!res.ok) {
       const bodyText = await res.text().catch(() => '');
-      const err: any = new Error(`Twitter API request failed (HTTP ${res.status}) on ${url}: ${bodyText.slice(0, 300)}`);
+      const err: any = new Error(`XChat API request failed (HTTP ${res.status}) on ${url}: ${bodyText.slice(0, 300)}`);
       err.status = res.status;
       throw err;
     }
@@ -1249,35 +760,11 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     }
   }
 
-  private mergeUsers(users: Record<string, TwitterUser>): void {
-    for (const [id, user] of Object.entries(users)) {
-      const userId = user.id_str ?? id;
-      this.usersCache.set(userId, { ...this.usersCache.get(userId), ...user, id_str: userId });
-    }
-  }
-
-  private markMessageProcessed(messageId: string): void {
-    this.processedMessageIds.add(messageId);
-    if (this.processedMessageIds.size > MAX_PROCESSED_MESSAGE_IDS) {
-      const oldest = this.processedMessageIds.values().next().value;
-      if (oldest) this.processedMessageIds.delete(oldest);
-    }
-  }
-
-  private recordRecentMessage(message: GenericMessage): void {
-    this.recentMessages.set(message.messageId, message);
-    if (this.recentMessages.size > MAX_RECENT_MESSAGES) {
-      const oldest = this.recentMessages.keys().next().value;
-      if (oldest) this.recentMessages.delete(oldest);
-    }
-  }
-
-  private cleanupExpiredMediaProxies(): void {
-    const now = Date.now();
-    for (const [token, record] of this.mediaProxyMap.entries()) {
-      if (record.expiresAt < now) {
-        this.mediaProxyMap.delete(token);
-      }
+  private markEventProcessed(eventId: string): void {
+    this.processedEventIds.add(eventId);
+    if (this.processedEventIds.size > MAX_PROCESSED_EVENTS) {
+      const oldest = this.processedEventIds.values().next().value;
+      if (oldest) this.processedEventIds.delete(oldest);
     }
   }
 }

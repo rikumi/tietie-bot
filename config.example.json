@@ -21,7 +21,10 @@
     "username": "",
     "authToken": "",
     "ct0": "",
-    "pollIntervalMs": 3000,
+    "identityPrivateKey": "",
+    "signingPrivateKey": "",
+    "publicKeyVersion": "",
+    "pollIntervalMs": 4000,
     "groupOnly": true
   },
   "server": {
