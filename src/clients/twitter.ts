@@ -418,13 +418,44 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
   private async processInboxPage(page: any, emitEvents: boolean): Promise<void> {
     if (page.max_user_sequence_id) {
-      this.maxSequenceId = String(page.max_user_sequence_id);
+      this.advanceMaxSequenceId(String(page.max_user_sequence_id));
     }
     if (typeof page.message_pull_version === 'number') {
       this.messagePullVersion = page.message_pull_version;
     }
 
+    // Incremental response: XChatGetMessageEventsPageResponse -> page.encoded_message_events
+    if (Array.isArray(page.encoded_message_events) && page.encoded_message_events.length > 0) {
+      const decodedEvents = (page.encoded_message_events as unknown[])
+        .filter((ev): ev is string => typeof ev === 'string')
+        .map(decodeXChatEncodedEvent)
+        .filter((ev): ev is DecodedXChatEvent => ev !== null)
+        .sort((a, b) => {
+          if (a.sequenceId && b.sequenceId && a.sequenceId !== b.sequenceId) {
+            return BigInt(a.sequenceId) < BigInt(b.sequenceId) ? -1 : 1;
+          }
+          return a.timestampMs - b.timestampMs;
+        });
+
+      for (const ev of decodedEvents) {
+        if (ev.sequenceId) this.advanceMaxSequenceId(ev.sequenceId);
+        if (!ev.conversationId) continue;
+        const conv = this.getOrCreateConversation(ev.conversationId, ev.conversationId.startsWith('g'));
+        if (ev.conversationToken) conv.conversationToken = ev.conversationToken;
+        if (!this.publicKeyVersion && ev.senderId === this.selfUserId && ev.signaturePublicKeyVersion) {
+          this.publicKeyVersion = ev.signaturePublicKeyVersion;
+        }
+        if (ev.keyChange) {
+          await this.handleKeyChangeEvent(conv, ev);
+        }
+        if (ev.messageCreate) {
+          await this.handleMessageCreateEvent(conv, ev, emitEvents);
+        }
+      }
+    }
+
     const items: any[] = page.items ?? [];
+    if (items.length === 0) return;
 
     // First pass: cache users, conversation metadata, and infer selfUserId
     for (const item of items) {
@@ -470,6 +501,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
         if (typeof rawEv !== 'string') continue;
         const decoded = decodeXChatEncodedEvent(rawEv);
         if (!decoded) continue;
+        if (decoded.sequenceId) this.advanceMaxSequenceId(decoded.sequenceId);
         if (decoded.conversationToken) conv.conversationToken = decoded.conversationToken;
         if (decoded.keyChange) {
           await this.handleKeyChangeEvent(conv, decoded);
@@ -485,6 +517,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
         .sort((a, b) => a.timestampMs - b.timestampMs);
 
       for (const ev of decodedMessages) {
+        if (ev.sequenceId) this.advanceMaxSequenceId(ev.sequenceId);
         if (ev.conversationToken) conv.conversationToken = ev.conversationToken;
         if (!this.publicKeyVersion && ev.senderId === this.selfUserId && ev.signaturePublicKeyVersion) {
           this.publicKeyVersion = ev.signaturePublicKeyVersion;
@@ -496,6 +529,13 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
           await this.handleMessageCreateEvent(conv, ev, emitEvents);
         }
       }
+    }
+  }
+
+  private advanceMaxSequenceId(seqId: string): void {
+    if (!/^\d+$/.test(seqId)) return;
+    if (!this.maxSequenceId || BigInt(seqId) > BigInt(this.maxSequenceId)) {
+      this.maxSequenceId = seqId;
     }
   }
 
