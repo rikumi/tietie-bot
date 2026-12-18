@@ -635,7 +635,16 @@ const thriftNum = (v: unknown): number | undefined => {
 /** Decode decrypted MessageContents Thrift struct */
 export const decodePlaintextMessageContents = (
   buf: Buffer,
-): { text: string; replySenderId?: string; replyText?: string; mediaAttachments: XChatMediaAttachment[] } => {
+): {
+  text: string;
+  /** Text of the message this one forwards; the sender's own comment, if any, is in `text` */
+  forwardedText?: string;
+  /** Links the message carries as post, URL or card attachments, which may not appear in `text` */
+  links: string[];
+  replySenderId?: string;
+  replyText?: string;
+  mediaAttachments: XChatMediaAttachment[];
+} => {
   const { fields } = decodeThriftStruct(buf);
   const inner =
     (fields[1] && typeof fields[1] === 'object' && !Buffer.isBuffer(fields[1])
@@ -644,8 +653,17 @@ export const decodePlaintextMessageContents = (
   const text = thriftStr(inner[1]) ?? '';
   const replyPreview = inner[4] as ThriftStructMap | undefined;
 
-  // MessageContents field 3 = list<MessageAttachment>; MessageAttachment is a union
-  // whose field 1 is MediaAttachment and field 7 is a payment receipt.
+  // MessageContents field 6 = ForwardedMessage { 1: message_text }
+  const forwarded = inner[6] as ThriftStructMap | undefined;
+  const forwardedText = (forwarded && typeof forwarded === 'object' && thriftStr(forwarded[1])) || undefined;
+
+  // MessageContents field 3 = list<MessageAttachment>; MessageAttachment is a union:
+  // 1 media, 2 post { 1: rest_id, 2: post_url }, 3 url { 1: url }, 4 unified card { 1: url },
+  // 7 payment receipt.
+  const links: string[] = [];
+  const addLink = (link: string | undefined) => {
+    if (link && !links.includes(link)) links.push(link);
+  };
   const mediaAttachments: XChatMediaAttachment[] = [];
   const rawAttachments = Array.isArray(inner[3]) ? (inner[3] as ThriftStructMap[]) : [];
   let keyIndex = 0;
@@ -670,11 +688,22 @@ export const decodePlaintextMessageContents = (
         plaintextSha256: Buffer.isBuffer(media[11]) ? media[11] : undefined,
       });
     }
+
+    const post = attachment[2] as ThriftStructMap | undefined;
+    if (post && typeof post === 'object') {
+      const restId = thriftStr(post[1]);
+      addLink(thriftStr(post[2]) || (restId ? `https://x.com/i/status/${restId}` : undefined));
+    }
+    for (const card of [attachment[3], attachment[4]] as Array<ThriftStructMap | undefined>) {
+      if (card && typeof card === 'object') addLink(thriftStr(card[1]));
+    }
     keyIndex += 1;
   }
 
   return {
     text,
+    forwardedText,
+    links,
     replySenderId: replyPreview ? thriftStr(replyPreview[1]) : undefined,
     replyText: replyPreview ? thriftStr(replyPreview[2]) : undefined,
     mediaAttachments,
