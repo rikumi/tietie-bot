@@ -24,7 +24,7 @@
     "identityPrivateKey": "",
     "signingPrivateKey": "",
     "publicKeyVersion": "",
-    "pollIntervalMs": 4000,
+    "pollIntervalMs": 5500,
     "groupOnly": true
   },
   "server": {

@@ -28,10 +28,11 @@ const QUERY_ID_GET_INITIAL_PAGE = 'YAfk8zGqRyZoqxfpotxgLA';
 const QUERY_ID_SEND_MESSAGE_CREATE = 'TWRPP7gnKwV_R8-tE-Dd3Q';
 const DEFAULT_MESSAGE_PULL_VERSION = 1788882958;
 const TWITTER_USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
 
-const DEFAULT_POLL_INTERVAL_MS = 4000;
+const DEFAULT_POLL_INTERVAL_MS = 5500;
 const MAX_BACKOFF_MS = 60000;
+const MAX_RATE_LIMIT_WAIT_MS = 16 * 60 * 1000;
 const MAX_PROCESSED_EVENTS = 5000;
 
 export interface TwitterClientConfig {
@@ -181,6 +182,8 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
   private abortController: AbortController | undefined;
   private consecutiveErrors = 0;
+  private rateLimitRemaining: number | undefined;
+  private rateLimitResetMs: number | undefined;
 
   private usersCache = new Map<string, XChatUserInfo>();
   private conversations = new Map<string, XChatConversationState>();
@@ -724,11 +727,12 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       try {
         await this.pollOnce();
         this.consecutiveErrors = 0;
+        nextDelay = this.computeAdaptivePollDelay(baseInterval);
       } catch (e: any) {
         if (!this.running || e?.name === 'AbortError') return;
         this.consecutiveErrors += 1;
         if (typeof e?.retryAfterMs === 'number' && e.retryAfterMs > 0) {
-          nextDelay = Math.min(e.retryAfterMs, MAX_BACKOFF_MS);
+          nextDelay = Math.min(e.retryAfterMs, MAX_RATE_LIMIT_WAIT_MS);
         } else {
           nextDelay = Math.min(baseInterval * Math.pow(2, Math.min(this.consecutiveErrors, 5)), MAX_BACKOFF_MS);
         }
@@ -737,6 +741,22 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
       this.scheduleNextPoll(nextDelay);
     }, delayMs);
+  }
+
+  private computeAdaptivePollDelay(baseInterval: number): number {
+    if (this.rateLimitRemaining === undefined || this.rateLimitResetMs === undefined) {
+      return baseInterval;
+    }
+    const timeUntilReset = this.rateLimitResetMs - Date.now();
+    if (timeUntilReset <= 0) return baseInterval;
+
+    // Reserve 10 requests as buffer for sending messages or concurrent web sessions
+    const usableRemaining = this.rateLimitRemaining - 10;
+    if (usableRemaining <= 0) {
+      return Math.min(timeUntilReset + 1000, MAX_RATE_LIMIT_WAIT_MS);
+    }
+    const pacedInterval = Math.ceil(timeUntilReset / usableRemaining) + 250;
+    return Math.max(baseInterval, Math.min(pacedInterval, 60000));
   }
 
   private buildHeaders(extraHeaders?: Record<string, string>): Record<string, string> {
@@ -764,10 +784,11 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     });
 
     this.syncCsrfTokenFromResponse(res);
+    this.syncRateLimitFromResponse(res);
 
     if (res.status === 429) {
       const resetHeader = res.headers.get('x-rate-limit-reset');
-      const retryAfterMs = resetHeader ? Math.max(1000, Number(resetHeader) * 1000 - Date.now() + 1000) : 15000;
+      const retryAfterMs = resetHeader ? Math.max(5000, Number(resetHeader) * 1000 - Date.now() + 1500) : 60000;
       const err: any = new Error(`XChat API rate limited (429) on ${url}`);
       err.status = 429;
       err.retryAfterMs = retryAfterMs;
@@ -782,6 +803,19 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     }
 
     return (await res.json()) as T;
+  }
+
+  private syncRateLimitFromResponse(res: UndiciResponse): void {
+    const remainingHeader = res.headers.get('x-rate-limit-remaining');
+    const resetHeader = res.headers.get('x-rate-limit-reset');
+    if (remainingHeader !== null) {
+      const parsed = Number(remainingHeader);
+      if (Number.isFinite(parsed)) this.rateLimitRemaining = parsed;
+    }
+    if (resetHeader !== null) {
+      const parsed = Number(resetHeader);
+      if (Number.isFinite(parsed)) this.rateLimitResetMs = parsed * 1000;
+    }
   }
 
   private syncCsrfTokenFromResponse(res: UndiciResponse): void {
