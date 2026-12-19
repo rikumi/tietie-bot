@@ -1,12 +1,11 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
-use serde::Deserialize;
-use serde_json::Value;
-use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::clients::ClientSet;
@@ -16,58 +15,33 @@ static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub type RestartHook = Arc<dyn Fn() + Send + Sync>;
 
-#[derive(Debug, Clone)]
-pub struct UpdateTarget {
-    pub repo_full_name: String,
-    pub branch: String,
-    pub head_sha: String,
-}
-
 #[derive(Clone)]
 pub struct UpdateOptions {
     pub repo_dir: PathBuf,
-    pub target_binary: PathBuf,
-    pub github_api_base: String,
-    pub github_release_base: String,
-    pub workflow_file: String,
-    pub github_token: Option<String>,
     pub pull_cmd: Vec<String>,
-    pub poll_interval: Duration,
-    pub actions_timeout: Duration,
+    pub build_cmd: Vec<String>,
     pub edit_throttle: Duration,
     pub restart_delay: Duration,
-    pub verify_elf_magic: bool,
     pub restart_hook: Option<RestartHook>,
     pub enforce_singleton: bool,
 }
 
 impl UpdateOptions {
     pub fn production() -> Self {
-        let repo_dir = resolve_repo_dir();
-        let target_binary = std::env::current_exe()
-            .ok()
-            .unwrap_or_else(|| repo_dir.join("target/release/tietie-bot"));
-        let github_token = std::env::var("GITHUB_TOKEN")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
         Self {
-            repo_dir,
-            target_binary,
-            github_api_base: "https://api.github.com".to_string(),
-            github_release_base: "https://github.com".to_string(),
-            workflow_file: "build.yml".to_string(),
-            github_token,
+            repo_dir: resolve_repo_dir(),
             pull_cmd: vec![
                 "git".to_string(),
                 "pull".to_string(),
                 "--ff-only".to_string(),
             ],
-            poll_interval: Duration::from_secs(5),
-            actions_timeout: Duration::from_secs(15 * 60),
+            build_cmd: vec![
+                "cargo".to_string(),
+                "build".to_string(),
+                "--release".to_string(),
+            ],
             edit_throttle: Duration::from_millis(2500),
             restart_delay: Duration::from_millis(500),
-            verify_elf_magic: cfg!(target_os = "linux"),
             restart_hook: None,
             enforce_singleton: true,
         }
@@ -109,44 +83,6 @@ pub async fn current_git_branch(repo_dir: &Path) -> Option<String> {
     }
 }
 
-pub async fn infer_github_repo(repo_dir: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .args(["remote", "get-url", "origin"])
-        .current_dir(repo_dir)
-        .output()
-        .await
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    parse_github_repo_slug(&raw)
-}
-
-pub fn parse_github_repo_slug(remote_url: &str) -> Option<String> {
-    let trimmed = remote_url.trim().trim_end_matches(".git");
-    let rest = trimmed
-        .strip_prefix("https://github.com/")
-        .or_else(|| trimmed.strip_prefix("http://github.com/"))
-        .or_else(|| trimmed.strip_prefix("git@github.com:"))
-        .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))?;
-    let mut parts = rest.split('/');
-    let owner = parts.next().filter(|s| !s.is_empty())?;
-    let repo = parts.next().filter(|s| !s.is_empty())?;
-    Some(format!("{owner}/{repo}"))
-}
-
-pub fn branch_slug(branch: &str) -> String {
-    branch
-        .chars()
-        .map(|c| match c {
-            '/' | '_' | ' ' => '-',
-            other => other,
-        })
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
-        .collect()
-}
-
 pub fn format_update_message(
     title: &str,
     changelog: Option<&str>,
@@ -163,16 +99,28 @@ pub fn format_update_message(
     text
 }
 
-fn friendly_step_name(step: &str) -> String {
-    match step.trim() {
-        "Checkout repository" => "检出代码".to_string(),
-        "Setup Rust toolchain" => "准备 Rust 工具链".to_string(),
-        "Restore Cargo cache" => "恢复 Cargo 缓存".to_string(),
-        "Run clippy and tests" => "运行 Clippy 与测试".to_string(),
-        "Build release binary" => "编译 Release 二进制".to_string(),
-        "Publish CI release asset" => "发布构建产物".to_string(),
-        other => other.to_string(),
+pub fn parse_cargo_progress_line(line: &str, compiled_count: &mut usize) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
     }
+    if trimmed.starts_with("Updating ") {
+        return Some("正在更新依赖索引...".to_string());
+    }
+    if trimmed.starts_with("Downloading ") || trimmed.starts_with("Downloaded ") {
+        return Some("正在下载依赖...".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("Compiling ") {
+        *compiled_count += 1;
+        let crate_name = rest.split_whitespace().next().unwrap_or("crate");
+        return Some(format!(
+            "正在编译：{crate_name}（第 {compiled_count} 个组件）"
+        ));
+    }
+    if trimmed.starts_with("Finished ") {
+        return Some("编译完成，正在准备重启...".to_string());
+    }
+    None
 }
 
 fn build_augmented_path() -> String {
@@ -188,20 +136,18 @@ fn build_augmented_path() -> String {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct ReleaseMetadata {
-    commit_sha: String,
-    asset_name: String,
-    binary_sha256: String,
+fn push_tail(tail: &mut VecDeque<String>, line: String) {
+    if tail.len() >= 40 {
+        tail.pop_front();
+    }
+    tail.push_back(line);
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum UpdateOutcome {
     SkippedAlreadyRunning,
-    ActionsFailed,
-    ArtifactFailed,
     PullFailed,
-    InstallFailed,
+    BuildFailed,
     Succeeded,
 }
 
@@ -214,331 +160,10 @@ impl Drop for SingletonGuard {
     }
 }
 
-fn apply_github_headers(
-    req: reqwest::RequestBuilder,
-    token: Option<&str>,
-    accept: &str,
-) -> reqwest::RequestBuilder {
-    let mut r = req
-        .header("User-Agent", "tietie-bot-updater")
-        .header("Accept", accept);
-    if let Some(tok) = token {
-        r = r.bearer_auth(tok);
-    }
-    r
-}
-
-async fn fetch_active_step_label(
-    http: &reqwest::Client,
-    opts: &UpdateOptions,
-    repo: &str,
-    run_id: u64,
-) -> (Option<String>, Option<String>) {
-    let url = format!(
-        "{}/repos/{repo}/actions/runs/{run_id}/jobs",
-        opts.github_api_base.trim_end_matches('/')
-    );
-    let Ok(resp) = apply_github_headers(
-        http.get(&url),
-        opts.github_token.as_deref(),
-        "application/vnd.github+json",
-    )
-    .send()
-    .await
-    else {
-        return (None, None);
-    };
-    if !resp.status().is_success() {
-        return (None, None);
-    }
-    let Ok(body) = resp.json::<Value>().await else {
-        return (None, None);
-    };
-    let Some(jobs) = body.get("jobs").and_then(|v| v.as_array()) else {
-        return (None, None);
-    };
-    let mut active_step = None;
-    let mut failed_step = None;
-    for job in jobs {
-        if let Some(steps) = job.get("steps").and_then(|v| v.as_array()) {
-            for step in steps {
-                let status = step.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                let conclusion = step.get("conclusion").and_then(|v| v.as_str()).unwrap_or("");
-                let name = step.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if status == "in_progress" && !name.is_empty() {
-                    active_step = Some(name.to_string());
-                }
-                if matches!(conclusion, "failure" | "timed_out" | "cancelled") && !name.is_empty() {
-                    failed_step = Some(name.to_string());
-                }
-            }
-        }
-    }
-    (active_step, failed_step)
-}
-
-async fn wait_for_actions_run(
-    http: &reqwest::Client,
-    clients: &ClientSet,
-    sent_messages: &[crate::clients::GenericMessage],
-    title: &str,
-    changelog: Option<&str>,
-    target: &UpdateTarget,
-    opts: &UpdateOptions,
-) -> Result<(), String> {
-    let deadline = Instant::now() + opts.actions_timeout;
-    let runs_url = format!(
-        "{}/repos/{}/actions/workflows/{}/runs?head_sha={}&per_page=5",
-        opts.github_api_base.trim_end_matches('/'),
-        target.repo_full_name,
-        opts.workflow_file,
-        target.head_sha
-    );
-    let mut last_progress = String::from("⏳ 正在等待 GitHub Actions 启动构建...");
-    let mut last_edit_at = Instant::now();
-    let mut consecutive_api_errors = 0u32;
-
-    loop {
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "等待 GitHub Actions 构建超时（>{}s，commit {}）",
-                opts.actions_timeout.as_secs(),
-                target.head_sha.chars().take(7).collect::<String>()
-            ));
-        }
-
-        let resp = apply_github_headers(
-            http.get(&runs_url),
-            opts.github_token.as_deref(),
-            "application/vnd.github+json",
-        )
-        .send()
-        .await;
-
-        match resp {
-            Ok(r) if r.status().is_success() => {
-                consecutive_api_errors = 0;
-                let body = r.json::<Value>().await.unwrap_or(Value::Null);
-                let run = body
-                    .get("workflow_runs")
-                    .and_then(|v| v.as_array())
-                    .and_then(|arr| arr.first());
-
-                if let Some(run) = run {
-                    let run_id = run.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let status = run.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                    let conclusion = run
-                        .get("conclusion")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let html_url = run.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
-
-                    match status {
-                        "completed" => {
-                            if conclusion == "success" {
-                                return Ok(());
-                            }
-                            let (_, failed_step) = if run_id > 0 {
-                                fetch_active_step_label(
-                                    http,
-                                    opts,
-                                    &target.repo_full_name,
-                                    run_id,
-                                )
-                                .await
-                            } else {
-                                (None, None)
-                            };
-                            let step_info = failed_step
-                                .map(|s| format!("，失败步骤：{s}"))
-                                .unwrap_or_default();
-                            return Err(format!(
-                                "GitHub Actions 构建未成功（conclusion={conclusion}{step_info}）：{html_url}"
-                            ));
-                        }
-                        "in_progress" => {
-                            let step = if run_id > 0 {
-                                fetch_active_step_label(
-                                    http,
-                                    opts,
-                                    &target.repo_full_name,
-                                    run_id,
-                                )
-                                .await
-                                .0
-                            } else {
-                                None
-                            };
-                            let progress = match step {
-                                Some(s) => format!(
-                                    "🔨 GitHub Actions 构建中：{}...",
-                                    friendly_step_name(&s)
-                                ),
-                                None => "🔨 GitHub Actions 构建中...".to_string(),
-                            };
-                            if progress != last_progress
-                                && last_edit_at.elapsed() >= opts.edit_throttle
-                            {
-                                clients
-                                    .edit_update_messages(sent_messages, title, changelog, &progress)
-                                    .await;
-                                last_progress = progress;
-                                last_edit_at = Instant::now();
-                            }
-                        }
-                        _ => {
-                            let progress = "⏳ GitHub Actions 排队中...".to_string();
-                            if progress != last_progress
-                                && last_edit_at.elapsed() >= opts.edit_throttle
-                            {
-                                clients
-                                    .edit_update_messages(sent_messages, title, changelog, &progress)
-                                    .await;
-                                last_progress = progress;
-                                last_edit_at = Instant::now();
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(r) => {
-                consecutive_api_errors += 1;
-                let st = r.status();
-                let txt = r.text().await.unwrap_or_default();
-                tracing::warn!(
-                    "[Update] GitHub Actions API returned HTTP {st}: {}",
-                    txt.chars().take(200).collect::<String>()
-                );
-                if consecutive_api_errors >= 5 {
-                    return Err(format!(
-                        "查询 GitHub Actions 状态连续失败（HTTP {st}）：{}",
-                        txt.chars().take(200).collect::<String>()
-                    ));
-                }
-            }
-            Err(err) => {
-                consecutive_api_errors += 1;
-                tracing::warn!("[Update] GitHub Actions API request failed: {err}");
-                if consecutive_api_errors >= 5 {
-                    return Err(format!("查询 GitHub Actions 状态连续网络出错：{err}"));
-                }
-            }
-        }
-
-        tokio::time::sleep(opts.poll_interval).await;
-    }
-}
-
-async fn download_and_verify_artifact(
-    http: &reqwest::Client,
-    target: &UpdateTarget,
-    opts: &UpdateOptions,
-    tmp_path: &Path,
-) -> Result<()> {
-    let tag = format!("ci-{}", branch_slug(&target.branch));
-    let base = format!(
-        "{}/{}/releases/download/{tag}",
-        opts.github_release_base.trim_end_matches('/'),
-        target.repo_full_name
-    );
-
-    let meta_url = format!("{base}/metadata.json");
-    let mut metadata: Option<ReleaseMetadata> = None;
-    let mut last_err = None;
-    for attempt in 0..3u8 {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-        match apply_github_headers(
-            http.get(&meta_url),
-            opts.github_token.as_deref(),
-            "application/octet-stream",
-        )
-        .send()
-        .await
-        {
-            Ok(resp) if resp.status().is_success() => match resp.json::<ReleaseMetadata>().await {
-                Ok(m) if m.commit_sha == target.head_sha => {
-                    metadata = Some(m);
-                    break;
-                }
-                Ok(m) => {
-                    last_err = Some(anyhow!(
-                        "metadata.json commit_sha 不匹配（期望 {}，实际 {}）",
-                        target.head_sha,
-                        m.commit_sha
-                    ));
-                }
-                Err(e) => {
-                    last_err = Some(anyhow!("解析 metadata.json 失败：{e}"));
-                }
-            },
-            Ok(resp) => {
-                last_err = Some(anyhow!(
-                    "下载 metadata.json 失败（HTTP {}）：{meta_url}",
-                    resp.status()
-                ));
-            }
-            Err(e) => {
-                last_err = Some(anyhow!("请求 metadata.json 出错：{e}"));
-            }
-        }
-    }
-    let meta = metadata.ok_or_else(|| {
-        last_err.unwrap_or_else(|| anyhow!("无法获取匹配的 metadata.json"))
-    })?;
-
-    let asset_url = format!("{base}/{}", meta.asset_name);
-    let resp = apply_github_headers(
-        http.get(&asset_url),
-        opts.github_token.as_deref(),
-        "application/octet-stream",
-    )
-    .timeout(Duration::from_secs(180))
-    .send()
-    .await?;
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "下载构建产物失败（HTTP {}）：{asset_url}",
-            resp.status()
-        ));
-    }
-    let bytes = resp.bytes().await?;
-    if bytes.is_empty() {
-        return Err(anyhow!("下载的构建产物为空"));
-    }
-
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let actual_sha = hex::encode(hasher.finalize());
-    if !actual_sha.eq_ignore_ascii_case(meta.binary_sha256.trim()) {
-        return Err(anyhow!(
-            "构建产物 SHA256 校验失败（期望 {}，实际 {actual_sha}）",
-            meta.binary_sha256.trim()
-        ));
-    }
-
-    if opts.verify_elf_magic && !bytes.starts_with(b"\x7fELF") {
-        return Err(anyhow!("下载的构建产物不是有效的 Linux ELF 可执行文件"));
-    }
-
-    if let Some(parent) = tmp_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    tokio::fs::write(tmp_path, &bytes).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(tmp_path, std::fs::Permissions::from_mode(0o755)).await?;
-    }
-    Ok(())
-}
-
 pub async fn run_update_pipeline(
     clients: Arc<ClientSet>,
     title: String,
     changelog: Option<String>,
-    target: UpdateTarget,
     opts: UpdateOptions,
 ) -> UpdateOutcome {
     let _guard = if opts.enforce_singleton {
@@ -556,180 +181,239 @@ pub async fn run_update_pipeline(
         SingletonGuard(false)
     };
 
+    let initial_progress = "正在拉取最新代码 (git pull)...";
     let sent_messages = clients
         .notify_all_update_receivers_with_progress(
             &title,
             changelog.as_deref(),
-            Some("⏳ 正在等待 GitHub Actions 启动构建..."),
+            Some(initial_progress),
         )
         .await;
 
-    let http = match reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
-        .build()
-    {
+    // Step 1: git pull
+    if opts.pull_cmd.is_empty() {
+        clients
+            .emit_log(LogLevel::Error, "[Update] pull_cmd 为空，取消更新")
+            .await;
+        return UpdateOutcome::PullFailed;
+    }
+    let pull_res = Command::new(&opts.pull_cmd[0])
+        .args(&opts.pull_cmd[1..])
+        .current_dir(&opts.repo_dir)
+        .env("PATH", build_augmented_path())
+        .output()
+        .await;
+
+    match pull_res {
+        Ok(out) if out.status.success() => {
+            tracing::info!(
+                "[Update] git pull succeeded in {}: {}",
+                opts.repo_dir.display(),
+                String::from_utf8_lossy(&out.stdout).trim()
+            );
+        }
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            clients
+                .emit_log(
+                    LogLevel::Error,
+                    format!(
+                        "[Update] git pull 失败（exit {:?}，目录 {}）：\n{}\n{}",
+                        out.status.code(),
+                        opts.repo_dir.display(),
+                        stdout.trim(),
+                        stderr.trim()
+                    ),
+                )
+                .await;
+            clients
+                .edit_update_messages(
+                    &sent_messages,
+                    &title,
+                    changelog.as_deref(),
+                    "❌ 拉取代码失败，已取消重启（详情请查看日志）",
+                )
+                .await;
+            return UpdateOutcome::PullFailed;
+        }
+        Err(err) => {
+            clients
+                .emit_log(
+                    LogLevel::Error,
+                    format!(
+                        "[Update] 执行 git pull 出错（目录 {}）：{err:#}",
+                        opts.repo_dir.display()
+                    ),
+                )
+                .await;
+            clients
+                .edit_update_messages(
+                    &sent_messages,
+                    &title,
+                    changelog.as_deref(),
+                    "❌ 拉取代码失败，已取消重启（详情请查看日志）",
+                )
+                .await;
+            return UpdateOutcome::PullFailed;
+        }
+    }
+
+    // Step 2: cargo build --release with streaming progress edits
+    if opts.build_cmd.is_empty() {
+        clients
+            .emit_log(LogLevel::Error, "[Update] build_cmd 为空，取消更新")
+            .await;
+        return UpdateOutcome::BuildFailed;
+    }
+
+    let build_start_msg = "正在编译更新 (cargo build --release)...";
+    clients
+        .edit_update_messages(
+            &sent_messages,
+            &title,
+            changelog.as_deref(),
+            build_start_msg,
+        )
+        .await;
+    let mut last_progress = build_start_msg.to_string();
+    let mut last_edit_at = Instant::now();
+
+    let mut build_command = Command::new(&opts.build_cmd[0]);
+    build_command
+        .args(&opts.build_cmd[1..])
+        .current_dir(&opts.repo_dir)
+        .env("PATH", build_augmented_path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+        build_command.env("CARGO_BUILD_JOBS", "1");
+    }
+    if std::env::var_os("CARGO_PROFILE_RELEASE_LTO").is_none() {
+        build_command.env("CARGO_PROFILE_RELEASE_LTO", "false");
+    }
+    if std::env::var_os("CARGO_PROFILE_RELEASE_CODEGEN_UNITS").is_none() {
+        build_command.env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16");
+    }
+
+    let mut child = match build_command.spawn() {
         Ok(c) => c,
         Err(err) => {
             clients
-                .emit_log(LogLevel::Error, format!("[Update] 创建 HTTP 客户端失败：{err:#}"))
+                .emit_log(
+                    LogLevel::Error,
+                    format!(
+                        "[Update] 启动编译命令失败（目录 {}）：{err:#}",
+                        opts.repo_dir.display()
+                    ),
+                )
                 .await;
-            return UpdateOutcome::ActionsFailed;
+            clients
+                .edit_update_messages(
+                    &sent_messages,
+                    &title,
+                    changelog.as_deref(),
+                    "❌ 编译启动失败，已取消重启（详情请查看日志）",
+                )
+                .await;
+            return UpdateOutcome::BuildFailed;
         }
     };
 
-    // Step 1: Wait for GitHub Actions build & stream step progress
-    if let Err(err_msg) = wait_for_actions_run(
-        &http,
-        &clients,
-        &sent_messages,
-        &title,
-        changelog.as_deref(),
-        &target,
-        &opts,
-    )
-    .await
-    {
-        clients
-            .emit_log(LogLevel::Error, format!("[Update] {err_msg}"))
-            .await;
-        clients
-            .edit_update_messages(
-                &sent_messages,
-                &title,
-                changelog.as_deref(),
-                "❌ GitHub Actions 构建失败，已取消重启（详情请查看日志）",
-            )
-            .await;
-        return UpdateOutcome::ActionsFailed;
-    }
-
-    // Step 2: Download & verify release artifact
-    clients
-        .edit_update_messages(
-            &sent_messages,
-            &title,
-            changelog.as_deref(),
-            "📦 Actions 构建成功，正在下载产物并校验 SHA256...",
-        )
-        .await;
-
-    let tmp_path = opts.target_binary.with_extension("new");
-    if let Err(err) = download_and_verify_artifact(&http, &target, &opts, &tmp_path).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        clients
-            .emit_log(LogLevel::Error, format!("[Update] 拉取或校验产物失败：{err:#}"))
-            .await;
-        clients
-            .edit_update_messages(
-                &sent_messages,
-                &title,
-                changelog.as_deref(),
-                "❌ 拉取或校验构建产物失败，已取消重启（详情请查看日志）",
-            )
-            .await;
-        return UpdateOutcome::ArtifactFailed;
-    }
-
-    // Step 3: Sync local git repo (git pull --ff-only)
-    clients
-        .edit_update_messages(
-            &sent_messages,
-            &title,
-            changelog.as_deref(),
-            "🔄 产物校验通过，正在同步仓库并替换二进制...",
-        )
-        .await;
-
-    if !opts.pull_cmd.is_empty() {
-        let pull_res = Command::new(&opts.pull_cmd[0])
-            .args(&opts.pull_cmd[1..])
-            .current_dir(&opts.repo_dir)
-            .env("PATH", build_augmented_path())
-            .output()
-            .await;
-        match pull_res {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                clients
-                    .emit_log(
-                        LogLevel::Error,
-                        format!(
-                            "[Update] git pull 失败（exit {:?}，目录 {}）：\n{}\n{}",
-                            out.status.code(),
-                            opts.repo_dir.display(),
-                            stdout.trim(),
-                            stderr.trim()
-                        ),
-                    )
-                    .await;
-                clients
-                    .edit_update_messages(
-                        &sent_messages,
-                        &title,
-                        changelog.as_deref(),
-                        "❌ 拉取代码失败，已取消重启（详情请查看日志）",
-                    )
-                    .await;
-                return UpdateOutcome::PullFailed;
+    let stdout_task = child.stdout.take().map(|stdout| {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            let mut tail = VecDeque::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                push_tail(&mut tail, line);
             }
-            Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                clients
-                    .emit_log(
-                        LogLevel::Error,
-                        format!(
-                            "[Update] 执行 git pull 出错（目录 {}）：{err:#}",
-                            opts.repo_dir.display()
-                        ),
-                    )
-                    .await;
-                clients
-                    .edit_update_messages(
-                        &sent_messages,
-                        &title,
-                        changelog.as_deref(),
-                        "❌ 拉取代码失败，已取消重启（详情请查看日志）",
-                    )
-                    .await;
-                return UpdateOutcome::PullFailed;
+            tail
+        })
+    });
+
+    let mut stderr_tail = VecDeque::new();
+    let mut compiled_count = 0usize;
+    if let Some(stderr) = child.stderr.take() {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(progress) = parse_cargo_progress_line(&line, &mut compiled_count) {
+                if progress != last_progress && last_edit_at.elapsed() >= opts.edit_throttle {
+                    clients
+                        .edit_update_messages(
+                            &sent_messages,
+                            &title,
+                            changelog.as_deref(),
+                            &progress,
+                        )
+                        .await;
+                    last_progress = progress;
+                    last_edit_at = Instant::now();
+                }
             }
+            push_tail(&mut stderr_tail, line);
         }
     }
 
-    // Step 4: Atomically replace binary
-    if let Err(err) = tokio::fs::rename(&tmp_path, &opts.target_binary).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        clients
-            .emit_log(
-                LogLevel::Error,
-                format!(
-                    "[Update] 替换二进制 {} 失败：{err:#}",
-                    opts.target_binary.display()
-                ),
-            )
-            .await;
-        clients
-            .edit_update_messages(
-                &sent_messages,
-                &title,
-                changelog.as_deref(),
-                "❌ 替换二进制失败，已取消重启（详情请查看日志）",
-            )
-            .await;
-        return UpdateOutcome::InstallFailed;
+    let status = child.wait().await;
+    let stdout_tail = match stdout_task {
+        Some(h) => h.await.unwrap_or_default(),
+        None => VecDeque::new(),
+    };
+
+    match status {
+        Ok(st) if st.success() => {}
+        Ok(st) => {
+            let mut err_lines: Vec<String> = stderr_tail.into_iter().collect();
+            if err_lines.is_empty() {
+                err_lines = stdout_tail.into_iter().collect();
+            }
+            clients
+                .emit_log(
+                    LogLevel::Error,
+                    format!(
+                        "[Update] 编译失败（exit {:?}，目录 {}）：\n{}",
+                        st.code(),
+                        opts.repo_dir.display(),
+                        err_lines.join("\n")
+                    ),
+                )
+                .await;
+            clients
+                .edit_update_messages(
+                    &sent_messages,
+                    &title,
+                    changelog.as_deref(),
+                    "❌ 编译失败，已取消重启（详情请查看日志）",
+                )
+                .await;
+            return UpdateOutcome::BuildFailed;
+        }
+        Err(err) => {
+            clients
+                .emit_log(
+                    LogLevel::Error,
+                    format!("[Update] 等待编译进程退出失败：{err:#}"),
+                )
+                .await;
+            clients
+                .edit_update_messages(
+                    &sent_messages,
+                    &title,
+                    changelog.as_deref(),
+                    "❌ 编译异常终止，已取消重启（详情请查看日志）",
+                )
+                .await;
+            return UpdateOutcome::BuildFailed;
+        }
     }
 
-    // Step 5: Notify & restart process
+    // Step 3: Build succeeded -> edit final progress & restart process
     clients
         .edit_update_messages(
             &sent_messages,
             &title,
             changelog.as_deref(),
-            "✅ 产物已就绪，正在重启服务...",
+            "✅ 编译完成，正在重启服务...",
         )
         .await;
     clients.flush_logs().await;
