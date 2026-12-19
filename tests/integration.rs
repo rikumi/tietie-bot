@@ -48,7 +48,10 @@ use tietie_bot::db::bridge::format_bridge_migration_report;
 use tietie_bot::db::Database;
 use tietie_bot::log_sink::{LogLevel, LogSink, LogSinkOptions};
 use tietie_bot::server::{build_router, sanitize_server_path, ServerState};
-use tietie_bot::utils::update::{run_update_pipeline, UpdateOptions, UpdateOutcome};
+use tietie_bot::utils::update::{
+    branch_slug, parse_github_repo_slug, run_update_pipeline, UpdateOptions, UpdateOutcome,
+    UpdateTarget,
+};
 
 mod tower_compat {
     use axum::body::Body;
@@ -1478,7 +1481,7 @@ async fn remaining_five_commands_and_github_webhook() -> Result<()> {
     .await;
     assert!(tg_calls.lock().await.iter().any(|(m, _)| m == "setChatMemberTag"));
 
-    // 6. POST /github-webhook triggers pull -> streaming compile progress edits -> restart
+    // 6. POST /github-webhook waits for GitHub Actions -> streams step progress -> verifies artifact -> replaces binary -> restarts
     let repo_dir = std::env::current_dir()?;
     let branch_out = tokio::process::Command::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -1486,19 +1489,93 @@ async fn remaining_five_commands_and_github_webhook() -> Result<()> {
         .output()
         .await?;
     let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
+    let head_sha = "abcdef1234567890abcdef1234567890abcdef12";
+    let new_binary = b"\x7fELF-fake-rust-release-binary-v2".to_vec();
+    let new_sha = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(&new_binary);
+        hex::encode(h.finalize())
+    };
+    let target_bin = dir.path().join("tietie-bot");
+    std::fs::write(&target_bin, b"\x7fELF-old-binary")?;
+
+    let poll_count = Arc::new(Mutex::new(0u32));
+    let poll_c = Arc::clone(&poll_count);
+    let slug = branch_slug(&branch);
+    let new_bin_c = new_binary.clone();
+    let new_sha_c = new_sha.clone();
+    let mock_gh = axum::Router::new()
+        .route(
+            "/repos/rikumi/tietie-bot/actions/workflows/build.yml/runs",
+            axum::routing::get(move || {
+                let pc = Arc::clone(&poll_c);
+                async move {
+                    let mut n = pc.lock().await;
+                    *n += 1;
+                    let run = match *n {
+                        1 => json!({ "id": 101, "status": "queued", "conclusion": null, "html_url": "https://github.com/rikumi/tietie-bot/actions/runs/101" }),
+                        2 => json!({ "id": 101, "status": "in_progress", "conclusion": null, "html_url": "https://github.com/rikumi/tietie-bot/actions/runs/101" }),
+                        _ => json!({ "id": 101, "status": "completed", "conclusion": "success", "html_url": "https://github.com/rikumi/tietie-bot/actions/runs/101" }),
+                    };
+                    axum::Json(json!({ "workflow_runs": [run] }))
+                }
+            }),
+        )
+        .route(
+            "/repos/rikumi/tietie-bot/actions/runs/101/jobs",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "jobs": [{
+                        "steps": [
+                            { "name": "Checkout repository", "status": "completed", "conclusion": "success" },
+                            { "name": "Build release binary", "status": "in_progress", "conclusion": null }
+                        ]
+                    }]
+                }))
+            }),
+        )
+        .route(
+            &format!("/rikumi/tietie-bot/releases/download/ci-{slug}/metadata.json"),
+            axum::routing::get(move || {
+                let s = new_sha_c.clone();
+                async move {
+                    axum::Json(json!({
+                        "commit_sha": head_sha,
+                        "asset_name": "tietie-bot-linux-x86_64",
+                        "binary_sha256": s
+                    }))
+                }
+            }),
+        )
+        .route(
+            &format!("/rikumi/tietie-bot/releases/download/ci-{slug}/tietie-bot-linux-x86_64"),
+            axum::routing::get(move || {
+                let b = new_bin_c.clone();
+                async move { b }
+            }),
+        );
+    let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let gh_port = gh_listener.local_addr()?.port();
+    let gh_srv = tokio::spawn(async move {
+        let _ = axum::serve(gh_listener, mock_gh).await;
+    });
 
     let restarted = Arc::new(AtomicBool::new(false));
     let restarted_c = Arc::clone(&restarted);
     let update_opts = UpdateOptions {
         repo_dir,
+        target_binary: target_bin.clone(),
+        github_api_base: format!("http://127.0.0.1:{gh_port}"),
+        github_release_base: format!("http://127.0.0.1:{gh_port}"),
+        workflow_file: "build.yml".to_string(),
+        github_token: None,
         pull_cmd: vec!["true".to_string()],
-        build_cmd: vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            "echo '   Compiling foo v0.1.0' >&2; echo '   Compiling tietie-bot v0.1.0' >&2; echo '    Finished release profile' >&2".to_string(),
-        ],
+        poll_interval: Duration::from_millis(10),
+        actions_timeout: Duration::from_secs(10),
         edit_throttle: Duration::from_millis(0),
         restart_delay: Duration::from_millis(0),
+        verify_elf_magic: true,
         restart_hook: Some(Arc::new(move || {
             restarted_c.store(true, Ordering::SeqCst);
         })),
@@ -1528,33 +1605,45 @@ async fn remaining_five_commands_and_github_webhook() -> Result<()> {
         .header("x-github-event", "push")
         .json(&json!({
             "ref": format!("refs/heads/{branch}"),
-            "head_commit": { "message": "feat: rust rewrite" },
+            "after": head_sha,
+            "repository": { "full_name": "rikumi/tietie-bot" },
+            "head_commit": { "id": head_sha, "message": "feat: rust rewrite" },
             "commits": [{ "message": "feat: rust rewrite\ndetails" }]
         }))
         .send()
         .await?;
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
-    for _ in 0..40 {
+    for _ in 0..80 {
         if restarted.load(Ordering::SeqCst) {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(restarted.load(Ordering::SeqCst));
+    assert_eq!(std::fs::read(&target_bin)?, new_binary);
     assert!(mock_mx.sent.lock().await.iter().any(|m| {
         m.text
-            .contains("tietie-bot 正在接收更新：\n\nfeat: rust rewrite\n\n正在拉取最新代码")
+            .contains("tietie-bot 正在接收更新：\n\nfeat: rust rewrite\n\n⏳ 正在等待 GitHub Actions 启动构建...")
     }));
     let edits = mock_mx.edited.lock().await;
     assert!(edits.iter().any(|e| {
         e.text
-            .contains("tietie-bot 正在接收更新：\n\nfeat: rust rewrite\n\n正在编译：tietie-bot")
+            .contains("tietie-bot 正在接收更新：\n\nfeat: rust rewrite\n\n🔨 GitHub Actions 构建中：编译 Release 二进制...")
     }));
+    assert!(edits.iter().any(|e| {
+        e.text.contains("📦 Actions 构建成功，正在下载构建产物...")
+    }));
+    assert!(edits.iter().all(|e| !e.text.contains("SHA256")));
     assert!(edits.last().is_some_and(|e| {
         e.text
-            .contains("tietie-bot 正在接收更新：\n\nfeat: rust rewrite\n\n✅ 编译完成，正在重启服务...")
+            .contains("tietie-bot 正在接收更新：\n\nfeat: rust rewrite\n\n✅ 产物已就绪，正在重启服务...")
     }));
+    assert_eq!(
+        parse_github_repo_slug("git@github.com:rikumi/tietie-bot.git").as_deref(),
+        Some("rikumi/tietie-bot")
+    );
 
+    gh_srv.abort();
     wh_srv.abort();
     tg_srv.abort();
     Ok(())
@@ -1602,61 +1691,168 @@ async fn update_pipeline_stops_without_restart_on_pull_or_build_failure() -> Res
     clients.register_client(a.clone()).await;
     clients.register_client(b.clone()).await;
 
+    let valid_bin = b"\x7fELF-valid-bin".to_vec();
+    let valid_sha = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(&valid_bin);
+        hex::encode(h.finalize())
+    };
+    let valid_bin_c = valid_bin.clone();
+    let valid_sha_c = valid_sha.clone();
+
+    let mock_gh = axum::Router::new()
+        .route(
+            "/repos/rikumi/tietie-bot/actions/workflows/build.yml/runs",
+            axum::routing::get(|axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                let sha = q.get("head_sha").map(String::as_str).unwrap_or("");
+                let run = if sha == "sha-fail" {
+                    json!({ "id": 201, "status": "completed", "conclusion": "failure", "html_url": "https://github.com/rikumi/tietie-bot/actions/runs/201" })
+                } else {
+                    json!({ "id": 202, "status": "completed", "conclusion": "success", "html_url": "https://github.com/rikumi/tietie-bot/actions/runs/202" })
+                };
+                axum::Json(json!({ "workflow_runs": [run] }))
+            }),
+        )
+        .route(
+            "/repos/rikumi/tietie-bot/actions/runs/201/jobs",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "jobs": [{
+                        "steps": [{ "name": "Run clippy and tests", "status": "completed", "conclusion": "failure" }]
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/rikumi/tietie-bot/releases/download/ci-bad-sha/metadata.json",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "commit_sha": "sha-bad-hash",
+                    "asset_name": "tietie-bot-linux-x86_64",
+                    "binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                }))
+            }),
+        )
+        .route(
+            "/rikumi/tietie-bot/releases/download/ci-bad-sha/tietie-bot-linux-x86_64",
+            axum::routing::get(|| async { b"\x7fELF-tampered".to_vec() }),
+        )
+        .route(
+            "/rikumi/tietie-bot/releases/download/ci-pull-err/metadata.json",
+            axum::routing::get(move || {
+                let s = valid_sha_c.clone();
+                async move {
+                    axum::Json(json!({
+                        "commit_sha": "sha-pull-err",
+                        "asset_name": "tietie-bot-linux-x86_64",
+                        "binary_sha256": s
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/rikumi/tietie-bot/releases/download/ci-pull-err/tietie-bot-linux-x86_64",
+            axum::routing::get(move || {
+                let b = valid_bin_c.clone();
+                async move { b }
+            }),
+        );
+    let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let gh_port = gh_listener.local_addr()?.port();
+    let gh_srv = tokio::spawn(async move {
+        let _ = axum::serve(gh_listener, mock_gh).await;
+    });
+
+    let target_bin = dir.path().join("tietie-bot");
+    std::fs::write(&target_bin, b"\x7fELF-original")?;
     let restarted = Arc::new(AtomicBool::new(false));
-    let r1 = Arc::clone(&restarted);
-    let outcome1 = run_update_pipeline(
-        clients.clone(),
-        "tietie-bot 正在接收更新：".to_string(),
-        Some("fix: test".to_string()),
+    let base_opts = |pull_cmd: Vec<String>| {
+        let r = Arc::clone(&restarted);
         UpdateOptions {
             repo_dir: dir.path().to_path_buf(),
-            pull_cmd: vec![
-                "sh".to_string(),
-                "-c".to_string(),
-                "echo 'merge conflict' >&2; exit 1".to_string(),
-            ],
-            build_cmd: vec!["true".to_string()],
+            target_binary: target_bin.clone(),
+            github_api_base: format!("http://127.0.0.1:{gh_port}"),
+            github_release_base: format!("http://127.0.0.1:{gh_port}"),
+            workflow_file: "build.yml".to_string(),
+            github_token: None,
+            pull_cmd,
+            poll_interval: Duration::from_millis(10),
+            actions_timeout: Duration::from_secs(5),
             edit_throttle: Duration::from_millis(0),
             restart_delay: Duration::from_millis(0),
-            restart_hook: Some(Arc::new(move || r1.store(true, Ordering::SeqCst))),
+            verify_elf_magic: true,
+            restart_hook: Some(Arc::new(move || r.store(true, Ordering::SeqCst))),
             enforce_singleton: false,
+        }
+    };
+
+    // Case 1: Actions failed -> logs failed step & URL, edits both bridged chats, NEVER restarts
+    let o1 = run_update_pipeline(
+        clients.clone(),
+        "tietie-bot 正在接收更新：".to_string(),
+        Some("fix: test1".to_string()),
+        UpdateTarget {
+            repo_full_name: "rikumi/tietie-bot".to_string(),
+            branch: "main".to_string(),
+            head_sha: "sha-fail".to_string(),
         },
+        base_opts(vec!["true".to_string()]),
     )
     .await;
-    assert_eq!(outcome1, UpdateOutcome::PullFailed);
+    assert_eq!(o1, UpdateOutcome::ActionsFailed);
     assert!(!restarted.load(Ordering::SeqCst));
-    assert!(a.edited.lock().await.last().unwrap().text.contains("拉取代码失败"));
-    assert!(b.edited.lock().await.last().unwrap().text.contains("拉取代码失败"));
+    assert_eq!(std::fs::read(&target_bin)?, b"\x7fELF-original");
+    assert!(a.edited.lock().await.last().unwrap().text.contains("构建失败"));
+    assert!(b.edited.lock().await.last().unwrap().text.contains("构建失败"));
 
-    let r2 = Arc::clone(&restarted);
-    let outcome2 = run_update_pipeline(
+    // Case 2: Artifact SHA256 mismatch -> logs error, removes tmp, NEVER replaces or restarts
+    let o2 = run_update_pipeline(
         clients.clone(),
         "tietie-bot 正在接收更新：".to_string(),
         Some("fix: test2".to_string()),
-        UpdateOptions {
-            repo_dir: dir.path().to_path_buf(),
-            pull_cmd: vec!["true".to_string()],
-            build_cmd: vec![
-                "sh".to_string(),
-                "-c".to_string(),
-                "echo '   Compiling tietie-bot v0.1.0' >&2; echo 'error[E0425]: boom' >&2; exit 101"
-                    .to_string(),
-            ],
-            edit_throttle: Duration::from_millis(0),
-            restart_delay: Duration::from_millis(0),
-            restart_hook: Some(Arc::new(move || r2.store(true, Ordering::SeqCst))),
-            enforce_singleton: false,
+        UpdateTarget {
+            repo_full_name: "rikumi/tietie-bot".to_string(),
+            branch: "bad_sha".to_string(),
+            head_sha: "sha-bad-hash".to_string(),
         },
+        base_opts(vec!["true".to_string()]),
     )
     .await;
-    assert_eq!(outcome2, UpdateOutcome::BuildFailed);
+    assert_eq!(o2, UpdateOutcome::ArtifactFailed);
     assert!(!restarted.load(Ordering::SeqCst));
-    assert!(a.edited.lock().await.last().unwrap().text.contains("编译失败"));
+    assert_eq!(std::fs::read(&target_bin)?, b"\x7fELF-original");
+    assert!(!target_bin.with_extension("new").exists());
+
+    // Case 3: git pull fails after download -> logs error, cleans tmp, NEVER replaces or restarts
+    let o3 = run_update_pipeline(
+        clients.clone(),
+        "tietie-bot 正在接收更新：".to_string(),
+        Some("fix: test3".to_string()),
+        UpdateTarget {
+            repo_full_name: "rikumi/tietie-bot".to_string(),
+            branch: "pull/err".to_string(),
+            head_sha: "sha-pull-err".to_string(),
+        },
+        base_opts(vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "echo 'merge conflict' >&2; exit 1".to_string(),
+        ]),
+    )
+    .await;
+    assert_eq!(o3, UpdateOutcome::PullFailed);
+    assert!(!restarted.load(Ordering::SeqCst));
+    assert_eq!(std::fs::read(&target_bin)?, b"\x7fELF-original");
+    assert!(!target_bin.with_extension("new").exists());
+
     sink.flush().await;
     let joined_logs = log_msgs.lock().await.join("\n");
+    assert!(joined_logs.contains("Run clippy and tests"));
+    assert!(joined_logs.contains("SHA256 校验失败"));
     assert!(joined_logs.contains("merge conflict"));
-    assert!(joined_logs.contains("error[E0425]: boom"));
 
+    gh_srv.abort();
     log_srv.abort();
     Ok(())
 }
@@ -2405,21 +2601,50 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
     let db = Database::open(dir.path().join("members_sync.db"))?;
     db.init_all().await?;
 
-    // 1. Mock Telegram Bot API (getChatAdministrators)
-    let tg_router = axum::Router::new().route(
-        "/botTEST/getChatAdministrators",
-        axum::routing::post(|| async {
-            axum::Json(json!({
-                "ok": true,
-                "result": [
-                    {
-                        "status": "administrator",
-                        "user": { "id": 101, "first_name": "Alice", "username": "alice_tg" }
+    // 1. Mock Telegram Bot API (getMe + getChatAdministrators including self bot + sendMessage)
+    let tg_router = axum::Router::new()
+        .route(
+            "/botTEST/getMe",
+            axum::routing::post(|| async {
+                axum::Json(json!({
+                    "ok": true,
+                    "result": { "id": 9999, "is_bot": true, "first_name": "TietieBot", "username": "tietie_bot" }
+                }))
+            }),
+        )
+        .route(
+            "/botTEST/getChatAdministrators",
+            axum::routing::post(|| async {
+                axum::Json(json!({
+                    "ok": true,
+                    "result": [
+                        {
+                            "status": "administrator",
+                            "user": { "id": 9999, "is_bot": true, "first_name": "TietieBot", "username": "tietie_bot" }
+                        },
+                        {
+                            "status": "administrator",
+                            "user": { "id": 101, "first_name": "Alice", "username": "alice_tg" }
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/botTEST/sendMessage",
+            axum::routing::post(|| async {
+                axum::Json(json!({
+                    "ok": true,
+                    "result": {
+                        "message_id": 777,
+                        "date": 1700000000,
+                        "chat": { "id": -1001, "type": "supergroup" },
+                        "from": { "id": 9999, "is_bot": true, "first_name": "TietieBot" },
+                        "text": "tietie-bot 已成功重新启动"
                     }
-                ]
-            }))
-        }),
-    );
+                }))
+            }),
+        );
     let tg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let tg_port = tg_listener.local_addr()?.port();
     let tg_srv = tokio::spawn(async move {
@@ -2555,8 +2780,12 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
 
     let joined_puppets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let left_puppets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let real_bot_sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let invite_429_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let jp_c = Arc::clone(&joined_puppets);
     let lp_c = Arc::clone(&left_puppets);
+    let rbs_c = Arc::clone(&real_bot_sent);
+    let inv_429_c = Arc::clone(&invite_429_once);
     let st_c = Arc::clone(&init_state);
     let cid_j = create_id.clone();
     let pid_j = pl_id.clone();
@@ -2564,6 +2793,37 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
     let pid_l = pl_id.clone();
 
     let mx_remote_router = axum::Router::new()
+        .route(
+            "/_matrix/client/v3/rooms/{room_id}/invite",
+            axum::routing::post(move || {
+                let flag = Arc::clone(&inv_429_c);
+                async move {
+                    if flag.swap(false, Ordering::SeqCst) {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            axum::Json(json!({
+                                "errcode": "M_LIMIT_EXCEEDED",
+                                "error": "Too Many Requests",
+                                "retry_after_ms": 50
+                            })),
+                        );
+                    }
+                    (StatusCode::OK, axum::Json(json!({})))
+                }
+            }),
+        )
+        .route(
+            "/_matrix/client/v3/rooms/{room_id}/send/m.room.message/{txn_id}",
+            axum::routing::put(move |axum::Json(body): axum::Json<Value>| {
+                let rbs = Arc::clone(&rbs_c);
+                async move {
+                    if let Some(b) = body.get("body").and_then(|v| v.as_str()) {
+                        rbs.lock().await.push(b.to_string());
+                    }
+                    axum::Json(json!({ "event_id": "$realbot1" }))
+                }
+            }),
+        )
         .route(
             "/_matrix/client/v3/rooms/{room_id}/joined_members",
             axum::routing::get(|| async {
@@ -2662,12 +2922,32 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
     assert_eq!(mx_members.len(), 1);
     assert_eq!(mx_members[0].user_id, "@realuser:remote.local");
 
+    // invite_user automatically retries on 429 M_LIMIT_EXCEEDED
+    mx.invite_user(room_id, "@_tietie_telegram_101:puppets.local")
+        .await?;
+    assert!(!invite_429_once.load(Ordering::SeqCst));
+
     // Wire ClientSet with bridge between telegram:-1001 and matrix:!syncroom:remote.local
     db.register_bridge("telegram", "-1001", "matrix", room_id)
         .await?;
     let clients = ClientSet::new(db.clone(), None);
     clients.register_client(tg as _).await;
     clients.register_client(mx as _).await;
+
+    // Bot's own service message bridged to Matrix must use the real Matrix bot account, never creating a bot puppet
+    clients
+        .send_bot_message(MessageToSend {
+            client_name: "telegram".to_string(),
+            chat_id: "-1001".to_string(),
+            text: "tietie-bot 已成功重新启动".to_string(),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(
+        real_bot_sent.lock().await.as_slice(),
+        &["tietie-bot 已成功重新启动".to_string()]
+    );
+    assert!(fed.store.get_puppet_by_source("telegram", "9999").await?.is_none());
 
     // sync_all_bridged_members queries Telegram members and pre-provisions Alice puppet in Matrix
     clients.sync_all_bridged_members().await;
