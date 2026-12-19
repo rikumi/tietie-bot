@@ -1,26 +1,13 @@
 import { IncomingMessage, ServerResponse } from 'http';
-import telegramClient from '../../clients/telegram';
 import { request } from 'https';
+import telegramClient from '../../clients/telegram';
 
 export const ROUTE = /^\/tavatar\/(.+)$/;
-
-const avatarHandler = async (req: IncomingMessage, res: ServerResponse) => {
-  const userId = RegExp.$1;
-
-  const { photos } = await telegramClient.bot.telegram.getUserProfilePhotos(parseInt(userId, 10));
-  const firstPic = photos[0][0];
-
-  // the link has the bot token and should never be exposed to the user
-  const url = await telegramClient.bot.telegram.getFileLink(firstPic.file_id);
-
-  const fetchRes = await new Promise<IncomingMessage>(r => request(url).on('response', r).end());
+export default async (_req: IncomingMessage, res: ServerResponse) => {
+  const { photos } = await telegramClient.bot.telegram.getUserProfilePhotos(parseInt(RegExp.$1, 10));
+  const url = await telegramClient.bot.telegram.getFileLink(photos[0][0].file_id);
+  const fetchRes = await new Promise<IncomingMessage>((r) => request(url).on('response', r).end());
   console.log('[Server] TelegramFileHandler got headers:', 'image/jpeg', fetchRes.headers['content-length']);
-  const headers: any = {
-    'content-type': 'image/jpeg',
-    'content-length': fetchRes.headers['content-length'],
-  };
-  res.writeHead(200, 'OK', headers);
+  res.writeHead(200, 'OK', { 'content-type': 'image/jpeg', 'content-length': fetchRes.headers['content-length'] });
   fetchRes.pipe(res);
 };
-
-export default avatarHandler;
