@@ -10,7 +10,10 @@
     "ts-check": "tsc --noEmit",
     "dev": "tsx --inspect src/index.ts",
     "matrix:login": "tsx src/scripts/matrix_login.ts",
-    "format": "prettier --write ."
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check .",
+    "lint": "oxlint src tests",
+    "lint:fix": "oxlint --fix src tests"
   },
   "repository": {
     "type": "git",
@@ -36,13 +39,14 @@
     "mime-types": "^2.1.35",
     "nodejieba": "^2.6.0",
     "pm2": "^5.2.2",
-    "prettier": "^2.7.1",
     "sqlite-async": "^1.1.5",
     "sqlite3": "^5.1.2",
     "telegraf": "^4.16.3"
   },
   "devDependencies": {
     "@types/mime-types": "^2.1.4",
+    "oxfmt": "^0.83.0",
+    "oxlint": "^1.98.0",
     "tsx": "^4.21.0",
     "typescript": "^5.3.3",
     "undici": "^6.19.2"
