@@ -1,0 +1,75 @@
+name: Build Release Binary
+
+on:
+  push:
+    branches:
+      - '**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run clippy and tests
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Publish CI release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BRANCH="${GITHUB_REF_NAME}"
+          BRANCH_SLUG="$(printf '%s' "$BRANCH" | tr '/_ ' '---' | tr -cd 'A-Za-z0-9.-')"
+          TAG="ci-${BRANCH_SLUG}"
+          ASSET_NAME="tietie-bot-linux-x86_64"
+
+          cp target/release/tietie-bot "$ASSET_NAME"
+          BIN_SHA256="$(sha256sum "$ASSET_NAME" | awk '{print $1}')"
+          printf '%s  %s\n' "$BIN_SHA256" "$ASSET_NAME" > "${ASSET_NAME}.sha256"
+
+          cat > metadata.json <<EOF
+          {
+            "commit_sha": "${GITHUB_SHA}",
+            "branch": "${BRANCH}",
+            "tag": "${TAG}",
+            "run_id": ${GITHUB_RUN_ID},
+            "asset_name": "${ASSET_NAME}",
+            "binary_sha256": "${BIN_SHA256}"
+          }
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET_NAME" "${ASSET_NAME}.sha256" metadata.json --clobber
+            gh release edit "$TAG" --title "CI Build (${BRANCH})" --notes "Latest CI build for \`${BRANCH}\` at commit \`${GITHUB_SHA}\` (run #${GITHUB_RUN_NUMBER})."
+          else
+            gh release create "$TAG" "$ASSET_NAME" "${ASSET_NAME}.sha256" metadata.json \
+              --prerelease \
+              --title "CI Build (${BRANCH})" \
+              --notes "Latest CI build for \`${BRANCH}\` at commit \`${GITHUB_SHA}\` (run #${GITHUB_RUN_NUMBER})."
+          fi
