@@ -745,7 +745,12 @@ impl GenericClient for DiscordBotClient {
     }
 
     async fn get_chat_members(&self, chat_id: &str) -> Result<Option<Vec<GenericChatMember>>> {
-        let self_uid = self.self_user_id.lock().await.clone();
+        let self_uid = self
+            .self_user_id
+            .lock()
+            .await
+            .clone()
+            .or_else(|| (!self.client_id.trim().is_empty()).then(|| self.client_id.clone()));
         let Ok(ch) = self
             .rest_json(reqwest::Method::GET, &format!("channels/{chat_id}"), None)
             .await

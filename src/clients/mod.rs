@@ -147,6 +147,7 @@ pub struct MessageToSend {
     pub entities: Option<Vec<GenericMessageEntity>>,
     pub bridging_prefix: Option<String>,
     pub disable_bridging: bool,
+    pub is_service_message: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -537,6 +538,7 @@ impl ClientSet {
                 message_id_replied: to_reply,
                 entities: from_message.entities.clone(),
                 bridged_message: Some(Box::new(bridged_meta)),
+                is_service_message: from_message.is_service_message.unwrap_or(false),
                 ..Default::default()
             };
 

@@ -1025,10 +1025,20 @@ impl GenericClient for TelegramBotClient {
     }
 
     async fn get_chat_members(&self, chat_id: &str) -> Result<Option<Vec<GenericChatMember>>> {
+        let self_id = {
+            let mut guard = self.self_user_id.lock().await;
+            if guard.is_none() {
+                if let Ok(me) = self.call_api("getMe", &json!({})).await {
+                    if let Some(id) = me.get("id").and_then(|v| v.as_i64()) {
+                        *guard = Some(id);
+                    }
+                }
+            }
+            *guard
+        };
         let Ok(admins) = self.get_chat_administrators(chat_id).await else {
             return Ok(None);
         };
-        let self_id = *self.self_user_id.lock().await;
         let mut out = Vec::new();
         for item in admins {
             if let Some(user) = item.get("user") {

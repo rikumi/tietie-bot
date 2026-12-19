@@ -420,6 +420,17 @@ impl MatrixFederationServer {
                         None,
                     )
                     .await?;
+                if resp.status() == reqwest::StatusCode::FORBIDDEN {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    resp = self
+                        .signed_federation_request(
+                            &target_server,
+                            reqwest::Method::GET,
+                            &make_join_uri,
+                            None,
+                        )
+                        .await?;
+                }
             }
         }
 

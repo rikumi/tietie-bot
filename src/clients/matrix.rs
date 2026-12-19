@@ -100,12 +100,38 @@ impl MatrixUserBotClient {
     pub async fn invite_user(&self, room_id: &str, user_id: &str) -> Result<()> {
         let enc_room = percent_encode_segment(room_id);
         let path = format!("/_matrix/client/v3/rooms/{enc_room}/invite");
-        self.request_json(
-            reqwest::Method::POST,
-            &path,
-            Some(&json!({ "user_id": user_id })),
-        )
-        .await?;
+        for attempt in 0..=5u8 {
+            match self
+                .request_json(
+                    reqwest::Method::POST,
+                    &path,
+                    Some(&json!({ "user_id": user_id })),
+                )
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(err) => {
+                    if let Some(me) = err.downcast_ref::<MatrixApiError>() {
+                        if (me.status_code == 429 || me.errcode == "M_LIMIT_EXCEEDED")
+                            && attempt < 5
+                        {
+                            let wait = me
+                                .retry_after_ms
+                                .unwrap_or(2000 * (attempt as u64 + 1))
+                                .clamp(300, 30_000);
+                            tokio::time::sleep(Duration::from_millis(wait + 250)).await;
+                            continue;
+                        }
+                        if me.errcode == "M_FORBIDDEN"
+                            && me.error.to_ascii_lowercase().contains("already in the room")
+                        {
+                            return Ok(());
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -838,8 +864,17 @@ impl GenericClient for MatrixUserBotClient {
     }
 
     async fn send_message(&self, mut message: MessageToSend) -> Result<GenericMessage> {
-        // Prefer sending as a federated Matrix puppet when enabled for bridged messages
-        if let (Some(fed), Some(bridged)) = (self.get_federation().await, message.bridged_message.as_ref()) {
+        // Prefer sending as a federated Matrix puppet for bridged human messages;
+        // bot/service messages always speak as the real Matrix bot account.
+        let use_puppet = !message.is_service_message
+            && message
+                .bridged_message
+                .as_ref()
+                .is_some_and(|b| !b.is_service_message.unwrap_or(false) && !b.user_id.trim().is_empty());
+        if use_puppet {
+            if let (Some(fed), Some(bridged)) =
+                (self.get_federation().await, message.bridged_message.as_ref())
+            {
             let puppet_input = puppet_profile_from_message(bridged);
             let via = self.via_server_name().await;
             let mut puppet_text = message.text.clone();
@@ -945,6 +980,7 @@ impl GenericClient for MatrixUserBotClient {
                     }
                 }
             }
+            }
         }
 
         if let Some(name) = message
@@ -1031,7 +1067,15 @@ impl GenericClient for MatrixUserBotClient {
     }
 
     async fn edit_message(&self, mut message: MessageToEdit) -> Result<()> {
-        if let (Some(fed), Some(bridged)) = (self.get_federation().await, message.bridged_message.as_ref()) {
+        let use_puppet = !message.is_service_message
+            && message
+                .bridged_message
+                .as_ref()
+                .is_some_and(|b| !b.is_service_message.unwrap_or(false) && !b.user_id.trim().is_empty());
+        if use_puppet {
+            if let (Some(fed), Some(bridged)) =
+                (self.get_federation().await, message.bridged_message.as_ref())
+            {
             let puppet_input = puppet_profile_from_message(bridged);
             let via = self.via_server_name().await;
             let mut puppet_text = message.text.clone();
@@ -1066,6 +1110,7 @@ impl GenericClient for MatrixUserBotClient {
                         message.chat_id
                     );
                 }
+            }
             }
         }
 
@@ -1337,6 +1382,20 @@ impl GenericClient for MatrixUserBotClient {
                 continue;
             }
             let input = puppet_profile_from_member(member);
+            let mxid = fed.build_puppet_mxid(&input.source_client, &input.source_user_id);
+            let formatted = fed.format_puppet_displayname(&input.source_client, &input.displayname);
+            let already_synced = fed
+                .store
+                .get_puppet_membership(&mxid, chat_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|m| {
+                    m.membership == "join" && m.last_displayname.as_deref() == Some(formatted.as_str())
+                });
+            if already_synced {
+                continue;
+            }
             if let Err(err) = fed
                 .ensure_puppet_joined(
                     chat_id,
@@ -1353,6 +1412,8 @@ impl GenericClient for MatrixUserBotClient {
                     chat_id
                 );
             }
+            // Pace batch pre-provisioning gently to avoid exhausting remote HS invite rate limits
+            tokio::time::sleep(Duration::from_millis(1200)).await;
         }
         Ok(())
     }

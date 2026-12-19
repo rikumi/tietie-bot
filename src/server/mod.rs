@@ -110,7 +110,9 @@ async fn log_allowed_request(
             method,
             sanitize_server_path(&path)
         );
-        if let Some(sink) = &state.log_sink {
+        if path.starts_with("/_matrix/") || path.starts_with("/.well-known/matrix/") {
+            tracing::info!("{msg}");
+        } else if let Some(sink) = &state.log_sink {
             sink.log(LogLevel::Warn, msg).await;
         } else {
             tracing::warn!("{msg}");
