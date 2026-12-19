@@ -957,13 +957,21 @@ impl ClientSet {
     }
 
     pub async fn notify_all_update_receivers(&self, title: &str, content: Option<&str>) {
+        let _ = self
+            .notify_all_update_receivers_with_progress(title, content, None)
+            .await;
+    }
+
+    pub async fn notify_all_update_receivers_with_progress(
+        &self,
+        title: &str,
+        content: Option<&str>,
+        progress: Option<&str>,
+    ) -> Vec<GenericMessage> {
         let Ok(receivers) = self.db.get_update_receivers().await else {
-            return;
+            return Vec::new();
         };
-        let text = match content.filter(|c| !c.is_empty()) {
-            Some(c) => format!("{title}\n\n{c}"),
-            None => title.to_string(),
-        };
+        let text = crate::utils::update::format_update_message(title, content, progress);
         let entities = vec![GenericMessageEntity {
             entity_type: "bold".to_string(),
             offset: 0,
@@ -971,8 +979,9 @@ impl ClientSet {
             url: None,
             code_language: None,
         }];
+        let mut all_sent = Vec::new();
         for r in receivers {
-            let _ = self
+            if let Ok(sent) = self
                 .send_bot_message(MessageToSend {
                     client_name: r.client_name,
                     chat_id: r.chat_id,
@@ -980,7 +989,58 @@ impl ClientSet {
                     entities: Some(entities.clone()),
                     ..Default::default()
                 })
-                .await;
+                .await
+            {
+                all_sent.extend(sent);
+            }
+        }
+        all_sent
+    }
+
+    pub async fn edit_update_messages(
+        &self,
+        sent: &[GenericMessage],
+        title: &str,
+        content: Option<&str>,
+        progress: &str,
+    ) {
+        let text = crate::utils::update::format_update_message(title, content, Some(progress));
+        let entities = vec![GenericMessageEntity {
+            entity_type: "bold".to_string(),
+            offset: 0,
+            length: utf16_len(title),
+            url: None,
+            code_language: None,
+        }];
+        for msg in sent {
+            let Some(client) = self.get_client(&msg.client_name).await else {
+                continue;
+            };
+            if let Err(err) = client
+                .edit_message(MessageToEdit {
+                    client_name: msg.client_name.clone(),
+                    chat_id: msg.chat_id.clone(),
+                    message_id: msg.message_id.clone(),
+                    media_message_id: msg.media_message_id.clone(),
+                    text: text.clone(),
+                    entities: Some(entities.clone()),
+                    is_service_message: true,
+                    ..Default::default()
+                })
+                .await
+            {
+                tracing::warn!(
+                    "[Update] Failed to edit progress message in {}:{}: {err:#}",
+                    msg.client_name,
+                    msg.chat_id
+                );
+            }
+        }
+    }
+
+    pub async fn flush_logs(&self) {
+        if let Some(sink) = &self.log_sink {
+            sink.flush().await;
         }
     }
 

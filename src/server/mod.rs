@@ -18,6 +18,7 @@ use crate::clients::ClientSet;
 use crate::config::AppConfig;
 use crate::db::Database;
 use crate::log_sink::{LogLevel, LogSink};
+use crate::utils::update::{current_git_branch, run_update_pipeline, UpdateOptions};
 
 #[derive(Clone)]
 pub struct ServerState {
@@ -29,6 +30,7 @@ pub struct ServerState {
     pub log_sink: Option<Arc<LogSink>>,
     pub xchat_cache_dir: PathBuf,
     pub http: reqwest::Client,
+    pub update_options: Option<UpdateOptions>,
 }
 
 fn mask_identifier(value: &str) -> String {
@@ -204,23 +206,6 @@ async fn matrix_file_handler(
     }
 }
 
-async fn current_git_branch() -> Option<String> {
-    let output = tokio::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .await
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name)
-    }
-}
-
 async fn github_webhook_handler(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -253,21 +238,29 @@ async fn github_webhook_handler(
         })
         .unwrap_or_default();
 
-    let expected_ref = current_git_branch()
+    let opts = state
+        .update_options
+        .clone()
+        .unwrap_or_else(UpdateOptions::production);
+    let expected_ref = current_git_branch(&opts.repo_dir)
         .await
         .map(|b| format!("refs/heads/{b}"));
     if expected_ref.as_deref() == Some(ref_name) && !head_msg.contains("skip ci") {
-        if let Some(clients) = &state.clients {
-            clients
-                .notify_all_update_receivers(
-                    "tietie-bot 正在接收更新：",
-                    if changelog.is_empty() {
-                        None
-                    } else {
-                        Some(changelog.as_str())
-                    },
+        if let Some(clients) = state.clients.clone() {
+            let changelog_opt = if changelog.is_empty() {
+                None
+            } else {
+                Some(changelog)
+            };
+            tokio::spawn(async move {
+                let _ = run_update_pipeline(
+                    clients,
+                    "tietie-bot 正在接收更新：".to_string(),
+                    changelog_opt,
+                    opts,
                 )
                 .await;
+            });
         }
     }
     StatusCode::OK.into_response()

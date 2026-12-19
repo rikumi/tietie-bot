@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,6 +43,7 @@ use tietie_bot::db::bridge::format_bridge_migration_report;
 use tietie_bot::db::Database;
 use tietie_bot::log_sink::{LogLevel, LogSink, LogSinkOptions};
 use tietie_bot::server::{build_router, sanitize_server_path, ServerState};
+use tietie_bot::utils::update::{run_update_pipeline, UpdateOptions, UpdateOutcome};
 
 mod tower_compat {
     use axum::body::Body;
@@ -77,6 +79,7 @@ mod tower_compat {
 struct MockClient {
     name: &'static str,
     sent: Mutex<Vec<MessageToSend>>,
+    edited: Mutex<Vec<MessageToEdit>>,
     reactions: Mutex<Vec<GenericMessageReaction>>,
     fail_kicked: bool,
     confirm_removed: bool,
@@ -87,6 +90,7 @@ impl MockClient {
         Arc::new(Self {
             name,
             sent: Mutex::new(Vec::new()),
+            edited: Mutex::new(Vec::new()),
             reactions: Mutex::new(Vec::new()),
             fail_kicked: false,
             confirm_removed: false,
@@ -97,6 +101,7 @@ impl MockClient {
         Arc::new(Self {
             name,
             sent: Mutex::new(Vec::new()),
+            edited: Mutex::new(Vec::new()),
             reactions: Mutex::new(Vec::new()),
             fail_kicked: true,
             confirm_removed,
@@ -129,6 +134,10 @@ impl GenericClient for MockClient {
             text,
             ..Default::default()
         })
+    }
+    async fn edit_message(&self, message: MessageToEdit) -> Result<()> {
+        self.edited.lock().await.push(message);
+        Ok(())
     }
     async fn apply_reaction(&self, reaction: GenericMessageReaction) -> Result<()> {
         self.reactions.lock().await.push(reaction);
@@ -517,6 +526,7 @@ async fn stores_commands_entities_log_sink_and_http_routes() -> Result<()> {
         log_sink: None,
         xchat_cache_dir: cache_dir,
         http: reqwest::Client::new(),
+        update_options: None,
     });
 
     let r_404 = call_router(
@@ -1017,6 +1027,7 @@ async fn matrix_client_reactions_429_kicked_and_mxc_proxy() -> Result<()> {
         log_sink: None,
         xchat_cache_dir: dir.path().join("xmedia"),
         http: reqwest::Client::new(),
+        update_options: None,
     });
     let r_mxc = call_router(
         router,
@@ -1414,12 +1425,32 @@ async fn remaining_five_commands_and_github_webhook() -> Result<()> {
     .await;
     assert!(tg_calls.lock().await.iter().any(|(m, _)| m == "setChatMemberTag"));
 
-    // 6. POST /github-webhook triggers update notification on matching current branch
+    // 6. POST /github-webhook triggers pull -> streaming compile progress edits -> restart
+    let repo_dir = std::env::current_dir()?;
     let branch_out = tokio::process::Command::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(&repo_dir)
         .output()
         .await?;
     let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
+
+    let restarted = Arc::new(AtomicBool::new(false));
+    let restarted_c = Arc::clone(&restarted);
+    let update_opts = UpdateOptions {
+        repo_dir,
+        pull_cmd: vec!["true".to_string()],
+        build_cmd: vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "echo '   Compiling foo v0.1.0' >&2; echo '   Compiling tietie-bot v0.1.0' >&2; echo '    Finished release profile' >&2".to_string(),
+        ],
+        edit_throttle: Duration::from_millis(0),
+        restart_delay: Duration::from_millis(0),
+        restart_hook: Some(Arc::new(move || {
+            restarted_c.store(true, Ordering::SeqCst);
+        })),
+        enforce_singleton: false,
+    };
 
     let router = build_router(ServerState {
         config: Arc::new(AppConfig::default()),
@@ -1430,6 +1461,7 @@ async fn remaining_five_commands_and_github_webhook() -> Result<()> {
         log_sink: None,
         xchat_cache_dir: dir.path().join("xmedia"),
         http: reqwest::Client::new(),
+        update_options: Some(update_opts),
     });
     let wh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let wh_port = wh_listener.local_addr()?.port();
@@ -1448,14 +1480,237 @@ async fn remaining_five_commands_and_github_webhook() -> Result<()> {
         .send()
         .await?;
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
-    assert!(mock_mx
-        .sent
-        .lock()
-        .await
-        .iter()
-        .any(|m| m.text.contains("tietie-bot 正在接收更新：") && m.text.contains("feat: rust rewrite")));
+    for _ in 0..40 {
+        if restarted.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(restarted.load(Ordering::SeqCst));
+    assert!(mock_mx.sent.lock().await.iter().any(|m| {
+        m.text
+            .contains("tietie-bot 正在接收更新：\n\nfeat: rust rewrite\n\n正在拉取最新代码")
+    }));
+    let edits = mock_mx.edited.lock().await;
+    assert!(edits.iter().any(|e| {
+        e.text
+            .contains("tietie-bot 正在接收更新：\n\nfeat: rust rewrite\n\n正在编译：tietie-bot")
+    }));
+    assert!(edits.last().is_some_and(|e| {
+        e.text
+            .contains("tietie-bot 正在接收更新：\n\nfeat: rust rewrite\n\n✅ 编译完成，正在重启服务...")
+    }));
 
     wh_srv.abort();
     tg_srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_pipeline_stops_without_restart_on_pull_or_build_failure() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Database::open(dir.path().join("upd.db"))?;
+    db.init_all().await?;
+    db.set_update_receiver_enabled("mockA", "c1", true).await?;
+    db.register_bridge("mockA", "c1", "mockB", "c2").await?;
+
+    let log_msgs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log_msgs_c = Arc::clone(&log_msgs);
+    let mock_tg = axum::Router::new().route(
+        "/botlogtok/sendMessage",
+        axum::routing::post(move |axum::Json(payload): axum::Json<Value>| {
+            let l = Arc::clone(&log_msgs_c);
+            async move {
+                if let Some(t) = payload.get("text").and_then(|v| v.as_str()) {
+                    l.lock().await.push(t.to_string());
+                }
+                axum::Json(json!({ "ok": true, "result": { "message_id": 1 } }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let log_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_tg).await;
+    });
+    let sink = LogSink::new(LogSinkOptions {
+        token: "logtok".to_string(),
+        chat_id: "99".to_string(),
+        forward_all: false,
+        secrets: Vec::new(),
+        flush_interval: Duration::from_secs(60),
+        api_root: format!("http://127.0.0.1:{port}"),
+    });
+
+    let clients = ClientSet::new(db, Some(sink.clone()));
+    let a = MockClient::new("mockA");
+    let b = MockClient::new("mockB");
+    clients.register_client(a.clone()).await;
+    clients.register_client(b.clone()).await;
+
+    let restarted = Arc::new(AtomicBool::new(false));
+    let r1 = Arc::clone(&restarted);
+    let outcome1 = run_update_pipeline(
+        clients.clone(),
+        "tietie-bot 正在接收更新：".to_string(),
+        Some("fix: test".to_string()),
+        UpdateOptions {
+            repo_dir: dir.path().to_path_buf(),
+            pull_cmd: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo 'merge conflict' >&2; exit 1".to_string(),
+            ],
+            build_cmd: vec!["true".to_string()],
+            edit_throttle: Duration::from_millis(0),
+            restart_delay: Duration::from_millis(0),
+            restart_hook: Some(Arc::new(move || r1.store(true, Ordering::SeqCst))),
+            enforce_singleton: false,
+        },
+    )
+    .await;
+    assert_eq!(outcome1, UpdateOutcome::PullFailed);
+    assert!(!restarted.load(Ordering::SeqCst));
+    assert!(a.edited.lock().await.last().unwrap().text.contains("拉取代码失败"));
+    assert!(b.edited.lock().await.last().unwrap().text.contains("拉取代码失败"));
+
+    let r2 = Arc::clone(&restarted);
+    let outcome2 = run_update_pipeline(
+        clients.clone(),
+        "tietie-bot 正在接收更新：".to_string(),
+        Some("fix: test2".to_string()),
+        UpdateOptions {
+            repo_dir: dir.path().to_path_buf(),
+            pull_cmd: vec!["true".to_string()],
+            build_cmd: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo '   Compiling tietie-bot v0.1.0' >&2; echo 'error[E0425]: boom' >&2; exit 101"
+                    .to_string(),
+            ],
+            edit_throttle: Duration::from_millis(0),
+            restart_delay: Duration::from_millis(0),
+            restart_hook: Some(Arc::new(move || r2.store(true, Ordering::SeqCst))),
+            enforce_singleton: false,
+        },
+    )
+    .await;
+    assert_eq!(outcome2, UpdateOutcome::BuildFailed);
+    assert!(!restarted.load(Ordering::SeqCst));
+    assert!(a.edited.lock().await.last().unwrap().text.contains("编译失败"));
+    sink.flush().await;
+    let joined_logs = log_msgs.lock().await.join("\n");
+    assert!(joined_logs.contains("merge conflict"));
+    assert!(joined_logs.contains("error[E0425]: boom"));
+
+    log_srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn discord_bot_shared_webhook_prevents_self_echo_and_edits_service_msg() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Database::open(dir.path().join("dcb-echo.db"))?;
+    db.init_all().await?;
+
+    let patched_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let pp = Arc::clone(&patched_paths);
+    let mock_dc = axum::Router::new()
+        .route(
+            "/channels/{ch}/webhooks",
+            axum::routing::get(|| async {
+                axum::Json(json!([{
+                    "id": "wh-777",
+                    "token": "wh-tok",
+                    "application_id": "app-123"
+                }]))
+            }),
+        )
+        .route(
+            "/webhooks/{id}/{tok}",
+            axum::routing::post(|| async {
+                axum::Json(json!({
+                    "id": "msg-wh-1",
+                    "channel_id": "ch-1",
+                    "content": "hello",
+                    "webhook_id": "wh-777",
+                    "author": { "id": "wh-777", "username": "Alice", "bot": true }
+                }))
+            }),
+        )
+        .route(
+            "/channels/{ch}/messages/{mid}",
+            axum::routing::patch(
+                move |axum::extract::Path((ch, mid)): axum::extract::Path<(String, String)>| {
+                    let p = Arc::clone(&pp);
+                    async move {
+                        p.lock().await.push(format!("channel:{ch}:{mid}"));
+                        axum::Json(json!({ "id": mid }))
+                    }
+                },
+            ),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_dc).await;
+    });
+
+    let dcb = DiscordBotClient::with_api_base(
+        "tok".into(),
+        "app-123".into(),
+        "贴贴 Bot".into(),
+        format!("http://127.0.0.1:{port}"),
+        db,
+    );
+
+    let sent = dcb
+        .send_message(MessageToSend {
+            client_name: "discord-bot".to_string(),
+            chat_id: "ch-1".to_string(),
+            text: "hello".to_string(),
+            bridged_message: Some(Box::new(GenericMessage {
+                user_display_name: Some("Alice".to_string()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(sent.message_id, "msg-wh-1");
+
+    assert!(
+        dcb.should_ignore_incoming_event(&json!({
+            "channel_id": "ch-1",
+            "webhook_id": "wh-777",
+            "author": { "id": "wh-777", "username": "Alice", "bot": true },
+            "content": "hello"
+        }))
+        .await
+    );
+    assert!(
+        !dcb.should_ignore_incoming_event(&json!({
+            "channel_id": "ch-1",
+            "author": { "id": "user-999", "username": "Bob" },
+            "content": "hi"
+        }))
+        .await
+    );
+
+    dcb.edit_message(MessageToEdit {
+        client_name: "discord-bot".to_string(),
+        chat_id: "ch-1".to_string(),
+        message_id: "bot-status-1".to_string(),
+        text: "编译完成".to_string(),
+        is_service_message: true,
+        ..Default::default()
+    })
+    .await?;
+    assert_eq!(
+        patched_paths.lock().await.as_slice(),
+        &["channel:ch-1:bot-status-1".to_string()]
+    );
+
+    srv.abort();
     Ok(())
 }

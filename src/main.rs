@@ -173,6 +173,7 @@ async fn main() -> Result<()> {
         log_sink: log_sink.clone(),
         xchat_cache_dir,
         http: http.clone(),
+        update_options: None,
     };
     let port = config.server.port;
     let router = build_router(server_state);
