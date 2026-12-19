@@ -11,6 +11,7 @@ import { GenericMessage } from './clients/base';
 import { startServer } from './server';
 import config from './config';
 import { notifyAllUpdateReceivers } from './utils/update';
+import { consumeLastMigrationReport, formatBridgeMigrationReport, init as initBridgeDb } from './database/bridge';
 
 process.on('uncaughtException', (e) => console.error(e));
 process.on('unhandledRejection', (e) => { throw e; });
@@ -49,6 +50,12 @@ const handleMessage = async (message: GenericMessage) => {
 
 (async () => {
   await clients.start();
+  await initBridgeDb().catch((e) => console.error('[BridgeV2] Failed to initialize bridge database', e));
+  const migrationReport = consumeLastMigrationReport();
+  if (migrationReport) {
+    const chunks = await formatBridgeMigrationReport(migrationReport, (c, id) => clients.getChatTitle(c, id));
+    for (const chunk of chunks) console.warn(chunk);
+  }
   clients.on('message', handleMessage);
   clients.on('edit-message', (m) => clients.bridgeEditedMessage(m));
   clients.on('reaction', (r) => clients.bridgeReaction(r));
@@ -69,5 +76,5 @@ const handleMessage = async (message: GenericMessage) => {
     Array.from(commandMap.entries()).filter(([, m]) => !!m.USAGE).map(([command, m]) => ({ command, description: m.USAGE })),
   );
   startServer();
-  notifyAllUpdateReceivers('tietie-bot 已成功重新启动');
+  notifyAllUpdateReceivers('tietie-bot 已成功重新启动').catch((e) => console.error('[Startup] notifyAllUpdateReceivers failed', e));
 })();
