@@ -180,26 +180,37 @@ impl SigningKeyManager {
         let pub_b64 = self
             .get_remote_verify_key(&parsed.origin, &parsed.key_id)
             .await?;
-
-        let mut envelope = json!({
-            "method": method.to_ascii_uppercase(),
-            "uri": uri,
-            "origin": parsed.origin,
-            "destination": self.server_name,
-            "signatures": {
-                &parsed.origin: {
-                    &parsed.key_id: parsed.sig
-                }
-            }
-        });
-        if let Some(body) = content {
-            envelope["content"] = body.clone();
-        }
-        let canonical = json_to_canonical_object(&envelope)?;
         let pk_map = build_public_key_map(&parsed.origin, &parsed.key_id, &pub_b64)?;
-        verify_json(&pk_map, &canonical)
-            .map_err(|e| anyhow!("invalid X-Matrix signature from {}: {e}", parsed.origin))?;
-        Ok(parsed.origin)
+
+        let mut last_err = None;
+        for candidate_uri in build_x_matrix_uri_candidates(uri) {
+            let mut envelope = json!({
+                "method": method.to_ascii_uppercase(),
+                "uri": candidate_uri,
+                "origin": parsed.origin,
+                "destination": self.server_name,
+                "signatures": {
+                    &parsed.origin: {
+                        &parsed.key_id: parsed.sig
+                    }
+                }
+            });
+            if let Some(body) = content {
+                envelope["content"] = body.clone();
+            }
+            let canonical = json_to_canonical_object(&envelope)?;
+            match verify_json(&pk_map, &canonical) {
+                Ok(()) => return Ok(parsed.origin),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(anyhow!(
+            "invalid X-Matrix signature from {}: {}",
+            parsed.origin,
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown error".to_string())
+        ))
     }
 
     pub fn hash_and_sign_pdu(&self, pdu: &mut Value, room_version: &str) -> Result<String> {
@@ -568,4 +579,54 @@ pub fn pct_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Generate candidate URIs for X-Matrix verification to tolerate reverse proxies
+/// (such as nginx `proxy_pass http://host:port/;`) that percent-decode path segments
+/// containing Matrix sigils (`!`, `:`, `$`, `@`).
+fn build_x_matrix_uri_candidates(uri: &str) -> Vec<String> {
+    let mut candidates = vec![uri.to_string()];
+    let (path, query) = match uri.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (uri, None),
+    };
+    let append_query = |p: String| match query {
+        Some(q) => format!("{p}?{q}"),
+        None => p,
+    };
+
+    // Candidate 2: standard RFC 3986 percent-encoding on each path segment (Synapse default)
+    let encoded_rfc3986 = path
+        .split('/')
+        .map(|seg| pct_encode(&pct_decode(seg)))
+        .collect::<Vec<_>>()
+        .join("/");
+    let c2 = append_query(encoded_rfc3986);
+    if !candidates.contains(&c2) {
+        candidates.push(c2);
+    }
+
+    // Candidate 3: encode segment except ':' (some Matrix implementations leave ':' unencoded)
+    let encoded_keep_colon = path
+        .split('/')
+        .map(|seg| {
+            let decoded = pct_decode(seg);
+            let mut out = String::with_capacity(decoded.len());
+            for b in decoded.bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b':') {
+                    out.push(b as char);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    let c3 = append_query(encoded_keep_colon);
+    if !candidates.contains(&c3) {
+        candidates.push(c3);
+    }
+
+    candidates
 }
