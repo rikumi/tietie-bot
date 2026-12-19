@@ -313,9 +313,9 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
     this.ffmpeg = await probeFfmpeg(twitterConfig.ffmpegPath || 'ffmpeg');
     if (!this.ffmpeg) {
-      console.log('[TwitterGroupClient] ffmpeg not found: GIFs are sent as links and video stickers as still previews');
+      console.warn('[TwitterGroupClient] ffmpeg not found: GIFs are sent as links and video stickers as still previews');
     } else if (!this.ffmpeg.hasLibvpxVp9) {
-      console.log('[TwitterGroupClient] ffmpeg has no libvpx-vp9 decoder: video stickers are converted without transparency');
+      console.warn('[TwitterGroupClient] ffmpeg has no libvpx-vp9 decoder: video stickers are converted without transparency');
     }
 
     void this.pruneMediaCache();

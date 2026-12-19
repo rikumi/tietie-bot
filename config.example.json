@@ -34,5 +34,10 @@
     "host": "example.com",
     "port": 8383,
     "fallbackUrl": "https://example.com/"
+  },
+  "log": {
+    "chatId": "",
+    "token": "",
+    "level": "warn"
   }
 }

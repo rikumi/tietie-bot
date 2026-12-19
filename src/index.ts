@@ -1,3 +1,5 @@
+import './utils/log-sink-setup';
+
 import fs from 'fs';
 import path from 'path';
 
