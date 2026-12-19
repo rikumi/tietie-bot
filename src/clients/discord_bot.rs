@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,17 +51,29 @@ pub struct DiscordBotClient {
     token: String,
     client_id: String,
     general_name: String,
+    api_base: String,
     db: Database,
     http: reqwest::Client,
-    self_user_id: Mutex<Option<String>>,
-    guild_names: Mutex<HashMap<String, String>>,
-    webhooks: Mutex<HashMap<String, CachedWebhook>>,
-    reactions: Mutex<ReactionStack>,
+    self_user_id: Arc<Mutex<Option<String>>>,
+    guild_names: Arc<Mutex<HashMap<String, String>>>,
+    webhooks: Arc<Mutex<HashMap<String, CachedWebhook>>>,
+    webhook_message_ids: Arc<Mutex<HashSet<String>>>,
+    reactions: Arc<Mutex<ReactionStack>>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
 impl DiscordBotClient {
     pub fn new(token: String, client_id: String, general_name: String, db: Database) -> Arc<Self> {
+        Self::with_api_base(token, client_id, general_name, DISCORD_API_V10.to_string(), db)
+    }
+
+    pub fn with_api_base(
+        token: String,
+        client_id: String,
+        general_name: String,
+        api_base: String,
+        db: Database,
+    ) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
@@ -71,14 +83,59 @@ impl DiscordBotClient {
             token,
             client_id,
             general_name,
+            api_base: api_base.trim_end_matches('/').to_string(),
             db,
             http,
-            self_user_id: Mutex::new(None),
-            guild_names: Mutex::new(HashMap::new()),
-            webhooks: Mutex::new(HashMap::new()),
-            reactions: Mutex::new(ReactionStack::default()),
+            self_user_id: Arc::new(Mutex::new(None)),
+            guild_names: Arc::new(Mutex::new(HashMap::new())),
+            webhooks: Arc::new(Mutex::new(HashMap::new())),
+            webhook_message_ids: Arc::new(Mutex::new(HashSet::new())),
+            reactions: Arc::new(Mutex::new(ReactionStack::default())),
             stop_tx: Mutex::new(None),
         })
+    }
+
+    fn share_handle(&self) -> Arc<Self> {
+        Arc::new(Self {
+            token: self.token.clone(),
+            client_id: self.client_id.clone(),
+            general_name: self.general_name.clone(),
+            api_base: self.api_base.clone(),
+            db: self.db.clone(),
+            http: self.http.clone(),
+            self_user_id: Arc::clone(&self.self_user_id),
+            guild_names: Arc::clone(&self.guild_names),
+            webhooks: Arc::clone(&self.webhooks),
+            webhook_message_ids: Arc::clone(&self.webhook_message_ids),
+            reactions: Arc::clone(&self.reactions),
+            stop_tx: Mutex::new(None),
+        })
+    }
+
+    pub async fn should_ignore_incoming_event(&self, d: &Value) -> bool {
+        let author_id = d
+            .pointer("/author/id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !author_id.is_empty() && self.self_user_id.lock().await.as_deref() == Some(author_id) {
+            return true;
+        }
+        if let Some(wh_id) = d.get("webhook_id").and_then(|v| v.as_str()) {
+            if self.webhooks.lock().await.values().any(|w| w.id == wh_id) {
+                return true;
+            }
+            if let Some(ch_id) = d.get("channel_id").and_then(|v| v.as_str()) {
+                let has_cached = self.webhooks.lock().await.contains_key(ch_id);
+                if !has_cached {
+                    if let Some(wh) = self.get_webhook_for_channel(ch_id).await {
+                        if wh.id == wh_id {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     async fn rest_json(
@@ -87,7 +144,7 @@ impl DiscordBotClient {
         endpoint: &str,
         body: Option<&Value>,
     ) -> Result<Value> {
-        let url = format!("{DISCORD_API_V10}/{}", endpoint.trim_start_matches('/'));
+        let url = format!("{}/{}", self.api_base, endpoint.trim_start_matches('/'));
         let mut req = self
             .http
             .request(method, &url)
@@ -309,11 +366,7 @@ impl GenericClient for DiscordBotClient {
         *self.stop_tx.lock().await = Some(stop_tx);
 
         let token = self.token.clone();
-        let client_id = self.client_id.clone();
-        let general_name = self.general_name.clone();
-        let db = self.db.clone();
-        let runner = DiscordBotClient::new(token.clone(), client_id, general_name, db);
-        *runner.self_user_id.lock().await = Some(self_id);
+        let runner = self.share_handle();
 
         tokio::spawn(async move {
             let mut backoff_ms = 2000u64;
@@ -385,14 +438,8 @@ impl GenericClient for DiscordBotClient {
                                             }
                                         }
                                         "MESSAGE_CREATE" => {
-                                            let author_id = d.pointer("/author/id").and_then(|v| v.as_str()).unwrap_or("");
-                                            if runner.self_user_id.lock().await.as_deref() == Some(author_id) {
+                                            if runner.should_ignore_incoming_event(d).await {
                                                 continue;
-                                            }
-                                            if let Some(wh_id) = d.get("webhook_id").and_then(|v| v.as_str()) {
-                                                if runner.webhooks.lock().await.values().any(|w| w.id == wh_id) {
-                                                    continue;
-                                                }
                                             }
                                             let content = d.get("content").and_then(|v| v.as_str()).unwrap_or("");
                                             let has_att = d.get("attachments").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty());
@@ -403,7 +450,7 @@ impl GenericClient for DiscordBotClient {
                                         }
                                         "MESSAGE_UPDATE" => {
                                             let author_id = d.pointer("/author/id").and_then(|v| v.as_str()).unwrap_or("");
-                                            if author_id.is_empty() || runner.self_user_id.lock().await.as_deref() == Some(author_id) {
+                                            if author_id.is_empty() || runner.should_ignore_incoming_event(d).await {
                                                 continue;
                                             }
                                             let _ = tx.send(ClientEvent::EditMessage(runner.transform_message(d)));
@@ -487,6 +534,7 @@ impl GenericClient for DiscordBotClient {
             content = "[空消息]".to_string();
         }
 
+        let used_webhook = webhook.is_some();
         let sent = if let Some(wh) = webhook {
             let mut body = json!({ "content": content });
             if let Some(bm) = &message.bridged_message {
@@ -518,7 +566,15 @@ impl GenericClient for DiscordBotClient {
             )
             .await?
         };
-        Ok(self.transform_message(&sent))
+        let transformed = self.transform_message(&sent);
+        if used_webhook && !transformed.message_id.is_empty() {
+            let mut ids = self.webhook_message_ids.lock().await;
+            if ids.len() > 2000 {
+                ids.clear();
+            }
+            ids.insert(transformed.message_id.clone());
+        }
+        Ok(transformed)
     }
 
     async fn edit_message(&self, message: MessageToEdit) -> Result<()> {
@@ -528,15 +584,26 @@ impl GenericClient for DiscordBotClient {
         if content.is_empty() {
             return Ok(());
         }
-        if let Some(wh) = self.webhooks.lock().await.get(&message.chat_id).cloned() {
-            let _ = self
-                .rest_json(
-                    reqwest::Method::PATCH,
-                    &format!("webhooks/{}/{}/messages/{}", wh.id, wh.token, message.message_id),
-                    Some(&json!({ "content": content })),
-                )
-                .await;
-            return Ok(());
+        let is_webhook_msg = !message.is_service_message
+            && self
+                .webhook_message_ids
+                .lock()
+                .await
+                .contains(&message.message_id);
+        if is_webhook_msg {
+            if let Some(wh) = self.webhooks.lock().await.get(&message.chat_id).cloned() {
+                let _ = self
+                    .rest_json(
+                        reqwest::Method::PATCH,
+                        &format!(
+                            "webhooks/{}/{}/messages/{}",
+                            wh.id, wh.token, message.message_id
+                        ),
+                        Some(&json!({ "content": content })),
+                    )
+                    .await;
+                return Ok(());
+            }
         }
         self.rest_json(
             reqwest::Method::PATCH,

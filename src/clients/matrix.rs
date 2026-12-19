@@ -42,11 +42,11 @@ pub struct MatrixUserBotClient {
     server_root: String,
     storage_path: PathBuf,
     http: reqwest::Client,
-    self_user_id: Mutex<Option<String>>,
-    cached_media: Mutex<HashMap<String, String>>,
-    recent_received_reactions: Mutex<HashMap<String, GenericMessageReaction>>,
-    recent_sent_reactions: Mutex<HashMap<String, String>>,
-    outgoing_reaction_users: Mutex<HashMap<String, HashSet<String>>>,
+    self_user_id: Arc<Mutex<Option<String>>>,
+    cached_media: Arc<Mutex<HashMap<String, String>>>,
+    recent_received_reactions: Arc<Mutex<HashMap<String, GenericMessageReaction>>>,
+    recent_sent_reactions: Arc<Mutex<HashMap<String, String>>>,
+    outgoing_reaction_users: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
@@ -73,11 +73,27 @@ impl MatrixUserBotClient {
             server_root: server_root.trim_end_matches('/').to_string(),
             storage_path,
             http,
-            self_user_id: Mutex::new(None),
-            cached_media: Mutex::new(HashMap::new()),
-            recent_received_reactions: Mutex::new(HashMap::new()),
-            recent_sent_reactions: Mutex::new(HashMap::new()),
-            outgoing_reaction_users: Mutex::new(HashMap::new()),
+            self_user_id: Arc::new(Mutex::new(None)),
+            cached_media: Arc::new(Mutex::new(HashMap::new())),
+            recent_received_reactions: Arc::new(Mutex::new(HashMap::new())),
+            recent_sent_reactions: Arc::new(Mutex::new(HashMap::new())),
+            outgoing_reaction_users: Arc::new(Mutex::new(HashMap::new())),
+            stop_tx: Mutex::new(None),
+        })
+    }
+
+    fn share_handle(&self) -> Arc<Self> {
+        Arc::new(Self {
+            base_url: self.base_url.clone(),
+            access_token: self.access_token.clone(),
+            server_root: self.server_root.clone(),
+            storage_path: self.storage_path.clone(),
+            http: self.http.clone(),
+            self_user_id: Arc::clone(&self.self_user_id),
+            cached_media: Arc::clone(&self.cached_media),
+            recent_received_reactions: Arc::clone(&self.recent_received_reactions),
+            recent_sent_reactions: Arc::clone(&self.recent_sent_reactions),
+            outgoing_reaction_users: Arc::clone(&self.outgoing_reaction_users),
             stop_tx: Mutex::new(None),
         })
     }
@@ -488,13 +504,7 @@ impl GenericClient for MatrixUserBotClient {
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
         *self.stop_tx.lock().await = Some(stop_tx);
 
-        let poller = MatrixUserBotClient::new(
-            self.base_url.clone(),
-            self.access_token.clone(),
-            self.server_root.clone(),
-            self.storage_path.clone(),
-        );
-        *poller.self_user_id.lock().await = Some(user_id);
+        let poller = self.share_handle();
 
         tokio::spawn(async move {
             let mut since = poller.load_sync_token().await;

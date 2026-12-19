@@ -119,10 +119,10 @@ pub struct DiscordUserBotClient {
     configured_username: String,
     api_base: String,
     http: reqwest::Client,
-    self_user_id: Mutex<String>,
-    super_properties_b64: Mutex<String>,
-    guilds: Mutex<HashMap<String, Value>>,
-    spam_state: Mutex<HashMap<String, (u32, Instant)>>,
+    self_user_id: Arc<Mutex<String>>,
+    super_properties_b64: Arc<Mutex<String>>,
+    guilds: Arc<Mutex<HashMap<String, Value>>>,
+    spam_state: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
@@ -144,10 +144,24 @@ impl DiscordUserBotClient {
             configured_username: username,
             api_base: api_base.trim_end_matches('/').to_string(),
             http,
-            self_user_id: Mutex::new(String::new()),
-            super_properties_b64: Mutex::new(b64),
-            guilds: Mutex::new(HashMap::new()),
-            spam_state: Mutex::new(HashMap::new()),
+            self_user_id: Arc::new(Mutex::new(String::new())),
+            super_properties_b64: Arc::new(Mutex::new(b64)),
+            guilds: Arc::new(Mutex::new(HashMap::new())),
+            spam_state: Arc::new(Mutex::new(HashMap::new())),
+            stop_tx: Mutex::new(None),
+        })
+    }
+
+    fn share_handle(&self) -> Arc<Self> {
+        Arc::new(Self {
+            token: self.token.clone(),
+            configured_username: self.configured_username.clone(),
+            api_base: self.api_base.clone(),
+            http: self.http.clone(),
+            self_user_id: Arc::clone(&self.self_user_id),
+            super_properties_b64: Arc::clone(&self.super_properties_b64),
+            guilds: Arc::clone(&self.guilds),
+            spam_state: Arc::clone(&self.spam_state),
             stop_tx: Mutex::new(None),
         })
     }
@@ -295,8 +309,7 @@ impl GenericClient for DiscordUserBotClient {
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
         *self.stop_tx.lock().await = Some(stop_tx);
 
-        let runner =
-            DiscordUserBotClient::new(self.token.clone(), self.configured_username.clone());
+        let runner = self.share_handle();
         let token = self.token.clone();
 
         tokio::spawn(async move {

@@ -53,8 +53,8 @@ pub struct TelegramBotClient {
     server_root: String,
     db: Database,
     http: reqwest::Client,
-    reactions: Mutex<ReactionStack>,
-    self_user_id: Mutex<Option<i64>>,
+    reactions: Arc<Mutex<ReactionStack>>,
+    self_user_id: Arc<Mutex<Option<i64>>>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
@@ -80,8 +80,21 @@ impl TelegramBotClient {
             server_root: server_root.trim_end_matches('/').to_string(),
             db,
             http,
-            reactions: Mutex::new(ReactionStack::default()),
-            self_user_id: Mutex::new(None),
+            reactions: Arc::new(Mutex::new(ReactionStack::default())),
+            self_user_id: Arc::new(Mutex::new(None)),
+            stop_tx: Mutex::new(None),
+        })
+    }
+
+    fn share_handle(&self) -> Arc<Self> {
+        Arc::new(Self {
+            token: self.token.clone(),
+            api_root: self.api_root.clone(),
+            server_root: self.server_root.clone(),
+            db: self.db.clone(),
+            http: self.http.clone(),
+            reactions: Arc::clone(&self.reactions),
+            self_user_id: Arc::clone(&self.self_user_id),
             stop_tx: Mutex::new(None),
         })
     }
@@ -657,11 +670,7 @@ impl GenericClient for TelegramBotClient {
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
         *self.stop_tx.lock().await = Some(stop_tx);
 
-        let token = self.token.clone();
-        let api_root = self.api_root.clone();
-        let server_root = self.server_root.clone();
-        let db = self.db.clone();
-        let poller_client = TelegramBotClient::with_api_root(token, api_root, server_root, db);
+        let poller_client = self.share_handle();
 
         tokio::spawn(async move {
             let mut offset: i64 = 0;
@@ -917,7 +926,19 @@ impl GenericClient for TelegramBotClient {
             if let Some(ents) = tg_entities {
                 payload["entities"] = json!(ents);
             }
-            self.call_api("editMessageText", &payload).await?;
+            if let Err(err) = self.call_api("editMessageText", &payload).await {
+                if let Some(tg_err) = err.downcast_ref::<TelegramApiError>() {
+                    if tg_err.error_code == 400
+                        && tg_err
+                            .description
+                            .to_ascii_lowercase()
+                            .contains("message is not modified")
+                    {
+                        return Ok(());
+                    }
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
