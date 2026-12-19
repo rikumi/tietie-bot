@@ -178,30 +178,117 @@ export const encryptWithSecretBox = async (plaintext: Uint8Array, key: Uint8Arra
 export const decryptWithSecretBox = async (payload: Uint8Array, key: Uint8Array): Promise<Buffer | null> =>
   payload.length < 40 ? null : await secretboxOpenEasy(payload.subarray(24), payload.subarray(0, 24), key);
 
+export interface XChatRichTextEntity {
+  start: number;
+  end: number;
+  type: 'url';
+}
+
 export interface XChatOutgoingMediaAttachment {
+  kind?: 'media';
   mediaHashKey: string; attachmentId: string; mediaType: number;
   width: number; height: number; filesizeBytes: number; filename: string; plaintextSha256: Buffer;
 }
+export interface XChatOutgoingUrlImage {
+  mediaHashKey: string; filesizeBytes: number; filename: string; width?: number; height?: number;
+}
+export interface XChatOutgoingPostAttachment {
+  kind: 'post'; restId?: string; postUrl?: string; attachmentId?: string;
+}
+export interface XChatOutgoingUrlAttachment {
+  kind: 'url'; url: string; displayTitle?: string;
+  bannerImage?: XChatOutgoingUrlImage; faviconImage?: XChatOutgoingUrlImage; attachmentId?: string;
+}
+export type XChatOutgoingAttachment =
+  | XChatOutgoingMediaAttachment
+  | XChatOutgoingPostAttachment
+  | XChatOutgoingUrlAttachment;
+
 export interface XChatReplyTarget {
   messageId: string; sequenceId: string; senderId?: string; senderDisplayName?: string; text?: string;
 }
 
+const URL_ENTITY_RE = /https?:\/\/[^\s<>"'`]+/gi;
+const TRAILING_PUNCT_RE = /[.,;:!?\]}>"'，。；：！？】》」』]+$/;
+
+export const extractUrlEntities = (text: string): Array<XChatRichTextEntity & { url: string }> => {
+  const results: Array<XChatRichTextEntity & { url: string }> = [];
+  for (const match of text.matchAll(URL_ENTITY_RE)) {
+    const start = match.index;
+    if (start === undefined) continue;
+    let url = match[0].replace(TRAILING_PUNCT_RE, '');
+    while (url.endsWith(')')) {
+      const opens = (url.match(/\(/g) ?? []).length;
+      const closes = (url.match(/\)/g) ?? []).length;
+      if (closes > opens) url = url.slice(0, -1).replace(TRAILING_PUNCT_RE, '');
+      else break;
+    }
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+    } catch {
+      continue;
+    }
+    results.push({ start, end: start + url.length, type: 'url', url });
+  }
+  return results;
+};
+
+const writeRichTextEntities = (w: ThriftWriter, fieldId: number, entities: XChatRichTextEntity[]) => {
+  w.writeFieldHeader(THRIFT_LIST, fieldId).writeListHeader(THRIFT_STRUCT, entities.length);
+  for (const e of entities) {
+    w.writeI32Field(1, e.start)
+      .writeI32Field(2, e.end)
+      .writeStructField(3, (rc) => rc.writeStructField(4, () => {}))
+      .writeStop();
+  }
+};
+
+const writeUrlAttachmentImage = (w: ThriftWriter, fieldId: number, img: XChatOutgoingUrlImage) => {
+  w.writeStructField(fieldId, (im) => {
+    im.writeStringField(1, img.mediaHashKey)
+      .writeI64Field(2, img.filesizeBytes)
+      .writeStringField(3, img.filename);
+    if (img.width !== undefined && img.height !== undefined) {
+      im.writeStructField(4, (d) => d.writeI64Field(1, img.width!).writeI64Field(2, img.height!));
+    }
+  });
+};
+
 export const encodePlaintextMessageContents = (
   text: string,
-  attachments: XChatOutgoingMediaAttachment[] = [],
+  attachments: XChatOutgoingAttachment[] = [],
   replyTo?: XChatReplyTarget,
+  entities: XChatRichTextEntity[] = extractUrlEntities(text),
 ): Buffer => {
   const w = new ThriftWriter();
   w.writeStructField(1, (outer) => outer.writeStructField(1, (c) => {
-    c.writeStringField(1, text).writeFieldHeader(THRIFT_LIST, 2).writeListHeader(THRIFT_STRUCT, 0);
+    c.writeStringField(1, text);
+    writeRichTextEntities(c, 2, entities);
     c.writeFieldHeader(THRIFT_LIST, 3).writeListHeader(THRIFT_STRUCT, attachments.length);
     for (const a of attachments) {
-      c.writeStructField(1, (m) => {
-        m.writeStringField(1, a.mediaHashKey)
-          .writeStructField(2, (d) => d.writeI64Field(1, a.width).writeI64Field(2, a.height))
-          .writeI32Field(3, a.mediaType).writeI64Field(5, a.filesizeBytes)
-          .writeStringField(6, a.filename).writeStringField(7, a.attachmentId).writeBinaryField(11, a.plaintextSha256);
-      }).writeStop();
+      if (a.kind === 'post') {
+        c.writeStructField(2, (p) => {
+          if (a.restId) p.writeStringField(1, a.restId);
+          if (a.postUrl) p.writeStringField(2, a.postUrl);
+          if (a.attachmentId) p.writeStringField(3, a.attachmentId);
+        }).writeStop();
+      } else if (a.kind === 'url') {
+        c.writeStructField(3, (u) => {
+          u.writeStringField(1, a.url);
+          if (a.bannerImage) writeUrlAttachmentImage(u, 2, a.bannerImage);
+          if (a.faviconImage) writeUrlAttachmentImage(u, 3, a.faviconImage);
+          if (a.displayTitle) u.writeStringField(4, a.displayTitle);
+          if (a.attachmentId) u.writeStringField(5, a.attachmentId);
+        }).writeStop();
+      } else {
+        c.writeStructField(1, (m) => {
+          m.writeStringField(1, a.mediaHashKey)
+            .writeStructField(2, (d) => d.writeI64Field(1, a.width).writeI64Field(2, a.height))
+            .writeI32Field(3, a.mediaType).writeI64Field(5, a.filesizeBytes)
+            .writeStringField(6, a.filename).writeStringField(7, a.attachmentId).writeBinaryField(11, a.plaintextSha256);
+        }).writeStop();
+      }
     }
     if (replyTo) {
       c.writeStructField(4, (p) => {
@@ -288,7 +375,9 @@ export const encodeReactionContents = (r: XChatReactionContents): Buffer =>
     u.writeStructField(r.isRemoval ? 3 : 2, (f) => f.writeStringField(1, r.targetSequenceId).writeStringField(2, r.emoji)),
   ).writeStop().toBuffer();
 
-export interface XChatEditContents { targetSequenceId?: string; targetMessageId?: string; updatedText: string; }
+export interface XChatEditContents {
+  targetSequenceId?: string; targetMessageId?: string; updatedText: string; entities?: XChatRichTextEntity[];
+}
 
 export const decodeEditContents = (buf: Buffer): XChatEditContents | undefined => {
   const edit = asStruct(asStruct(decodeThriftStruct(buf).fields[1])?.[4]);
@@ -300,12 +389,15 @@ export const decodeEditContents = (buf: Buffer): XChatEditContents | undefined =
     ? { targetSequenceId, targetMessageId, updatedText } : undefined;
 };
 
-export const encodeEditContents = (e: XChatEditContents): Buffer =>
-  new ThriftWriter().writeStructField(1, (u) => u.writeStructField(4, (f) => {
+export const encodeEditContents = (e: XChatEditContents): Buffer => {
+  const entities = e.entities ?? extractUrlEntities(e.updatedText);
+  return new ThriftWriter().writeStructField(1, (u) => u.writeStructField(4, (f) => {
     if (e.targetSequenceId) f.writeStringField(1, e.targetSequenceId);
     f.writeStringField(2, e.updatedText);
+    if (entities.length > 0) writeRichTextEntities(f, 3, entities);
     if (e.targetMessageId) f.writeStringField(4, e.targetMessageId);
   })).writeStop().toBuffer();
+};
 
 export const fullyQualifyEmoji = (emoji: string): string =>
   emoji.replace(/(?!\p{ASCII})(?!\p{Emoji_Presentation})\p{Emoji}(?![\uFE0F\p{Emoji_Modifier}])/gu, '$&\uFE0F');

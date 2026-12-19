@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import * as cheerio from 'cheerio';
 import { EventEmitter } from 'events';
 import mime from 'mime-types';
 import { fetch as undiciFetch, ProxyAgent, type RequestInit as UndiciRequestInit, type Response as UndiciResponse } from 'undici';
@@ -32,6 +33,7 @@ import {
   encodeReactionContents,
   encryptSecretStream,
   encryptWithSecretBox,
+  extractUrlEntities,
   fullyQualifyEmoji,
   importP256PrivateKey,
   resolveAttachmentId,
@@ -44,7 +46,11 @@ import {
   XCHAT_MEDIA_TYPE_NAMES,
   XChatReplyTarget,
   type XChatMediaAttachment,
+  type XChatOutgoingAttachment,
   type XChatOutgoingMediaAttachment,
+  type XChatOutgoingPostAttachment,
+  type XChatOutgoingUrlAttachment,
+  type XChatOutgoingUrlImage,
   type XChatEditContents,
 } from './twitter-xchat-crypto';
 import {
@@ -92,6 +98,41 @@ const MAX_REPLY_QUOTE_CHARS = 500;
 const DEFAULT_MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const DEFAULT_MEDIA_CACHE_TTL_HOURS = 72;
 const MEDIA_CACHE_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+const LINK_PREVIEW_TIMEOUT_MS = 5000;
+const LINK_PREVIEW_MAX_HTML_BYTES = 512 * 1024;
+const LINK_PREVIEW_MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const X_POST_URL_RE = /^https?:\/\/(?:www\.|mobile\.)?(?:x\.com|twitter\.com)\/(?:i\/web|[A-Za-z0-9_]+)\/status\/(\d+)/i;
+
+const isPrivateOrLocalHost = (hostname: string): boolean => {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) return true;
+  if (h === '::1' || h === '::' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80:') || h.startsWith('::ffff:')) return true;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (!ipv4) return false;
+  const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+  return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+};
+
+const readResponseWithLimit = async (res: UndiciResponse, maxBytes: number): Promise<Buffer> => {
+  const declared = Number(res.headers.get('content-length') ?? 0);
+  if (declared > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`response is ${declared} bytes, over the ${maxBytes} byte limit`);
+  }
+  if (!res.body) return Buffer.alloc(0);
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of res.body) {
+    const buf = Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      await res.body.cancel().catch(() => {});
+      throw new Error(`response exceeded ${maxBytes} bytes`);
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+};
 
 export interface TwitterClientConfig {
   username?: string; authToken?: string; ct0?: string; identityPrivateKey?: string;
@@ -168,6 +209,7 @@ const parseRawKeyBuffer = (input: string): Buffer => {
 export class TwitterGroupClient extends EventEmitter implements GenericClient {
   private readonly customConfig?: TwitterClientConfig;
   private readonly fetchImpl: FetchFunction;
+  private readonly hasCustomFetch: boolean;
   private dispatcher?: ProxyAgent;
   private authToken = '';
   private ct0 = '';
@@ -202,6 +244,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     super();
     this.customConfig = options.config;
     this.fetchImpl = options.fetchImpl ?? undiciFetch;
+    this.hasCustomFetch = Boolean(options.fetchImpl);
   }
 
   private getConfig(): TwitterClientConfig {
@@ -282,7 +325,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
     const messageId = crypto.randomUUID();
     const msgKey = deriveMessageKey(keyEntry.key, this.selfUserId, messageId);
-    const attachments: XChatOutgoingMediaAttachment[] = [];
+    const attachments: XChatOutgoingAttachment[] = [];
     let attachedOriginal = false;
     const candidates = this.pickOutgoingImages(message);
     for (const candidate of candidates) {
@@ -301,7 +344,16 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     const text = `${message.text ?? ''} ${mediaLink}`.trim();
     if (!text && attachments.length === 0) throw new Error('Cannot send empty Twitter XChat message');
 
-    const plaintextBuf = encodePlaintextMessageContents(text, attachments, this.resolveReplyTarget(message.messageIdReplied));
+    const urlEntities = extractUrlEntities(text);
+    if (attachments.length === 0 && urlEntities.length > 0) {
+      const previewUrl = urlEntities.find((e) => !mediaLink || e.url !== mediaLink)?.url;
+      if (previewUrl) {
+        const linkAttachment = await this.buildLinkAttachment(previewUrl, message.chatId, messageId, msgKey);
+        if (linkAttachment) attachments.push(linkAttachment);
+      }
+    }
+
+    const plaintextBuf = encodePlaintextMessageContents(text, attachments, this.resolveReplyTarget(message.messageIdReplied), urlEntities);
     const { decodedReturned, resData } = await this.sendEncryptedContents({
       chatId: message.chatId, messageId, plaintextBuf, keyEntry,
       withFranking: attachments.length === 0, shouldNotify: true, extraVariables: message.platformMessageExtra,
@@ -764,6 +816,125 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       filename: `image.${mime.extension(mimeType) || 'bin'}`,
       plaintextSha256: crypto.createHash('sha256').update(plaintext).digest(),
     };
+  }
+
+  private canFetchExternalUrl(rawUrl: string): URL | undefined {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+      if (!this.hasCustomFetch && isPrivateOrLocalHost(parsed.hostname)) return undefined;
+      return parsed;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private createPreviewSignal(): AbortSignal {
+    const timeout = AbortSignal.timeout(LINK_PREVIEW_TIMEOUT_MS);
+    return this.abortController ? AbortSignal.any([this.abortController.signal, timeout]) : timeout;
+  }
+
+  private async fetchExternalWithSafeRedirects(
+    rawUrl: string, headers: Record<string, string>,
+  ): Promise<{ res: UndiciResponse; finalUrl: string } | undefined> {
+    let currentUrl = rawUrl;
+    for (let hops = 0; hops < 4; hops++) {
+      if (!this.canFetchExternalUrl(currentUrl)) return undefined;
+      const res = await this.fetchImpl(currentUrl, {
+        method: 'GET', headers, redirect: 'manual', dispatcher: this.dispatcher, signal: this.createPreviewSignal(),
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        await res.body?.cancel().catch(() => {});
+        if (!location) return undefined;
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+      return { res, finalUrl: currentUrl };
+    }
+    return undefined;
+  }
+
+  private async fetchLinkMetadata(url: string): Promise<{ displayTitle?: string; bannerUrl?: string; faviconUrl?: string }> {
+    const fetched = await this.fetchExternalWithSafeRedirects(url, {
+      accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.1',
+      'user-agent': TWITTER_USER_AGENT,
+    });
+    if (!fetched) return {};
+    const { res, finalUrl } = fetched;
+    if (!res.ok) { await res.body?.cancel().catch(() => {}); return {}; }
+    const contentType = res.headers.get('content-type') ?? '';
+    if (!/text\/html|application\/xhtml\+xml/i.test(contentType)) {
+      await res.body?.cancel().catch(() => {});
+      return {};
+    }
+    const html = (await readResponseWithLimit(res, LINK_PREVIEW_MAX_HTML_BYTES)).toString('utf8');
+    const $ = cheerio.load(html);
+    const meta = (selector: string) => $(selector).first().attr('content')?.trim() || undefined;
+    const resolveAsset = (raw?: string) => {
+      if (!raw) return undefined;
+      try { return new URL(raw, finalUrl).toString(); } catch { return undefined; }
+    };
+    const rawTitle = meta('meta[property="og:title"]') || meta('meta[name="twitter:title"]') || $('title').first().text().trim() || undefined;
+    const displayTitle = rawTitle ? rawTitle.replace(/\s+/g, ' ').slice(0, 200) : undefined;
+    const bannerUrl = resolveAsset(
+      meta('meta[property="og:image"]') || meta('meta[property="og:image:secure_url"]') || meta('meta[name="twitter:image"]') || meta('meta[name="twitter:image:src"]'),
+    );
+    const faviconHref =
+      $('link[rel="apple-touch-icon"]').first().attr('href')?.trim() ||
+      $('link[rel="icon"]').first().attr('href')?.trim() ||
+      $('link[rel="shortcut icon"]').first().attr('href')?.trim();
+    const faviconUrl = resolveAsset(faviconHref);
+    return { displayTitle, bannerUrl, faviconUrl };
+  }
+
+  private async uploadLinkPreviewImage(
+    imageUrl: string, conversationId: string, messageId: string, messageKey: Buffer,
+  ): Promise<XChatOutgoingUrlImage | undefined> {
+    try {
+      const fetched = await this.fetchExternalWithSafeRedirects(imageUrl, {
+        accept: 'image/*,*/*;q=0.1',
+        'user-agent': TWITTER_USER_AGENT,
+      });
+      if (!fetched) return undefined;
+      const { res } = fetched;
+      if (!res.ok) { await res.body?.cancel().catch(() => {}); return undefined; }
+      const plaintext = await readResponseWithLimit(res, LINK_PREVIEW_MAX_IMAGE_BYTES);
+      if (plaintext.length === 0) return undefined;
+      const mimeType = sniffMediaMimeType(plaintext);
+      if (!UPLOADABLE_IMAGE_MIME_TYPES.includes(mimeType)) return undefined;
+      const size = probeImageSize(plaintext);
+      const encrypted = await encryptSecretStream(plaintext, deriveAttachmentKey(messageKey, messageId));
+      const mediaHashKey = await this.uploadXChatMedia(conversationId, messageId, encrypted);
+      return {
+        mediaHashKey,
+        filesizeBytes: encrypted.length,
+        filename: `preview.${mime.extension(mimeType) || 'bin'}`,
+        width: size?.width,
+        height: size?.height,
+      };
+    } catch (e: any) {
+      console.warn('[TwitterGroupClient] Failed to upload link preview image:', e?.message ?? e);
+      return undefined;
+    }
+  }
+
+  private async buildLinkAttachment(
+    url: string, conversationId: string, messageId: string, messageKey: Buffer,
+  ): Promise<XChatOutgoingPostAttachment | XChatOutgoingUrlAttachment | undefined> {
+    const postMatch = X_POST_URL_RE.exec(url);
+    if (postMatch) return { kind: 'post', restId: postMatch[1], postUrl: url, attachmentId: messageId };
+    try {
+      const { displayTitle, bannerUrl, faviconUrl } = await this.fetchLinkMetadata(url);
+      const bannerImage = bannerUrl ? await this.uploadLinkPreviewImage(bannerUrl, conversationId, messageId, messageKey) : undefined;
+      const faviconImage = faviconUrl && faviconUrl !== bannerUrl
+        ? await this.uploadLinkPreviewImage(faviconUrl, conversationId, messageId, messageKey)
+        : undefined;
+      return { kind: 'url', url, displayTitle, bannerImage, faviconImage, attachmentId: messageId };
+    } catch (e: any) {
+      console.warn('[TwitterGroupClient] Failed to hydrate link preview metadata:', e?.message ?? e);
+      return { kind: 'url', url, attachmentId: messageId };
+    }
   }
 
   private async loadOutgoingMedia(media: GenericMedia | GenericMediaThumbnail, maxBytes: number): Promise<Buffer> {

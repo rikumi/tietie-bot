@@ -602,3 +602,191 @@ test('HTTP routes: shorturl 404/302 and twitter-file 200/404 with nosniff', asyn
     srv.close();
   }
 });
+
+test('TwitterGroupClient: outgoing URL entities, UrlAttachment preview hydration/upload, and PostAttachment', async () => {
+  const { TwitterGroupClient } = await import('../src/clients/twitter');
+  const c = await import('../src/clients/twitter-xchat-crypto');
+  const { fetch: undiciFetch } = await import('undici');
+
+  // Verify UTF-16 entity offsets with surrogate-pair emoji and trailing punctuation
+  const entities = c.extractUrlEntities('🎉 check (https://example.com/a(b))。');
+  assert.equal(entities.length, 1);
+  assert.equal(entities[0].url, 'https://example.com/a(b)');
+  assert.equal(entities[0].start, 10);
+  assert.equal(entities[0].end, 34);
+
+  // Build minimal valid 2x3 PNG for banner & favicon
+  const png = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]).copy(png, 0);
+  png.writeUInt32BE(2, 16);
+  png.writeUInt32BE(3, 20);
+
+  const convKey = crypto.randomBytes(32);
+  const ecdsa = await crypto.webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const signingKey = Buffer.from(await crypto.webcrypto.subtle.exportKey('pkcs8', ecdsa.privateKey)).toString('base64');
+
+  const postedMessages: any[] = [];
+  const uploadedParts = new Map<string, Buffer[]>();
+  let uploadSeq = 0;
+
+  const srv = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (ch) => chunks.push(Buffer.from(ch)));
+    req.on('end', () => {
+      const rawBody = Buffer.concat(chunks);
+      const url = req.url ?? '';
+      if (url === '/rikumi/tietie-bot/pull/21') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end('<html><head><meta property="og:title" content="PR #21 · tietie-bot"><meta property="og:image" content="/og.png"><link rel="icon" href="/fav.png"></head></html>');
+        return;
+      }
+      if (url === '/og.png' || url === '/fav.png') {
+        res.writeHead(200, { 'content-type': 'image/png' });
+        res.end(png);
+        return;
+      }
+      if (url === '/broken-page') {
+        res.writeHead(500);
+        res.end('server error');
+        return;
+      }
+      if (url.includes('/i/ton/data/upload')) {
+        const m = /hash=([^&]+)/.exec(url);
+        if (m) {
+          const arr = uploadedParts.get(m[1]) ?? [];
+          arr.push(rawBody);
+          uploadedParts.set(m[1], arr);
+        }
+        res.writeHead(200);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (url.includes('GetInitialXChatPageQuery')) {
+        res.end(JSON.stringify({
+          data: {
+            get_initial_chat_page: {
+              max_user_sequence_id: '1000',
+              items: [{
+                conversation_detail: {
+                  conversation_id: 'g123',
+                  __typename: 'XChatGroupConversationDetail',
+                  participants_results: [{ rest_id: '100', result: { rest_id: '100', core: { screen_name: 'botuser', name: 'Bot' } } }],
+                },
+                latest_message_events: [],
+              }],
+            },
+          },
+        }));
+        return;
+      }
+      const parsed = JSON.parse(rawBody.toString('utf8'));
+      if (url.includes('InitializeXChatMediaUploadMutation')) {
+        uploadSeq += 1;
+        const hashKey = `mediahash_${uploadSeq}`;
+        res.end(JSON.stringify({
+          data: {
+            xchat_initialize_media_upload: {
+              resume_upload_url: `/upload?hash=${hashKey}`,
+              media_hash_key: hashKey,
+              resume_id: `res_${uploadSeq}`,
+            },
+          },
+        }));
+        return;
+      }
+      if (url.includes('FinalizeXChatMediaUploadMutation')) {
+        res.end(JSON.stringify({ data: { xchat_finalize_media_upload: {} } }));
+        return;
+      }
+      postedMessages.push(typeof parsed.variables === 'string' ? JSON.parse(parsed.variables) : parsed.variables);
+      res.end(JSON.stringify({ data: { xchat_send_create_message_event: {} } }));
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as any).port;
+
+  const client = new TwitterGroupClient({
+    config: {
+      username: 'botuser',
+      authToken: 'tok',
+      ct0: 'csrf',
+      signingPrivateKey: signingKey,
+      publicKeyVersion: '1',
+      conversationKeys: { g123: { key: convKey.toString('hex'), version: 'v1' } },
+      pollIntervalMs: 60_000,
+    },
+    fetchImpl: (input, init) => {
+      const target = input.replace(/^https:\/\/[^/]+/, `http://127.0.0.1:${port}`);
+      return undiciFetch(target, init);
+    },
+  });
+
+  const decryptSent = async (vars: any) => {
+    const mce = c.decodeThriftStruct(Buffer.from(vars.encoded_message_create_event, 'base64')).fields;
+    const msgKey = c.deriveMessageKey(convKey, '100', vars.message_id);
+    const plain = await c.decryptWithSecretBox(mce[100], msgKey);
+    assert.ok(plain, 'should decrypt outgoing message');
+    const holder = c.decodeThriftStruct(plain).fields;
+    return { inner: holder[1][1], decoded: c.decodePlaintextMessageContents(plain), msgKey };
+  };
+
+  try {
+    await client.start();
+
+    // 1. Bridged GitHub URL -> RichTextEntity + hydrated UrlAttachment with encrypted banner & favicon
+    await client.sendMessage({
+      clientName: 'twitter',
+      chatId: 'g123',
+      text: 'https://github.com/rikumi/tietie-bot/pull/21',
+      bridgedMessage: { userDisplayName: 'IceCode New' } as any,
+    });
+    assert.equal(postedMessages.length, 1);
+    const first = await decryptSent(postedMessages[0]);
+    assert.equal(first.decoded.text, 'IceCode New: https://github.com/rikumi/tietie-bot/pull/21');
+    assert.deepEqual(first.decoded.links, ['https://github.com/rikumi/tietie-bot/pull/21']);
+    assert.equal(first.inner[2].length, 1);
+    assert.equal(first.inner[2][0][1], 'IceCode New: '.length);
+    assert.equal(first.inner[2][0][2], 'IceCode New: https://github.com/rikumi/tietie-bot/pull/21'.length);
+    const urlAtt = first.inner[3][0][3];
+    assert.equal(c.thriftStr(urlAtt[1]), 'https://github.com/rikumi/tietie-bot/pull/21');
+    assert.equal(c.thriftStr(urlAtt[4]), 'PR #21 · tietie-bot');
+    assert.equal(c.thriftStr(urlAtt[5]), postedMessages[0].message_id);
+    const bannerHash = c.thriftStr(urlAtt[2][1]);
+    const faviconHash = c.thriftStr(urlAtt[3][1]);
+    assert.ok(bannerHash && faviconHash);
+    const decryptedBanner = await c.decryptSecretStream(
+      Buffer.concat(uploadedParts.get(bannerHash)!),
+      c.deriveAttachmentKey(first.msgKey, postedMessages[0].message_id),
+    );
+    assert.deepEqual(decryptedBanner, png);
+
+    // 2. X/Twitter post URL -> RichTextEntity + PostAttachment (no HTML fetch)
+    await client.sendMessage({
+      clientName: 'twitter',
+      chatId: 'g123',
+      text: 'look https://x.com/rikumi/status/1900000000000000001',
+    });
+    assert.equal(postedMessages.length, 2);
+    const second = await decryptSent(postedMessages[1]);
+    const postAtt = second.inner[3][0][2];
+    assert.equal(c.thriftStr(postAtt[1]), '1900000000000000001');
+    assert.equal(c.thriftStr(postAtt[2]), 'https://x.com/rikumi/status/1900000000000000001');
+    assert.equal(c.thriftStr(postAtt[3]), postedMessages[1].message_id);
+
+    // 3. Broken external page -> still sends UrlAttachment with URL + clickable entity
+    await client.sendMessage({
+      clientName: 'twitter',
+      chatId: 'g123',
+      text: 'https://example.com/broken-page',
+    });
+    assert.equal(postedMessages.length, 3);
+    const third = await decryptSent(postedMessages[2]);
+    assert.equal(third.inner[2].length, 1);
+    assert.equal(c.thriftStr(third.inner[3][0][3][1]), 'https://example.com/broken-page');
+    assert.equal(third.inner[3][0][3][4], undefined);
+  } finally {
+    await client.stop();
+    srv.close();
+  }
+});
