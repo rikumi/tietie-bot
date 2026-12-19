@@ -17,7 +17,7 @@ export const handleSlashCommand = async (message: GenericMessage) => {
   }
   try {
     return jieba.tag(sentence).map(({ word, tag }) => `${word}(${tag})`).join('');
-  } catch (e) {
+  } catch {
     return '分词失败！';
   }
 };

@@ -18,7 +18,7 @@ const utf16Length = (str: string) => Buffer.from(str, 'utf16le').length / 2;
 
 export const handleMessage = async (message: GenericMessage) => {
   const command = message.text!.trim().split(/\s+/)[0].replace(/^\//, '');
-  if (!/[^\u0000-\u2DFF]/.test(command) || !(await isTietieEnabled(message.clientName, message.chatId))) return false;
+  if (!/[\u2E00-\uFFFF]/.test(command) || !(await isTietieEnabled(message.clientName, message.chatId))) return false;
 
   const replied = message.messageReplied;
   const first = replied?.entities?.[0];

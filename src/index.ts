@@ -58,7 +58,7 @@ const handleMessage = async (message: GenericMessage) => {
 
   const commandsDir = path.resolve(__dirname, 'commands');
   for (const fileName of fs.readdirSync(commandsDir)) {
-    if (fileName === path.basename(__filename) || !/\.ts$/.test(fileName)) continue;
+    if (fileName === path.basename(__filename) || !fileName.endsWith('.ts')) continue;
     const name = fileName.replace(/\.ts$/, '');
     const filePath = path.resolve(commandsDir, fileName);
     commandMap.set(name, await import(filePath));

@@ -12,7 +12,11 @@ export const handleSlashCommand = async (message: GenericMessage) => {
   if (!content) return;
   let remaining = Math.max(0, Math.round(evaluate(content)));
   return [stackCount, 27, 27, 2, Infinity]
-    .map((k, i) => ([remaining, i] = [Math.floor(remaining / k), remaining % k])[1])
+    .map((k) => {
+      const mod = remaining % k;
+      remaining = Math.floor(remaining / k);
+      return mod;
+    })
     .map((value, level) => value ? value + '个组盒桶箱'[level] : '')
     .reverse().filter(Boolean).join(' 零') || '什么也没有！';
 };

@@ -96,7 +96,7 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
         caption: message.media ? message.text : undefined,
         [message.media ? 'caption_entities' : 'entities']: toTelegramEntities(message.entities),
         disable_notification: true,
-        ...(message.platformMessageExtra ?? {}),
+        ...message.platformMessageExtra,
       };
       const content = message.media?.telegramFileId ?? message.media?.url ?? message.text;
       const sent = await (this.bot.telegram as any)[method](message.chatId, content, options);
