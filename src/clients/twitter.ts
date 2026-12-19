@@ -17,6 +17,7 @@ import {
 import { applyMessageBridgingPrefix, prependMessageBridgingPrefix } from '.';
 import {
   buildFrankingData,
+  decodeEditContents,
   decodePlaintextMessageContents,
   decodeReactionContents,
   decodeThriftStruct,
@@ -25,6 +26,7 @@ import {
   deriveAttachmentKey,
   deriveMessageKey,
   encodeMessageCreateEvent,
+  encodeEditContents,
   encodePlaintextMessageContents,
   encodeReactionContents,
   encryptSecretStream,
@@ -41,6 +43,7 @@ import {
   XCHAT_MEDIA_TYPE_NAMES,
   type XChatMediaAttachment,
   type XChatOutgoingMediaAttachment,
+  type XChatEditContents,
 } from './twitter-xchat-crypto';
 import {
   probeImageSize,
@@ -70,6 +73,17 @@ const ANIMATION_GIF_PROFILES: GifProfile[] = [
   { maxWidth: 320, fps: 10, transparent: false },
 ];
 const STICKER_GIF_PROFILES: GifProfile[] = [{ maxWidth: 384, fps: 20, transparent: true }];
+
+/** What is kept about a recent message so that an edit of it can be bridged */
+interface XChatEditContext {
+  /** Only the author may edit a message */
+  senderId: string;
+  /** Incoming messages: the media label the bridged copy starts with, and its media */
+  bridgingPrefix?: string;
+  media?: GenericMedia;
+  /** Outgoing messages: the media link that was appended to the text */
+  linkSuffix?: string;
+}
 
 interface OutgoingImageCandidate {
   source: GenericMedia | GenericMediaThumbnail;
@@ -260,6 +274,8 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   private messageIdBySequenceId = new Map<string, string>();
   // Who asked for each reaction this account has put on a message, keyed by `${sequenceId}|${emoji}`
   private outgoingReactionUsers = new Map<string, Set<string>>();
+  // What an edit of a recent message needs to know about it
+  private editContextByMessageId = new Map<string, XChatEditContext>();
   private warnedMissingKeyConversations = new Set<string>();
 
   public constructor(options: TwitterClientOptions = {}) {
@@ -395,6 +411,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
     // The link stays whenever the media itself did not make it: nothing was attached, or only a still preview was
     const mediaLink = attachedOriginal ? '' : message.media?.url ?? '';
+    this.rememberEditContext(messageId, { senderId: this.selfUserId, linkSuffix: mediaLink });
     const text = `${message.text ?? ''} ${mediaLink}`.trim();
     if (!text && attachments.length === 0) {
       throw new Error('Cannot send empty Twitter XChat message');
@@ -429,8 +446,87 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     };
   }
 
-  public async editMessage(_message: MessageToEdit): Promise<void> {
-    // Plain-text v1 does not edit XChat messages.
+  /**
+   * Replace the text of a message this account sent. Attachments cannot be changed by an edit, so
+   * for a message with media only its text follows. Never throws: the bridge does not await edits.
+   */
+  public async editMessage(message: MessageToEdit): Promise<void> {
+    try {
+      const targetSequenceId = this.sequenceIdByMessageId.get(message.messageId);
+      const context = this.editContextByMessageId.get(message.messageId);
+      const keyEntry = this.getLatestConversationKey(message.chatId);
+      // Without the sequence id (the message's echo has not arrived, or it predates this process)
+      // there is nothing to point the edit at; X lets an account edit its own messages only.
+      if (!targetSequenceId || !keyEntry || !context || context.senderId !== this.selfUserId) return;
+
+      // Rebuild the text the way sendMessage built it: sender name, media label, text, media link
+      if (message.bridgedMessage?.bridgingPrefix) {
+        prependMessageBridgingPrefix(message, message.bridgedMessage.bridgingPrefix);
+      }
+      if (message.bridgedMessage?.userDisplayName) {
+        prependMessageBridgingPrefix(message, `${message.bridgedMessage.userDisplayName}: `);
+      }
+      applyMessageBridgingPrefix(message);
+      const updatedText = `${message.text ?? ''} ${context.linkSuffix ?? ''}`.trim();
+      if (!updatedText) return;
+
+      await this.sendEncryptedContents({
+        chatId: message.chatId,
+        messageId: crypto.randomUUID(),
+        plaintextBuf: encodeEditContents({ targetSequenceId, targetMessageId: message.messageId, updatedText }),
+        keyEntry,
+        withFranking: false,
+        // X's own clients do not notify about an edit
+        shouldNotify: false,
+      });
+    } catch (e: any) {
+      console.warn('[TwitterGroupClient] Failed to send edit:', e?.message ?? e);
+    }
+  }
+
+  /** An X user changed the text of one of their messages */
+  private handleIncomingEdit(conv: XChatConversationState, ev: DecodedXChatEvent, edit: XChatEditContents): void {
+    const targetMessageId =
+      edit.targetMessageId || (edit.targetSequenceId ? this.messageIdBySequenceId.get(edit.targetSequenceId) : undefined);
+    const context = targetMessageId ? this.editContextByMessageId.get(targetMessageId) : undefined;
+    // A message from before this process started was never bridged by it, so there is nothing to edit
+    if (!targetMessageId || !context) return;
+    // The edit's target is inside the encrypted contents, where the server cannot check it:
+    // only the author of a message may change it.
+    if (context.senderId !== ev.senderId) {
+      console.warn('[TwitterGroupClient] Ignored an edit of a message by someone other than its author');
+      return;
+    }
+
+    const sender = this.usersCache.get(ev.senderId);
+    const edited: GenericMessage = {
+      clientName: 'twitter',
+      text: edit.updatedText.trim(),
+      userId: ev.senderId,
+      userHandle: sender?.screenName || ev.senderId,
+      userDisplayName: sender?.name || sender?.screenName || ev.senderId,
+      userLink: sender?.screenName ? `https://x.com/${sender.screenName}` : undefined,
+      userAvatarUrl: sender?.avatarUrl,
+      chatId: conv.conversationId,
+      messageId: targetMessageId,
+      media: context.media,
+      unixDate: Math.floor(ev.timestampMs / 1000),
+      platformMessage: ev,
+    };
+    // The bridge applies this prefix to new messages but not to edits, so it goes into the text here
+    if (context.bridgingPrefix) {
+      prependMessageBridgingPrefix(edited, context.bridgingPrefix);
+      applyMessageBridgingPrefix(edited);
+    }
+    this.emit('edit-message', edited);
+  }
+
+  private rememberEditContext(messageId: string, context: XChatEditContext): void {
+    if (!messageId) return;
+    this.editContextByMessageId.set(messageId, context);
+    if (this.editContextByMessageId.size > MAX_TRACKED_MESSAGES) {
+      this.editContextByMessageId.delete(this.editContextByMessageId.keys().next().value!);
+    }
   }
 
   /**
@@ -836,6 +932,12 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       return;
     }
 
+    const edit = decodeEditContents(decrypted);
+    if (edit) {
+      this.handleIncomingEdit(conv, ev, edit);
+      return;
+    }
+
     const reaction = decodeReactionContents(decrypted);
     if (reaction) {
       const targetMessageId = this.messageIdBySequenceId.get(reaction.targetSequenceId);
@@ -908,6 +1010,11 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       .join(' ');
     if (firstPrefix) prependMessageBridgingPrefix(firstMessage, `${firstPrefix} `);
     this.emit('message', firstMessage);
+    this.rememberEditContext(ev.messageId, {
+      senderId: ev.senderId,
+      bridgingPrefix: firstPrefix ? `${firstPrefix} ` : undefined,
+      media: firstMedia,
+    });
 
     moreMedia.forEach((media, index) => {
       const followUp: GenericMessage = {

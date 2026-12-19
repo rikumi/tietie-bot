@@ -750,6 +750,46 @@ export const encodeReactionContents = (reaction: XChatReactionContents): Buffer 
   return w.toBuffer();
 };
 
+export interface XChatEditContents {
+  /** The edited message, by sequence id and by message id; a sender may give only one of them */
+  targetSequenceId?: string;
+  targetMessageId?: string;
+  updatedText: string;
+}
+
+/**
+ * Decode decrypted contents that are an edit of an earlier message:
+ * MessageEntryHolder { 1: MessageEntryContents { 4: MessageEdit } }, with
+ * MessageEdit { 1: message_sequence_id, 2: updated_text, 3: entities, 4: message_id }.
+ * Returns undefined for anything else.
+ */
+export const decodeEditContents = (buf: Buffer): XChatEditContents | undefined => {
+  const { fields } = decodeThriftStruct(buf);
+  const union = fields[1] as ThriftStructMap | undefined;
+  if (!union || typeof union !== 'object' || Buffer.isBuffer(union)) return undefined;
+  const edit = union[4] as ThriftStructMap | undefined;
+  if (!edit || typeof edit !== 'object' || Buffer.isBuffer(edit)) return undefined;
+  const targetSequenceId = thriftStr(edit[1]) || undefined;
+  const targetMessageId = thriftStr(edit[4]) || undefined;
+  const updatedText = thriftStr(edit[2]);
+  if (updatedText === undefined || (!targetSequenceId && !targetMessageId)) return undefined;
+  return { targetSequenceId, targetMessageId, updatedText };
+};
+
+/** Serialize the contents of an edit that replaces the text of an earlier message */
+export const encodeEditContents = (edit: XChatEditContents): Buffer => {
+  const w = new ThriftWriter();
+  w.writeStructField(1, (union) => {
+    union.writeStructField(4, (fields) => {
+      if (edit.targetSequenceId) fields.writeStringField(1, edit.targetSequenceId);
+      fields.writeStringField(2, edit.updatedText);
+      if (edit.targetMessageId) fields.writeStringField(4, edit.targetMessageId);
+    });
+  });
+  w.writeStop();
+  return w.toBuffer();
+};
+
 /**
  * Add the variation selector that makes an emoji fully qualified, which is the form X uses:
  * Telegram reports some reactions without it (U+2764 for the red heart, not U+2764 U+FE0F).
