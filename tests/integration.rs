@@ -1700,18 +1700,28 @@ async fn update_pipeline_stops_without_restart_on_pull_or_build_failure() -> Res
     };
     let valid_bin_c = valid_bin.clone();
     let valid_sha_c = valid_sha.clone();
+    let valid_bin_rl = valid_bin.clone();
+    let valid_sha_rl = valid_sha.clone();
+    let rl_meta_polls = Arc::new(Mutex::new(0u32));
+    let rl_meta_polls_c = Arc::clone(&rl_meta_polls);
 
     let mock_gh = axum::Router::new()
         .route(
             "/repos/rikumi/tietie-bot/actions/workflows/build.yml/runs",
             axum::routing::get(|axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
                 let sha = q.get("head_sha").map(String::as_str).unwrap_or("");
+                if sha == "sha-ratelimit" {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(json!({ "message": "API rate limit exceeded for 1.2.3.4" })),
+                    );
+                }
                 let run = if sha == "sha-fail" {
                     json!({ "id": 201, "status": "completed", "conclusion": "failure", "html_url": "https://github.com/rikumi/tietie-bot/actions/runs/201" })
                 } else {
                     json!({ "id": 202, "status": "completed", "conclusion": "success", "html_url": "https://github.com/rikumi/tietie-bot/actions/runs/202" })
                 };
-                axum::Json(json!({ "workflow_runs": [run] }))
+                (StatusCode::OK, axum::Json(json!({ "workflow_runs": [run] })))
             }),
         )
         .route(
@@ -1755,6 +1765,30 @@ async fn update_pipeline_stops_without_restart_on_pull_or_build_failure() -> Res
             "/rikumi/tietie-bot/releases/download/ci-pull-err/tietie-bot-linux-x86_64",
             axum::routing::get(move || {
                 let b = valid_bin_c.clone();
+                async move { b }
+            }),
+        )
+        .route(
+            "/rikumi/tietie-bot/releases/download/ci-rl/metadata.json",
+            axum::routing::get(move || {
+                let s = valid_sha_rl.clone();
+                let pc = Arc::clone(&rl_meta_polls_c);
+                async move {
+                    let mut n = pc.lock().await;
+                    *n += 1;
+                    let sha = if *n == 1 { "old-sha" } else { "sha-ratelimit" };
+                    axum::Json(json!({
+                        "commit_sha": sha,
+                        "asset_name": "tietie-bot-linux-x86_64",
+                        "binary_sha256": s
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/rikumi/tietie-bot/releases/download/ci-rl/tietie-bot-linux-x86_64",
+            axum::routing::get(move || {
+                let b = valid_bin_rl.clone();
                 async move { b }
             }),
         );
@@ -1845,6 +1879,23 @@ async fn update_pipeline_stops_without_restart_on_pull_or_build_failure() -> Res
     assert!(!restarted.load(Ordering::SeqCst));
     assert_eq!(std::fs::read(&target_bin)?, b"\x7fELF-original");
     assert!(!target_bin.with_extension("new").exists());
+
+    // Case 4: GitHub API returns 403 rate limit -> transparently falls back to release metadata polling & succeeds
+    let o4 = run_update_pipeline(
+        clients.clone(),
+        "tietie-bot 正在接收更新：".to_string(),
+        Some("fix: ratelimit fallback".to_string()),
+        UpdateTarget {
+            repo_full_name: "rikumi/tietie-bot".to_string(),
+            branch: "rl".to_string(),
+            head_sha: "sha-ratelimit".to_string(),
+        },
+        base_opts(vec!["true".to_string()]),
+    )
+    .await;
+    assert_eq!(o4, UpdateOutcome::Succeeded);
+    assert!(restarted.load(Ordering::SeqCst));
+    assert_eq!(std::fs::read(&target_bin)?, valid_bin);
 
     sink.flush().await;
     let joined_logs = log_msgs.lock().await.join("\n");

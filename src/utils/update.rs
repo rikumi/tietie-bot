@@ -294,9 +294,16 @@ async fn wait_for_actions_run(
         opts.workflow_file,
         target.head_sha
     );
+    let release_meta_url = format!(
+        "{}/{}/releases/download/ci-{}/metadata.json",
+        opts.github_release_base.trim_end_matches('/'),
+        target.repo_full_name,
+        branch_slug(&target.branch)
+    );
     let mut last_progress = String::from("⏳ 正在等待 GitHub Actions 启动构建...");
     let mut last_edit_at = Instant::now();
     let mut consecutive_api_errors = 0u32;
+    let mut release_poll_mode = false;
 
     loop {
         if Instant::now() >= deadline {
@@ -305,6 +312,36 @@ async fn wait_for_actions_run(
                 opts.actions_timeout.as_secs(),
                 target.head_sha.chars().take(7).collect::<String>()
             ));
+        }
+
+        if release_poll_mode {
+            let progress = "🔨 GitHub Actions 构建中（等待产物发布）...".to_string();
+            if progress != last_progress && last_edit_at.elapsed() >= opts.edit_throttle {
+                clients
+                    .edit_update_messages(sent_messages, title, changelog, &progress)
+                    .await;
+                last_progress = progress;
+                last_edit_at = Instant::now();
+            }
+            let meta_resp = apply_github_headers(
+                http.get(&release_meta_url)
+                    .header("Cache-Control", "no-cache"),
+                opts.github_token.as_deref(),
+                "application/json",
+            )
+            .send()
+            .await;
+            if let Ok(r) = meta_resp {
+                if r.status().is_success() {
+                    if let Ok(meta) = r.json::<ReleaseMetadata>().await {
+                        if meta.commit_sha.eq_ignore_ascii_case(&target.head_sha) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(opts.poll_interval).await;
+            continue;
         }
 
         let resp = apply_github_headers(
@@ -363,7 +400,7 @@ async fn wait_for_actions_run(
                             ));
                         }
                         "in_progress" => {
-                            let step = if run_id > 0 {
+                            let step = if run_id > 0 && !low_quota {
                                 fetch_active_step_label(
                                     http,
                                     opts,
@@ -407,14 +444,26 @@ async fn wait_for_actions_run(
                     }
                 }
                 if low_quota {
-                    tokio::time::sleep(opts.poll_interval.max(Duration::from_secs(25))).await;
-                    continue;
+                    tracing::info!(
+                        "[Update] GitHub API quota low, switching to rate-limit-free release metadata polling"
+                    );
+                    release_poll_mode = true;
                 }
             }
             Ok(r) => {
-                consecutive_api_errors += 1;
                 let st = r.status();
                 let txt = r.text().await.unwrap_or_default();
+                let is_rate_limited = st == reqwest::StatusCode::FORBIDDEN
+                    || st == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || txt.to_ascii_lowercase().contains("rate limit");
+                if is_rate_limited {
+                    tracing::info!(
+                        "[Update] GitHub Actions API rate-limited (HTTP {st}), falling back to release metadata polling"
+                    );
+                    release_poll_mode = true;
+                    continue;
+                }
+                consecutive_api_errors += 1;
                 tracing::warn!(
                     "[Update] GitHub Actions API returned HTTP {st}: {}",
                     txt.chars().take(200).collect::<String>()
