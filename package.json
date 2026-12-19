@@ -10,7 +10,9 @@
     "ts-check": "tsc --noEmit",
     "dev": "tsx --inspect src/index.ts",
     "matrix:login": "tsx src/scripts/matrix_login.ts",
-    "format": "prettier --write ."
+    "format": "prettier --write .",
+    "lint": "oxlint src tests",
+    "lint:fix": "oxlint --fix src tests"
   },
   "repository": {
     "type": "git",
@@ -43,6 +45,7 @@
   },
   "devDependencies": {
     "@types/mime-types": "^2.1.4",
+    "oxlint": "^1.98.0",
     "tsx": "^4.21.0",
     "typescript": "^5.3.3",
     "undici": "^6.19.2"

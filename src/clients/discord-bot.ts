@@ -77,7 +77,9 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
     const sent = await target.send({
       username: isWebhook ? message.bridgedMessage?.userDisplayName : undefined,
       avatarURL: isWebhook ? message.bridgedMessage?.userAvatarUrl : undefined,
-      content, reply, ...(message.platformMessageExtra ?? {}),
+      content,
+      reply,
+      ...message.platformMessageExtra,
     });
     return await this.transformMessage(sent);
   }
@@ -85,7 +87,7 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
   public async editMessage(message: MessageToEdit): Promise<void> {
     const { target, content, reply } = await this.resolveTarget(message, false);
     const edit = target instanceof Webhook ? target.editMessage.bind(target) : target.messages.edit.bind(target.messages);
-    await edit(message.messageId, { content, reply, ...(message.platformMessageExtra ?? {}) });
+    await edit(message.messageId, { content, reply, ...message.platformMessageExtra });
   }
 
   public async applyReaction(reaction: GenericMessageReaction) {
@@ -103,7 +105,8 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
     if (!channel?.isSendable()) return;
     const message = await channel.messages.fetch(messageId);
     const last = this.reactions.remove(`${chatId}|${messageId}`, emoji);
-    last ? await message?.react(last) : await message?.reactions.removeAll();
+    if (last) await message?.react(last);
+    else await message?.reactions.removeAll();
   }
 
   public async setCommandList(_commandList: { command: string; description: string }[]): Promise<void> {

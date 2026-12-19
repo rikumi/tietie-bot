@@ -77,6 +77,6 @@ export const createToggleTable = (table: string, cols: [string, string][], defau
 };
 
 fs.readdirSync(__dirname).forEach((fileName) => {
-  if (fileName === path.basename(__filename) || !/\.ts$/.test(fileName)) return;
+  if (fileName === path.basename(__filename) || !fileName.endsWith('.ts')) return;
   import(path.resolve(__dirname, fileName)).then(({ init }) => init?.());
 });

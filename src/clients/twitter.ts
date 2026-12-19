@@ -375,8 +375,10 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     const users = this.outgoingReactionUsers.get(usersKey) ?? new Set<string>();
     const held = users.has(user);
     const setHeld = (hold: boolean) => {
-      hold ? users.add(user) : users.delete(user);
-      users.size > 0 ? this.outgoingReactionUsers.set(usersKey, users) : this.outgoingReactionUsers.delete(usersKey);
+      if (hold) users.add(user);
+      else users.delete(user);
+      if (users.size > 0) this.outgoingReactionUsers.set(usersKey, users);
+      else this.outgoingReactionUsers.delete(usersKey);
     };
     const othersHoldIt = users.size - (held ? 1 : 0) > 0;
     setHeld(!isRemoval);
@@ -418,7 +420,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
         conversationKeyVersion: keyEntry.version, encryptedContents,
         publicKeyVersion: this.publicKeyVersion, signingPrivateKey: this.signingPrivateKey,
       }),
-      ...(params.extraVariables ?? {}),
+      ...params.extraVariables,
     };
 
     const resData = await this.xchatRequestJson<{
@@ -963,7 +965,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
         'x-twitter-active-user': 'yes',
         accept: 'application/json',
         'apollo-require-preflight': 'true',
-        ...((init.headers as Record<string, string> | undefined) ?? {}),
+        ...(init.headers as Record<string, string> | undefined),
       },
       dispatcher: this.dispatcher,
     });

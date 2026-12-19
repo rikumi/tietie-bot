@@ -66,7 +66,7 @@ export interface GenericMessageReaction {
   userDisplayName?: string;
 }
 
-export interface GenericClient<T = any, U = any, V = {}> {
+export interface GenericClient<_T = any, _U = any, _V = {}> {
   start(): Promise<void>;
   stop(): Promise<void>;
   on(eventName: 'message', handler: (message: GenericMessage) => void): void;

@@ -108,7 +108,8 @@ export class DiscordUserBotClient extends EventEmitter implements GenericClient 
     const reject = this.readyReject;
     this.readyResolve = undefined;
     this.readyReject = undefined;
-    err ? reject?.(err) : resolve?.();
+    if (err) reject?.(err);
+    else resolve?.();
   }
 
   public async start(): Promise<void> {
@@ -157,7 +158,7 @@ export class DiscordUserBotClient extends EventEmitter implements GenericClient 
       nonce: generateSnowflakeNonce(),
       tts: false,
       flags: 0,
-      ...(message.platformMessageExtra ?? {}),
+      ...message.platformMessageExtra,
       ...(message.messageIdReplied ? {
         message_reference: { channel_id: message.chatId, message_id: message.messageIdReplied, fail_if_not_exists: false },
       } : {}),
@@ -437,7 +438,7 @@ export class DiscordUserBotClient extends EventEmitter implements GenericClient 
       'x-debug-options': 'bugReporterEnabled',
       origin: 'https://discord.com',
       referer: 'https://discord.com/channels/@me',
-      ...(extraHeaders ?? {}),
+      ...extraHeaders,
     };
   }
 

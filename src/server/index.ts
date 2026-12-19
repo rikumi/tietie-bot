@@ -6,7 +6,7 @@ import config from '../config';
 const routesDir = path.resolve(__dirname, 'routes');
 const handlers = fs.readdirSync(routesDir, { recursive: true })
   .map((f) => f.toString())
-  .filter((f) => /\.ts$/.test(f))
+  .filter((f) => f.endsWith('.ts'))
   .map((file) => {
     try {
       const { default: handler, ROUTE } = require(path.resolve(routesDir, file));

@@ -308,7 +308,7 @@ export const encodeEditContents = (e: XChatEditContents): Buffer =>
   })).writeStop().toBuffer();
 
 export const fullyQualifyEmoji = (emoji: string): string =>
-  emoji.replace(/(?![\x00-\x7f])(?!\p{Emoji_Presentation})\p{Emoji}(?![\uFE0F\p{Emoji_Modifier}])/gu, '$&\uFE0F');
+  emoji.replace(/(?!\p{ASCII})(?!\p{Emoji_Presentation})\p{Emoji}(?![\uFE0F\p{Emoji_Modifier}])/gu, '$&\uFE0F');
 
 export const resolveAttachmentId = (a: Pick<XChatMediaAttachment, 'keyIndex' | 'ownAttachmentId'>, messageId: string): string =>
   a.ownAttachmentId !== undefined ? a.ownAttachmentId : a.keyIndex > 0 ? `${messageId}#${a.keyIndex}` : messageId;
