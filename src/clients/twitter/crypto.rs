@@ -500,7 +500,8 @@ impl SecretStreamState {
 }
 
 fn compute_secretstream_mac(poly_key: &[u8; 32], tag_block_enc: &[u8; 64], ct: &[u8]) -> [u8; 16] {
-    let pad_len = (16 - (ct.len() % 16)) & 0x0f;
+    // Matches libsodium's `(0x10 - sizeof(block) + mlen) & 0xf` == `mlen & 0xf`
+    let pad_len = ct.len() & 0x0f;
     let mut mac_input = Vec::with_capacity(64 + ct.len() + pad_len + 16);
     mac_input.extend_from_slice(tag_block_enc);
     mac_input.extend_from_slice(ct);

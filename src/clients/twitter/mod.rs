@@ -149,6 +149,7 @@ pub struct TwitterGroupClient {
     ton_base: String,
     download_base: String,
     http: reqwest::Client,
+    media_http: reqwest::Client,
     inner: Arc<Mutex<InnerState>>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
@@ -184,12 +185,17 @@ impl TwitterGroupClient {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none());
+        let mut media_builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(45));
         if let Some(proxy_url) = cfg.proxy.as_deref().filter(|s| !s.is_empty()) {
             if let Ok(proxy) = reqwest::Proxy::all(proxy_url) {
-                builder = builder.proxy(proxy);
+                builder = builder.proxy(proxy.clone());
+                media_builder = media_builder.proxy(proxy);
             }
         }
         let http = builder.build().expect("reqwest client");
+        let media_http = media_builder.build().expect("media reqwest client");
         let inner = InnerState {
             ct0: cfg.ct0.trim().to_string(),
             self_user_id: String::new(),
@@ -223,6 +229,7 @@ impl TwitterGroupClient {
             ton_base: ton_base.trim_end_matches('/').to_string(),
             download_base: download_base.trim_end_matches('/').to_string(),
             http,
+            media_http,
             inner: Arc::new(Mutex::new(inner)),
             stop_tx: Mutex::new(None),
         })
@@ -923,9 +930,15 @@ impl TwitterGroupClient {
                 Some(init_body.to_string()),
             )
             .await?;
+        if let Some(errs) = init_res.get("errors").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+            return Err(anyhow!("InitializeXChatMediaUploadMutation errors: {errs:?}"));
+        }
         let init = init_res
             .pointer("/data/xchat_initialize_media_upload")
             .ok_or_else(|| anyhow!("upload init returned empty"))?;
+        if let Some(err_val) = init.get("upload_error").filter(|v| !v.is_null()) {
+            return Err(anyhow!("upload refused: {err_val}"));
+        }
         let resume_url = init
             .get("resume_upload_url")
             .and_then(|v| v.as_str())
@@ -951,13 +964,21 @@ impl TwitterGroupClient {
                 .header("authorization", format!("Bearer {TWITTER_BEARER}"))
                 .header("cookie", format!("auth_token={}; ct0={ct0}", self.cfg.auth_token.trim()))
                 .header("x-csrf-token", &ct0)
+                .header("accept", "*/*")
+                .header("origin", "https://x.com")
+                .header("referer", "https://x.com/")
                 .header("content-type", "application/octet-stream")
                 .header("user-agent", TWITTER_UA)
                 .body(chunk.to_vec())
                 .send()
                 .await?;
-            if resp.status().as_u16() > 204 {
-                return Err(anyhow!("upload part {num_parts} failed HTTP {}", resp.status()));
+            let status = resp.status();
+            if status.as_u16() > 204 {
+                let err_body = resp.text().await.unwrap_or_default();
+                return Err(anyhow!(
+                    "upload part {num_parts} failed HTTP {status}: {}",
+                    err_body.chars().take(200).collect::<String>()
+                ));
             }
             num_parts += 1;
         }
@@ -974,12 +995,22 @@ impl TwitterGroupClient {
             },
             "extensions": { "persistedQuery": { "version": 1, "sha256Hash": QUERY_FINALIZE_UPLOAD } }
         });
-        self.xchat_request_json(
-            reqwest::Method::POST,
-            &format!("{}/{}/FinalizeXChatMediaUploadMutation", self.graphql_base, QUERY_FINALIZE_UPLOAD),
-            Some(fin_body.to_string()),
-        )
-        .await?;
+        let fin_res = self
+            .xchat_request_json(
+                reqwest::Method::POST,
+                &format!("{}/{}/FinalizeXChatMediaUploadMutation", self.graphql_base, QUERY_FINALIZE_UPLOAD),
+                Some(fin_body.to_string()),
+            )
+            .await?;
+        if let Some(errs) = fin_res.get("errors").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+            return Err(anyhow!("FinalizeXChatMediaUploadMutation errors: {errs:?}"));
+        }
+        if let Some(err_val) = fin_res
+            .pointer("/data/xchat_finalize_media_upload/upload_error")
+            .filter(|v| !v.is_null())
+        {
+            return Err(anyhow!("upload not finalized: {err_val}"));
+        }
         Ok(media_hash_key)
     }
 
@@ -1338,6 +1369,7 @@ impl GenericClient for TwitterGroupClient {
             ton_base: self.ton_base.clone(),
             download_base: self.download_base.clone(),
             http: self.http.clone(),
+            media_http: self.media_http.clone(),
             inner: Arc::clone(&self.inner),
             stop_tx: Mutex::new(None),
         });
@@ -1480,18 +1512,31 @@ impl GenericClient for TwitterGroupClient {
                             .min(MAX_GIF_BYTES)
                             .min(max_bytes);
                         let mut smallest: Option<Vec<u8>> = None;
+                        let mut last_err: Option<anyhow::Error> = None;
                         for &p in profiles {
-                            if let Ok(gif) = transcode_to_gif(ff, &plaintext, p, Duration::from_secs(60)).await {
-                                if gif.len() <= target {
-                                    smallest = Some(gif);
-                                    break;
+                            match transcode_to_gif(ff, &plaintext, p, Duration::from_secs(60)).await {
+                                Ok(gif) => {
+                                    if gif.len() <= target {
+                                        smallest = Some(gif);
+                                        break;
+                                    }
+                                    if smallest.as_ref().is_none_or(|s| gif.len() < s.len()) {
+                                        smallest = Some(gif);
+                                    }
                                 }
-                                if smallest.as_ref().is_none_or(|s| gif.len() < s.len()) {
-                                    smallest = Some(gif);
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "[TwitterGroupClient] ffmpeg GIF transcode failed (max_width={}, fps={}): {err:#}",
+                                        p.max_width,
+                                        p.fps
+                                    );
+                                    last_err = Some(err);
                                 }
                             }
                         }
-                        plaintext = smallest.ok_or_else(|| anyhow!("gif conversion failed"))?;
+                        plaintext = smallest.ok_or_else(|| {
+                            last_err.unwrap_or_else(|| anyhow!("gif conversion failed"))
+                        })?;
                     }
                 }
                 let mime = sniff_media_mime(&plaintext, None);
@@ -1516,25 +1561,74 @@ impl GenericClient for TwitterGroupClient {
                 })
             };
 
-            let gif_profiles = match media.media_type {
-                MediaType::Sticker if media.mime_type.starts_with("video/") => Some(STICKER_GIF_PROFILES),
-                MediaType::Video if media.is_animation == Some(true) => Some(ANIMATION_GIF_PROFILES),
-                _ => None,
-            };
-            let can_upload = matches!(media.media_type, MediaType::Photo | MediaType::Sticker)
-                || gif_profiles.is_some();
-            if can_upload {
-                let raw_bytes = match media.raw_data.clone() {
-                    Some(b) => Some(b),
-                    None => match self.http.get(&media.url).send().await {
-                        Ok(r) if r.status().is_success() => r.bytes().await.ok().map(|b| b.to_vec()),
-                        _ => None,
+            let mut candidates: Vec<(Option<Vec<u8>>, String, Option<&[GifProfile]>, bool)> =
+                Vec::new();
+            match media.media_type {
+                MediaType::Photo => {
+                    candidates.push((media.raw_data.clone(), media.url.clone(), None, true));
+                }
+                MediaType::Sticker => {
+                    let is_video = media.mime_type.starts_with("video/");
+                    if !is_video {
+                        candidates.push((media.raw_data.clone(), media.url.clone(), None, true));
+                    } else if ffmpeg.is_some() {
+                        candidates.push((
+                            media.raw_data.clone(),
+                            media.url.clone(),
+                            Some(STICKER_GIF_PROFILES),
+                            true,
+                        ));
+                    }
+                    if let Some(thumb) = &media.thumbnail {
+                        candidates.push((thumb.raw_data.clone(), thumb.url.clone(), None, false));
+                    }
+                }
+                MediaType::Video
+                    if media.is_animation == Some(true)
+                        && (ffmpeg.is_some() || media.mime_type == "image/gif") =>
+                {
+                    candidates.push((
+                        media.raw_data.clone(),
+                        media.url.clone(),
+                        Some(ANIMATION_GIF_PROFILES),
+                        true,
+                    ));
+                }
+                _ => {}
+            }
+
+            for (raw_opt, url, gif_profiles, is_original) in candidates {
+                let fetched = match raw_opt {
+                    Some(b) => Ok(b),
+                    None => match self.media_http.get(&url).send().await {
+                        Ok(r) if r.status().is_success() => r
+                            .bytes()
+                            .await
+                            .map(|b| b.to_vec())
+                            .map_err(anyhow::Error::from),
+                        Ok(r) => Err(anyhow!("HTTP {} fetching media", r.status())),
+                        Err(e) => Err(anyhow!("request error fetching media: {e}")),
                     },
                 };
-                if let Some(bytes) = raw_bytes {
-                    if let Ok(att) = try_upload(bytes, gif_profiles).await {
-                        attachments.push(att);
-                        attached_original = true;
+                match fetched {
+                    Ok(bytes) => match try_upload(bytes, gif_profiles).await {
+                        Ok(att) => {
+                            attachments.push(att);
+                            attached_original = is_original;
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "[TwitterGroupClient] Upload of outgoing {} failed: {err:#}",
+                                if is_original { "media" } else { "thumbnail" }
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(
+                            "[TwitterGroupClient] Fetch of outgoing {} failed: {err:#}",
+                            if is_original { "media" } else { "thumbnail" }
+                        );
                     }
                 }
             }
