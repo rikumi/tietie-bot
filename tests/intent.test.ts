@@ -22,7 +22,7 @@ test.after(() => {
 });
 
 test('twitter-xchat-crypto: secretbox, Thrift, message/reaction/edit/secretstream/P256 roundtrip', async () => {
-  const c = await import('../src/clients/twitter-xchat-crypto');
+  const c = await import('../src/clients/twitter');
 
   // Secretbox roundtrip + tamper rejection
   const key = crypto.randomBytes(32);
@@ -127,7 +127,7 @@ test('twitter-xchat-crypto: secretbox, Thrift, message/reaction/edit/secretstrea
 });
 
 test('twitter-xchat-media: MIME sniffing, image dimension probing, and cache lifecycle', async () => {
-  const m = await import('../src/clients/twitter-xchat-media');
+  const m = await import('../src/clients/twitter');
 
   const png = Buffer.alloc(24);
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
@@ -362,7 +362,7 @@ test('shared abstractions: renderEntities, ReactionStack, discord helpers, and e
 
 test('TwitterGroupClient: incoming decrypt/edit/reaction and outgoing sendMessage over local HTTP', async () => {
   const { TwitterGroupClient } = await import('../src/clients/twitter');
-  const c = await import('../src/clients/twitter-xchat-crypto');
+  const c = await import('../src/clients/twitter');
   const { fetch: undiciFetch } = await import('undici');
 
   const convKey = crypto.randomBytes(32);
@@ -563,7 +563,7 @@ test('HTTP routes: shorturl 404/302 and twitter-file 200/404 with nosniff', asyn
   const shorturlDb = await import('../src/database/shorturl');
   const shorturlRoute = (await import('../src/server/routes/shorturl')).default;
   const twitterFileRoute = (await import('../src/server/routes/twitter-file')).default;
-  const media = await import('../src/clients/twitter-xchat-media');
+  const media = await import('../src/clients/twitter');
 
   await shorturlDb.init();
   const short = await shorturlDb.createShortUrl('https://example.com/target');
@@ -605,7 +605,7 @@ test('HTTP routes: shorturl 404/302 and twitter-file 200/404 with nosniff', asyn
 
 test('TwitterGroupClient: outgoing URL entities, UrlAttachment preview hydration/upload, and PostAttachment', async () => {
   const { TwitterGroupClient } = await import('../src/clients/twitter');
-  const c = await import('../src/clients/twitter-xchat-crypto');
+  const c = await import('../src/clients/twitter');
   const { fetch: undiciFetch } = await import('undici');
 
   // Verify UTF-16 entity offsets with surrogate-pair emoji and trailing punctuation
