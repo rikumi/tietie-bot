@@ -9,14 +9,7 @@ export const handleSlashCommand = (message: GenericMessage | undefined) => {
   const live = message.messageReplied.platformMessage?.live_photo;
   const [photoId, videoId] = [live?.photo?.slice(-1)[0]?.file_id, live?.file_id];
   if (!live || !photoId || !videoId) return '该消息不包含动态照片，请长按选择正确消息后再试';
-  telegram.bot.telegram.sendMediaGroup(
-    message.chatId,
-    [
-      { type: 'photo', media: photoId },
-      { type: 'video', media: videoId },
-    ],
-    {
-      reply_parameters: { chat_id: message.chatId, message_id: Number(message.messageId) },
-    },
-  );
+  telegram.bot.telegram.sendMediaGroup(message.chatId, [{ type: 'photo', media: photoId }, { type: 'video', media: videoId }], {
+    reply_parameters: { chat_id: message.chatId, message_id: Number(message.messageId) },
+  });
 };

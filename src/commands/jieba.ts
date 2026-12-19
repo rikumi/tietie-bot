@@ -16,10 +16,7 @@ export const handleSlashCommand = async (message: GenericMessage) => {
     return '句子太长了！';
   }
   try {
-    return jieba
-      .tag(sentence)
-      .map(({ word, tag }) => `${word}(${tag})`)
-      .join('');
+    return jieba.tag(sentence).map(({ word, tag }) => `${word}(${tag})`).join('');
   } catch {
     return '分词失败！';
   }

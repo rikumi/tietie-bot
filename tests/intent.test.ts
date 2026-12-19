@@ -68,18 +68,16 @@ test('twitter-xchat-crypto: secretbox, Thrift, message/reaction/edit/secretstrea
   // Plaintext message contents with media + reply
   const encodedMsg = c.encodePlaintextMessageContents(
     'hi there',
-    [
-      {
-        mediaHashKey: 'mhk1',
-        attachmentId: 'att1',
-        mediaType: c.XCHAT_MEDIA_TYPE_IMAGE,
-        filename: 'a.png',
-        width: 100,
-        height: 80,
-        filesizeBytes: 512,
-        plaintextSha256: crypto.createHash('sha256').update('a').digest(),
-      },
-    ],
+    [{
+      mediaHashKey: 'mhk1',
+      attachmentId: 'att1',
+      mediaType: c.XCHAT_MEDIA_TYPE_IMAGE,
+      filename: 'a.png',
+      width: 100,
+      height: 80,
+      filesizeBytes: 512,
+      plaintextSha256: crypto.createHash('sha256').update('a').digest(),
+    }],
     { messageId: 'm0', sequenceId: '10', senderId: '123', text: 'quoted' },
   );
   const decMsg = c.decodePlaintextMessageContents(encodedMsg);
@@ -90,13 +88,9 @@ test('twitter-xchat-crypto: secretbox, Thrift, message/reaction/edit/secretstrea
   assert.equal(decMsg.replyMessageId, 'm0');
 
   // Reaction & Edit contents
-  const decReact = c.decodeReactionContents(
-    c.encodeReactionContents({ targetSequenceId: 'seq1', emoji: '👍', isRemoval: false }),
-  );
+  const decReact = c.decodeReactionContents(c.encodeReactionContents({ targetSequenceId: 'seq1', emoji: '👍', isRemoval: false }));
   assert.deepEqual(decReact, { targetSequenceId: 'seq1', emoji: '👍', isRemoval: false });
-  const decEdit = c.decodeEditContents(
-    c.encodeEditContents({ targetSequenceId: 'seq1', targetMessageId: 'm1', updatedText: 'edited' }),
-  );
+  const decEdit = c.decodeEditContents(c.encodeEditContents({ targetSequenceId: 'seq1', targetMessageId: 'm1', updatedText: 'edited' }));
   assert.deepEqual(decEdit, { targetSequenceId: 'seq1', targetMessageId: 'm1', updatedText: 'edited' });
 
   // SecretStream multi-chunk roundtrip
@@ -110,10 +104,7 @@ test('twitter-xchat-crypto: secretbox, Thrift, message/reaction/edit/secretstrea
   // Franking + MessageCreateEvent + Signature + P256 import
   const frank = await c.buildFrankingData(encodedMsg, key, 'm1', 'conv1');
   assert.equal(frank.frankingTag.length, 32);
-  const ecdsaPair = await crypto.webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
-    'sign',
-    'verify',
-  ]);
+  const ecdsaPair = await crypto.webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
   const pkcs8 = Buffer.from(await crypto.webcrypto.subtle.exportKey('pkcs8', ecdsaPair.privateKey));
   const importedSign = await c.importP256PrivateKey(pkcs8.toString('base64'), 'ECDSA');
   const evtB64 = c.encodeMessageCreateEvent({
@@ -188,12 +179,8 @@ test('clients bridging: prefix UTF-16 offset + DefaultClientSet bridgeMessage/ed
       sent.push(m);
       return { ...m, userId: 'bot', messageId: 'b-' + sent.length };
     }
-    async editMessage(m: any) {
-      edited.push(m);
-    }
-    async applyReaction(r: any) {
-      reacted.push(r);
-    }
+    async editMessage(m: any) { edited.push(m); }
+    async applyReaction(r: any) { reacted.push(r); }
   }
   set.clients.set('mockA', new StubClient() as any);
   set.clients.set('mockB', new StubClient() as any);
@@ -236,10 +223,7 @@ test('clients bridging: prefix UTF-16 offset + DefaultClientSet bridgeMessage/ed
 test('log-sink: secret redaction and real HTTP forwarding to Telegram API', async () => {
   const { collectConfigSecrets, installLogSink } = await import('../src/utils/log-sink');
 
-  const secrets = collectConfigSecrets({
-    telegram: { token: '123456:ABCDEF_secret_token_value_12345' },
-    nested: { authToken: 'supersecret1234' },
-  });
+  const secrets = collectConfigSecrets({ telegram: { token: '123456:ABCDEF_secret_token_value_12345' }, nested: { authToken: 'supersecret1234' } });
   assert.ok(secrets.includes('123456:ABCDEF_secret_token_value_12345'));
   assert.ok(secrets.includes('supersecret1234'));
 
@@ -293,10 +277,7 @@ test('database modules: real SQLite roundtrip for foods, drinks, autoreact, pare
   assert.ok((await drinks.checkDrinks(['tea'], 't-chat')).length > 0);
 
   await autoreact.setAutoReact('t-client', 't-chat', 'kw', '👍');
-  assert.equal(
-    (await autoreact.getAutoReact('t-client', 't-chat')).find((r: any) => r.keyword === 'kw')?.emoji_name,
-    '👍',
-  );
+  assert.equal((await autoreact.getAutoReact('t-client', 't-chat')).find((r: any) => r.keyword === 'kw')?.emoji_name, '👍');
   await autoreact.deleteAutoReact('t-client', 't-chat', 'kw');
 
   await paren.setParenEnabled('t-client', 't-chat', true);
@@ -339,10 +320,7 @@ test('shared abstractions: renderEntities, ReactionStack, discord helpers, and e
   const expandCmd = await import('../src/commands/expand');
 
   const html = renderEntities(
-    [
-      { type: 'bold', offset: 0, length: 2 },
-      { type: 'link', offset: 3, length: 4, url: 'https://x.com' },
-    ],
+    [{ type: 'bold', offset: 0, length: 2 }, { type: 'link', offset: 3, length: 4, url: 'https://x.com' }],
     'hi\nlink',
     (s) => s.replace(/&/g, '&amp;'),
     (e, isOpen) => {
@@ -361,10 +339,7 @@ test('shared abstractions: renderEntities, ReactionStack, discord helpers, and e
 
   assert.equal(convertDiscordMessage('\\:fire:'), '🔥');
   assert.deepEqual(extractDiscordMedia([{ url: 'https://a/1.png', content_type: 'image/png', size: 10 }]), {
-    type: 'photo',
-    url: 'https://a/1.png',
-    mimeType: 'image/png',
-    size: 10,
+    type: 'photo', url: 'https://a/1.png', mimeType: 'image/png', size: 10,
   });
 
   const expanded = await expandCmd.handleSlashCommand({ text: '/expand a{b,c{d,e}}f' } as any);
@@ -391,10 +366,7 @@ test('TwitterGroupClient: incoming decrypt/edit/reaction and outgoing sendMessag
   const { fetch: undiciFetch } = await import('undici');
 
   const convKey = crypto.randomBytes(32);
-  const ecdsa = await crypto.webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
-    'sign',
-    'verify',
-  ]);
+  const ecdsa = await crypto.webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
   const pkcs8B64 = Buffer.from(await crypto.webcrypto.subtle.exportKey('pkcs8', ecdsa.privateKey)).toString('base64');
 
   const encodeEvent = (p: { seq: string; msgId: string; senderId: string; convId: string; encrypted: Buffer }) =>
@@ -415,11 +387,7 @@ test('TwitterGroupClient: incoming decrypt/edit/reaction and outgoing sendMessag
 
   const msgPlain = c.encodePlaintextMessageContents('hello from X');
   const msgEnc = await c.encryptWithSecretBox(msgPlain, c.deriveMessageKey(convKey, '200', 'm-in-1'));
-  const editPlain = c.encodeEditContents({
-    targetSequenceId: '1001',
-    targetMessageId: 'm-in-1',
-    updatedText: 'edited from X',
-  });
+  const editPlain = c.encodeEditContents({ targetSequenceId: '1001', targetMessageId: 'm-in-1', updatedText: 'edited from X' });
   const editEnc = await c.encryptWithSecretBox(editPlain, c.deriveMessageKey(convKey, '200', 'm-edit-1'));
   const reactPlain = c.encodeReactionContents({ targetSequenceId: '1001', emoji: '👍', isRemoval: false });
   const reactEnc = await c.encryptWithSecretBox(reactPlain, c.deriveMessageKey(convKey, '200', 'm-react-1'));
@@ -434,55 +402,37 @@ test('TwitterGroupClient: incoming decrypt/edit/reaction and outgoing sendMessag
       if (req.url?.includes('GetInitialXChatPageQuery')) {
         pollCount++;
         if (pollCount === 1) {
-          res.end(
-            JSON.stringify({
-              data: {
-                get_initial_chat_page: {
-                  max_user_sequence_id: '1000',
-                  items: [
-                    {
-                      conversation_detail: {
-                        conversation_id: 'g123',
-                        __typename: 'XChatGroupConversationDetail',
-                        participants_results: [
-                          { rest_id: '100', result: { rest_id: '100', core: { screen_name: 'botuser', name: 'Bot' } } },
-                          { rest_id: '200', result: { rest_id: '200', core: { screen_name: 'alice', name: 'Alice' } } },
-                        ],
-                      },
-                      latest_message_events: [],
-                    },
-                  ],
-                },
+          res.end(JSON.stringify({
+            data: {
+              get_initial_chat_page: {
+                max_user_sequence_id: '1000',
+                items: [{
+                  conversation_detail: {
+                    conversation_id: 'g123',
+                    __typename: 'XChatGroupConversationDetail',
+                    participants_results: [
+                      { rest_id: '100', result: { rest_id: '100', core: { screen_name: 'botuser', name: 'Bot' } } },
+                      { rest_id: '200', result: { rest_id: '200', core: { screen_name: 'alice', name: 'Alice' } } },
+                    ],
+                  },
+                  latest_message_events: [],
+                }],
               },
-            }),
-          );
+            },
+          }));
         } else {
-          res.end(
-            JSON.stringify({
-              data: {
-                get_initial_chat_page: {
-                  max_user_sequence_id: '1003',
-                  encoded_message_events: [
-                    encodeEvent({ seq: '1001', msgId: 'm-in-1', senderId: '200', convId: 'g123', encrypted: msgEnc }),
-                    encodeEvent({
-                      seq: '1002',
-                      msgId: 'm-edit-1',
-                      senderId: '200',
-                      convId: 'g123',
-                      encrypted: editEnc,
-                    }),
-                    encodeEvent({
-                      seq: '1003',
-                      msgId: 'm-react-1',
-                      senderId: '200',
-                      convId: 'g123',
-                      encrypted: reactEnc,
-                    }),
-                  ],
-                },
+          res.end(JSON.stringify({
+            data: {
+              get_initial_chat_page: {
+                max_user_sequence_id: '1003',
+                encoded_message_events: [
+                  encodeEvent({ seq: '1001', msgId: 'm-in-1', senderId: '200', convId: 'g123', encrypted: msgEnc }),
+                  encodeEvent({ seq: '1002', msgId: 'm-edit-1', senderId: '200', convId: 'g123', encrypted: editEnc }),
+                  encodeEvent({ seq: '1003', msgId: 'm-react-1', senderId: '200', convId: 'g123', encrypted: reactEnc }),
+                ],
               },
-            }),
-          );
+            },
+          }));
         }
         return;
       }
@@ -546,16 +496,14 @@ test('DiscordUserBotClient: gateway READY, MESSAGE_CREATE, spam-mode bot-message
     req.on('end', () => {
       restCalls.push({ method: req.method!, url: req.url!, body: body ? JSON.parse(body) : null });
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          id: 'd-sent-1',
-          channel_id: 'ch1',
-          content: body ? JSON.parse(body).content : '',
-          author: { id: 'self1', username: 'bot' },
-          attachments: [],
-          timestamp: new Date().toISOString(),
-        }),
-      );
+      res.end(JSON.stringify({
+        id: 'd-sent-1',
+        channel_id: 'ch1',
+        content: body ? JSON.parse(body).content : '',
+        author: { id: 'self1', username: 'bot' },
+        attachments: [],
+        timestamp: new Date().toISOString(),
+      }));
     });
   });
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
@@ -564,9 +512,7 @@ test('DiscordUserBotClient: gateway READY, MESSAGE_CREATE, spam-mode bot-message
   let socketListeners: Record<string, ((e: any) => void)[]> = {};
   const fakeWs = {
     readyState: 1,
-    addEventListener(ev: string, fn: (e: any) => void) {
-      (socketListeners[ev] ??= []).push(fn);
-    },
+    addEventListener(ev: string, fn: (e: any) => void) { (socketListeners[ev] ??= []).push(fn); },
     send() {},
     close() {},
   };
@@ -596,17 +542,8 @@ test('DiscordUserBotClient: gateway READY, MESSAGE_CREATE, spam-mode bot-message
 
     for (let i = 0; i < 12; i++) {
       emitWs({
-        op: 0,
-        t: 'MESSAGE_CREATE',
-        s: i + 2,
-        d: {
-          id: `m-${i}`,
-          channel_id: 'ch1',
-          content: `msg ${i}`,
-          author: { id: 'u2', username: 'bob' },
-          attachments: [],
-          timestamp: new Date().toISOString(),
-        },
+        op: 0, t: 'MESSAGE_CREATE', s: i + 2,
+        d: { id: `m-${i}`, channel_id: 'ch1', content: `msg ${i}`, author: { id: 'u2', username: 'bob' }, attachments: [], timestamp: new Date().toISOString() },
       });
     }
     assert.equal(msgs.length, 10);

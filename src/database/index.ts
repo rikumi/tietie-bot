@@ -13,8 +13,7 @@ export interface IDatabase {
   }>;
 }
 
-const norm = (params?: any[]) =>
-  (params ?? []).map((v) => (v === undefined ? null : typeof v === 'boolean' ? Number(v) : v));
+const norm = (params?: any[]) => (params ?? []).map((v) => (v === undefined ? null : typeof v === 'boolean' ? Number(v) : v));
 const plain = <T>(row: T | undefined): T | undefined => (row && typeof row === 'object' ? { ...row } : row);
 
 const openNodeSqlite = async (dbPath: string): Promise<IDatabase> => {
@@ -53,11 +52,7 @@ const SQL_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const SQL_TYPE_RE = /^(?:TEXT|INT|INTEGER|REAL|BLOB)$/i;
 
 export const createToggleTable = (table: string, cols: [string, string][], defaultEnabled = false) => {
-  if (
-    !SQL_IDENT_RE.test(table) ||
-    cols.length === 0 ||
-    cols.some(([c, t]) => !SQL_IDENT_RE.test(c) || !SQL_TYPE_RE.test(t))
-  ) {
+  if (!SQL_IDENT_RE.test(table) || cols.length === 0 || cols.some(([c, t]) => !SQL_IDENT_RE.test(c) || !SQL_TYPE_RE.test(t))) {
     throw new Error(`Invalid SQL toggle table definition: ${table}`);
   }
   const names = cols.map(([c]) => c);
@@ -65,19 +60,13 @@ export const createToggleTable = (table: string, cols: [string, string][], defau
   return {
     init: async () => {
       const db = await getDatabase();
-      await db.run(
-        `CREATE TABLE IF NOT EXISTS ${table} (${cols.map(([c, t]) => `${c} ${t} NOT NULL`).join(', ')}, enabled INT NOT NULL)`,
-      );
+      await db.run(`CREATE TABLE IF NOT EXISTS ${table} (${cols.map(([c, t]) => `${c} ${t} NOT NULL`).join(', ')}, enabled INT NOT NULL)`);
     },
     set: async (keys: string[], isEnabled: boolean) => {
       const db = await getDatabase();
       const exists = await db.get(`SELECT * FROM ${table} WHERE ${where}`, keys);
       if (exists) await db.run(`UPDATE ${table} SET enabled = ? WHERE ${where}`, [+isEnabled, ...keys]);
-      else
-        await db.run(
-          `INSERT INTO ${table} (${names.join(', ')}, enabled) VALUES (${names.map(() => '?').join(', ')}, ?)`,
-          [...keys, +isEnabled],
-        );
+      else await db.run(`INSERT INTO ${table} (${names.join(', ')}, enabled) VALUES (${names.map(() => '?').join(', ')}, ?)`, [...keys, +isEnabled]);
     },
     isEnabled: async (keys: string[]) => {
       const db = await getDatabase();

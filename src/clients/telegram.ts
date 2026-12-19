@@ -1,33 +1,12 @@
 import { EventEmitter } from 'events';
 import { Context, Telegraf } from 'telegraf';
-import type {
-  ChatMemberUpdated,
-  Message,
-  MessageEntity,
-  MessageReactionUpdated,
-  TelegramEmoji,
-  Update,
-  User,
-} from 'telegraf/types';
+import type { ChatMemberUpdated, Message, MessageEntity, MessageReactionUpdated, TelegramEmoji, Update, User } from 'telegraf/types';
 import mime from 'mime-types';
-import {
-  applyMessageBridgingPrefix,
-  GenericClient,
-  GenericMessage,
-  GenericMessageEntity,
-  GenericMessageReaction,
-  MessageToEdit,
-  MessageToSend,
-  prependMessageBridgingPrefix,
-  ReactionStack,
-} from './base';
+import { applyMessageBridgingPrefix, GenericClient, GenericMessage, GenericMessageEntity, GenericMessageReaction, MessageToEdit, MessageToSend, prependMessageBridgingPrefix, ReactionStack } from './base';
 import config, { getServerRoot } from '../config';
 import { setTelegramFileId } from 'src/database/tgfile';
 
-export const TELEGRAM_EMOJI =
-  '👍,👎,❤,🔥,🥰,👏,😁,🤔,🤯,😱,🤬,😢,🎉,🤩,🤮,💩,🙏,👌,🕊,🤡,🥱,🥴,😍,🐳,❤‍🔥,🌚,🌭,💯,🤣,⚡,🍌,🏆,💔,🤨,😐,🍓,🍾,💋,🖕,😈,😴,😭,🤓,👻,👨‍💻,👀,🎃,🙈,😇,😨,🤝,✍,🤗,🫡,🎅,🎄,☃,💅,🤪,🗿,🆒,💘,🙉,🦄,😘,💊,🙊,😎,👾,🤷‍♂,🤷,🤷‍♀,😡'.split(
-    ',',
-  );
+export const TELEGRAM_EMOJI = '👍,👎,❤,🔥,🥰,👏,😁,🤔,🤯,😱,🤬,😢,🎉,🤩,🤮,💩,🙏,👌,🕊,🤡,🥱,🥴,😍,🐳,❤‍🔥,🌚,🌭,💯,🤣,⚡,🍌,🏆,💔,🤨,😐,🍓,🍾,💋,🖕,😈,😴,😭,🤓,👻,👨‍💻,👀,🎃,🙈,😇,😨,🤝,✍,🤗,🫡,🎅,🎄,☃,💅,🤪,🗿,🆒,💘,🙉,🦄,😘,💊,🙊,😎,👾,🤷‍♂,🤷,🤷‍♀,😡'.split(',');
 
 const MEDIA_SCALING = 1 / 3;
 const serverRoot = getServerRoot();
@@ -61,10 +40,7 @@ export const fileIdToTGSPreviewUrl = async (fileId: string, fileUniqueId: string
 const toTelegramEntities = (entities?: GenericMessageEntity[]) =>
   entities?.map((e) => ({
     type: e.type.replace(/^(link|mention)$/, 'text_link') as any,
-    offset: e.offset,
-    length: e.length,
-    url: e.url,
-    language: e.codeLanguage,
+    offset: e.offset, length: e.length, url: e.url, language: e.codeLanguage,
   }));
 
 export class TelegramBotClient extends EventEmitter implements GenericClient<Message, User, any> {
@@ -87,9 +63,7 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
       const tag = (m: any) => m.tag || m.custom_title || '(空)';
       if (tag(oldM) !== tag(newM) && newM.status !== 'left') this.handleTagChange(ctx.chatMember, tag(newM));
     });
-    this.bot.on('message_reaction', (ctx: Context<Update.MessageReactionUpdate>) =>
-      this.handleReactionChange(ctx.messageReaction),
-    );
+    this.bot.on('message_reaction', (ctx: Context<Update.MessageReactionUpdate>) => this.handleReactionChange(ctx.messageReaction));
   }
 
   public async start(): Promise<void> {
@@ -110,15 +84,12 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
   public async sendMessage(message: MessageToSend): Promise<GenericMessage> {
     try {
       this.applyPrefix(message);
-      const method =
-        (
-          {
-            sticker: 'sendSticker',
-            photo: (message.media?.size ?? 0) < 5000000 ? 'sendPhoto' : 'sendDocument',
-            video: 'sendVideo',
-            file: 'sendDocument',
-          } as const
-        )[message.media?.type as 'sticker' | 'photo' | 'video' | 'file'] ?? 'sendMessage';
+      const method = ({
+        sticker: 'sendSticker',
+        photo: (message.media?.size ?? 0) < 5000000 ? 'sendPhoto' : 'sendDocument',
+        video: 'sendVideo',
+        file: 'sendDocument',
+      } as const)[message.media?.type as 'sticker' | 'photo' | 'video' | 'file'] ?? 'sendMessage';
 
       const options = {
         reply_to_message_id: message.messageIdReplied ? Number(message.messageIdReplied) : undefined,
@@ -131,12 +102,7 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
       const sent = await (this.bot.telegram as any)[method](message.chatId, content, options);
       if (message.media?.type === 'sticker') {
         const second = await this.bot.telegram.sendMessage(message.chatId, message.text, options);
-        return {
-          ...message,
-          ...(await this.transformMessage(sent)),
-          mediaMessageId: String(sent.message_id),
-          messageId: String(second.message_id),
-        };
+        return { ...message, ...(await this.transformMessage(sent)), mediaMessageId: String(sent.message_id), messageId: String(second.message_id) };
       }
       const result: GenericMessage = { ...message, ...(await this.transformMessage(sent)) };
       this.emit('sent-message', result);
@@ -151,9 +117,7 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
     this.applyPrefix(message);
     const entities = toTelegramEntities(message.entities);
     if (!message.media) {
-      await this.bot.telegram.editMessageText(message.chatId, Number(message.messageId), undefined, message.text, {
-        entities,
-      });
+      await this.bot.telegram.editMessageText(message.chatId, Number(message.messageId), undefined, message.text, { entities });
       return;
     }
     if (message.media.type === 'sticker') return;
@@ -169,19 +133,13 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
     if (reaction.isRetracted) return await this.retractReaction(reaction);
     const { chatId, messageId, reaction: emoji } = reaction;
     this.reactions.push(`${chatId}|${messageId}`, emoji);
-    await this.bot.telegram.setMessageReaction(chatId, Number(messageId), [
-      { type: 'emoji', emoji: toTelegramReactionEmoji(emoji) },
-    ]);
+    await this.bot.telegram.setMessageReaction(chatId, Number(messageId), [{ type: 'emoji', emoji: toTelegramReactionEmoji(emoji) }]);
   }
 
   public async retractReaction(reaction: GenericMessageReaction) {
     const { chatId, messageId, reaction: emoji } = reaction;
     const last = this.reactions.remove(`${chatId}|${messageId}`, emoji);
-    await this.bot.telegram.setMessageReaction(
-      chatId,
-      Number(messageId),
-      last ? [{ type: 'emoji', emoji: toTelegramReactionEmoji(last) }] : [],
-    );
+    await this.bot.telegram.setMessageReaction(chatId, Number(messageId), last ? [{ type: 'emoji', emoji: toTelegramReactionEmoji(last) }] : []);
   }
 
   public async setCommandList(commandList: { command: string; description: string }[]): Promise<void> {
@@ -193,8 +151,7 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
     const reply = 'reply_to_message' in message ? message.reply_to_message : undefined;
     const rawEntities: MessageEntity[] | undefined = 'entities' in message ? (message as any).entities : undefined;
     const result: GenericMessage = {
-      clientName: 'telegram',
-      text,
+      clientName: 'telegram', text,
       userId: String(message.from!.id),
       userHandle: this.getUserHandle(message.from),
       userDisplayName: this.getUserDisplayName(message.from),
@@ -224,10 +181,8 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
       const anon = p.is_anonymous;
       result.text = `[${anon ? '匿名投票' : '投票'}] ${p.question ?? ''}\n\n${p.description ?? ''}\n\n${p.options.map((o: any) => `- ${o.text}${anon ? '' : ` (${o.voter_count} 人投票)`}`).join('\n')}\n\n${p.total_voter_count} 人已投票`;
     }
-    if (rawEntities?.some((e) => e.type === 'custom_emoji'))
-      prependMessageBridgingPrefix(result, '[点击 emoji 查看对应自定义表情] ');
-    if ('forward_origin' in message || 'forward_from' in message)
-      prependMessageBridgingPrefix(result, `[转发自 ${this.transformForwardOrigin(message)}] `);
+    if (rawEntities?.some((e) => e.type === 'custom_emoji')) prependMessageBridgingPrefix(result, '[点击 emoji 查看对应自定义表情] ');
+    if ('forward_origin' in message || 'forward_from' in message) prependMessageBridgingPrefix(result, `[转发自 ${this.transformForwardOrigin(message)}] `);
 
     const sticker = 'sticker' in message ? message.sticker : undefined;
     const photo = 'photo' in message ? message.photo.slice(-1)[0] : undefined;
@@ -238,64 +193,28 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
     const thumb = att?.thumbnail;
     const thumbnail = thumb && {
       url: await fileIdToUrl(thumb.file_id, thumb.file_unique_id, 'image/jpeg'),
-      width: Math.round(thumb.width * MEDIA_SCALING),
-      height: Math.round(thumb.height * MEDIA_SCALING),
-      size: thumb.file_size,
-      mimeType: 'image/jpeg',
-      fetchData: () => this.downloadFile(thumb.file_id),
+      width: Math.round(thumb.width * MEDIA_SCALING), height: Math.round(thumb.height * MEDIA_SCALING),
+      size: thumb.file_size, mimeType: 'image/jpeg', fetchData: () => this.downloadFile(thumb.file_id),
     };
     if (!att?.file_id) return result;
 
     const { file_id: fileId, file_unique_id: fileUniqueId } = att;
     if (sticker?.is_animated) {
-      prependMessageBridgingPrefix(
-        result,
-        `[${sticker.emoji ?? '🖼️'} TGS 贴纸] ${await fileIdToTGSPreviewUrl(fileId, fileUniqueId!)} `,
-      );
+      prependMessageBridgingPrefix(result, `[${sticker.emoji ?? '🖼️'} TGS 贴纸] ${await fileIdToTGSPreviewUrl(fileId, fileUniqueId!)} `);
       result.stickerPreview = thumbnail;
     } else if (photo && 'has_media_spoiler' in message && message.has_media_spoiler) {
-      prependMessageBridgingPrefix(
-        result,
-        `[带有内容警告的媒体] ${await fileIdToUrl(fileId, fileUniqueId!, 'image/jpeg')} `,
-      );
+      prependMessageBridgingPrefix(result, `[带有内容警告的媒体] ${await fileIdToUrl(fileId, fileUniqueId!, 'image/jpeg')} `);
     } else {
       const [prefix, type, mimeType, extra] = sticker
-        ? [
-            `[${sticker.emoji ?? '🖼️'} 贴纸] `,
-            'sticker' as const,
-            sticker.is_video ? 'video/webm' : 'image/jpeg',
-            {
-              width: Math.round(sticker.width * MEDIA_SCALING),
-              height: Math.round(sticker.height * MEDIA_SCALING),
-              telegramFileId: sticker.file_id,
-            },
-          ]
+        ? [`[${sticker.emoji ?? '🖼️'} 贴纸] `, 'sticker' as const, sticker.is_video ? 'video/webm' : 'image/jpeg', { width: Math.round(sticker.width * MEDIA_SCALING), height: Math.round(sticker.height * MEDIA_SCALING), telegramFileId: sticker.file_id }]
         : video
-          ? [
-              '[视频] ',
-              'video' as const,
-              video.mime_type ?? 'video/mp4',
-              {
-                width: Math.round(video.width * MEDIA_SCALING),
-                height: Math.round(video.height * MEDIA_SCALING),
-                isAnimation: 'animation' in message || undefined,
-              },
-            ]
+          ? ['[视频] ', 'video' as const, video.mime_type ?? 'video/mp4', { width: Math.round(video.width * MEDIA_SCALING), height: Math.round(video.height * MEDIA_SCALING), isAnimation: 'animation' in message || undefined }]
           : photo
-            ? [
-                '[图片] ',
-                'photo' as const,
-                'image/jpeg',
-                { width: Math.round(photo.width * MEDIA_SCALING), height: Math.round(photo.height * MEDIA_SCALING) },
-              ]
+            ? ['[图片] ', 'photo' as const, 'image/jpeg', { width: Math.round(photo.width * MEDIA_SCALING), height: Math.round(photo.height * MEDIA_SCALING) }]
             : ['[文件] ', 'file' as const, (file ?? audio)?.mime_type ?? 'application/octet-stream', {}];
       prependMessageBridgingPrefix(result, prefix);
       result.media = {
-        type,
-        mimeType,
-        size: att.file_size ?? 0,
-        thumbnail,
-        ...extra,
+        type, mimeType, size: att.file_size ?? 0, thumbnail, ...extra,
         url: await fileIdToUrl(fileId, fileUniqueId!, mimeType),
         fetchData: () => this.downloadFile(fileId),
       };
@@ -321,62 +240,39 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
     const emit = (list: any[], isRetracted?: boolean) => {
       for (const r of list) {
         this.emit('reaction', {
-          clientName: 'telegram',
-          chatId: String(reactions.chat.id),
-          userId: String(reactions.user?.id),
+          clientName: 'telegram', chatId: String(reactions.chat.id), userId: String(reactions.user?.id),
           messageId: String(reactions.message_id),
           userDisplayName: isRetracted ? undefined : this.getUserDisplayName(reactions.user),
           reaction: r.type === 'emoji' ? r.emoji : '👀',
           isRetracted,
-          customReactionUrl:
-            !isRetracted && r.type === 'custom_emoji' ? `${serverRoot}/tgmoji/${r.custom_emoji_id}` : undefined,
+          customReactionUrl: !isRetracted && r.type === 'custom_emoji' ? `${serverRoot}/tgmoji/${r.custom_emoji_id}` : undefined,
         } satisfies GenericMessageReaction);
       }
     };
-    emit(
-      reactions.old_reaction.filter((r: any) => !reactions.new_reaction.includes(r)),
-      true,
-    );
+    emit(reactions.old_reaction.filter((r: any) => !reactions.new_reaction.includes(r)), true);
     emit(reactions.new_reaction.filter((r: any) => !reactions.old_reaction.includes(r)));
   }
 
   private getUserHandle = (user?: User): string => user?.username ?? this.getUserDisplayName(user);
   private getUserDisplayName = (user?: User): string => `${user?.first_name ?? ''} ${user?.last_name ?? ''}`.trim();
-  private getUserLink = (user?: User): string | undefined =>
-    user && (user.username ? `https://t.me/${user.username}` : `tg://user?id=${user.id}`);
+  private getUserLink = (user?: User): string | undefined => user && (user.username ? `https://t.me/${user.username}` : `tg://user?id=${user.id}`);
 
   private transformForwardOrigin(message: any) {
     const o = message.forward_origin;
-    return (
-      o?.sender_user_name ||
-      o?.sender_chat?.title ||
-      o?.chat?.title ||
-      message.forward_sender_name ||
-      this.getUserDisplayName(o?.sender_user || o?.chat || o?.sender_chat || message.forward_from) ||
-      '未知会话'
-    );
+    return o?.sender_user_name || o?.sender_chat?.title || o?.chat?.title || message.forward_sender_name
+      || this.getUserDisplayName(o?.sender_user || o?.chat || o?.sender_chat || message.forward_from) || '未知会话';
   }
 
   private transformEntity(entity: MessageEntity, text: string): GenericMessageEntity | undefined {
     const { type, offset, length } = entity;
-    if (['bold', 'italic', 'underline', 'strikethrough', 'blockquote', 'code', 'pre'].includes(type))
-      return { type: type as any, offset, length };
+    if (['bold', 'italic', 'underline', 'strikethrough', 'blockquote', 'code', 'pre'].includes(type)) return { type: type as any, offset, length };
     if (type === 'text_link') return { type: 'link', offset, length, url: entity.url };
     if (type === 'text_mention') return { type: 'mention', offset, length, url: this.getUserLink(entity.user) };
-    if (type === 'custom_emoji')
-      return { type: 'link', offset, length, url: `${serverRoot}/tgmoji/${entity.custom_emoji_id}` };
+    if (type === 'custom_emoji') return { type: 'link', offset, length, url: `${serverRoot}/tgmoji/${entity.custom_emoji_id}` };
     if ((type as any) === 'expandable_blockquote') return { type: 'blockquote', offset, length };
-    const sub = Buffer.from(text, 'utf16le')
-      .subarray(offset * 2, (offset + length) * 2)
-      .toString('utf16le');
+    const sub = Buffer.from(text, 'utf16le').subarray(offset * 2, (offset + length) * 2).toString('utf16le');
     if (type === 'url') return { type: 'link', offset, length, url: sub };
-    if (type === 'spoiler')
-      return {
-        type: 'link',
-        offset,
-        length,
-        url: `https://httpbin.org/base64/${encodeURIComponent(Buffer.from(text).toString('base64'))}`,
-      };
+    if (type === 'spoiler') return { type: 'link', offset, length, url: `https://httpbin.org/base64/${encodeURIComponent(Buffer.from(text).toString('base64'))}` };
     if (type === 'mention') return { type: 'mention', offset, length, url: `https://t.me/${sub.replace(/^@/, '')}` };
   }
 }

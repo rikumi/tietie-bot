@@ -11,10 +11,7 @@ export const handleSlashCommand = async (message: GenericMessage) => {
   const { telegram } = telegramBotClient.bot;
   if (newTag) {
     if (message.clientName !== 'telegram') return '只有 telegram 用户可以查看和设置头衔。';
-    if (
-      !isSelf &&
-      !(await telegram.getChatAdministrators(message.chatId)).some((a) => String(a.user.id) === message.userId)
-    ) {
+    if (!isSelf && !(await telegram.getChatAdministrators(message.chatId)).some((a) => String(a.user.id) === message.userId)) {
       return '只有管理员可以更改别人的头衔。';
     }
     try {

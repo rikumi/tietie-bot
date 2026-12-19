@@ -5,6 +5,6 @@ export const getStreamContent = async (stream: stream.Readable): Promise<Buffer>
   if (stream.destroyed || stream.closed || stream.errored) {
     return buffer;
   }
-  stream.on('data', (chunk) => (buffer = Buffer.concat([buffer, chunk])));
+  stream.on('data', (chunk) => buffer = Buffer.concat([buffer, chunk]));
   return new Promise((resolve) => stream.once('end', () => resolve(buffer)));
 };

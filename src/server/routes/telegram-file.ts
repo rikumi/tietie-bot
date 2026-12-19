@@ -14,11 +14,7 @@ export default async (_req: IncomingMessage, res: ServerResponse) => {
   console.log('[Server] TelegramFileHandler fetching url:', url.toString());
   const fetchRes = await new Promise<IncomingMessage>((r) => request(url).on('response', r).end());
   console.log('[Server] TelegramFileHandler got headers:', mimeType, fetchRes.headers['content-length']);
-  const headers: any = {
-    'content-type': mimeType,
-    'content-length': fetchRes.headers['content-length'],
-    ...(gz ? { 'content-encoding': 'gzip' } : {}),
-  };
+  const headers: any = { 'content-type': mimeType, 'content-length': fetchRes.headers['content-length'], ...(gz ? { 'content-encoding': 'gzip' } : {}) };
   res.writeHead(200, 'OK', headers);
   fetchRes.pipe(res);
 };

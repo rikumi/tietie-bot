@@ -1,26 +1,6 @@
 import { EventEmitter } from 'events';
-import discord, {
-  escapeMarkdown,
-  Events,
-  GatewayIntentBits,
-  Interaction,
-  Message,
-  Routes,
-  TextChannel,
-  Webhook,
-} from 'discord.js';
-import {
-  applyMessageBridgingPrefix,
-  GenericClient,
-  GenericMessage,
-  GenericMessageEntity,
-  GenericMessageReaction,
-  MessageToEdit,
-  MessageToSend,
-  prependMessageBridgingPrefix,
-  ReactionStack,
-  renderEntities,
-} from './base';
+import discord, { escapeMarkdown, Events, GatewayIntentBits, Interaction, Message, Routes, TextChannel, Webhook } from 'discord.js';
+import { applyMessageBridgingPrefix, GenericClient, GenericMessage, GenericMessageEntity, GenericMessageReaction, MessageToEdit, MessageToSend, prependMessageBridgingPrefix, ReactionStack, renderEntities } from './base';
 import { convertDiscordMessage, convertDismoji, extractDiscordMedia } from './discord';
 import config from '../config';
 import { isDiscordWebhookEnabled } from 'src/database/discord';
@@ -51,12 +31,8 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
     });
     const emitReaction = (isRetracted?: boolean) => (interaction: any, user: any) =>
       this.emit('reaction', {
-        clientName: 'discord-bot',
-        chatId: interaction.message.channelId,
-        userId: user.id,
-        messageId: interaction.message.id,
-        reaction: convertDismoji(interaction.emoji.name!) ?? '👀',
-        isRetracted,
+        clientName: 'discord-bot', chatId: interaction.message.channelId, userId: user.id,
+        messageId: interaction.message.id, reaction: convertDismoji(interaction.emoji.name!) ?? '👀', isRetracted,
       } satisfies GenericMessageReaction);
     this.client.on(Events.MessageReactionAdd, emitReaction());
     this.client.on(Events.MessageReactionRemove, emitReaction(true));
@@ -81,10 +57,7 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
     if (formatReplyPrefix && message.messageIdReplied && isWebhook) {
       try {
         const replied = await channel.messages.fetch(message.messageIdReplied);
-        prependMessageBridgingPrefix(
-          message,
-          `[回复给 ${replied.author.username}: ${replied.content.slice(0, 10)}...]: `,
-        );
+        prependMessageBridgingPrefix(message, `[回复给 ${replied.author.username}: ${replied.content.slice(0, 10)}...]: `);
       } catch {
         prependMessageBridgingPrefix(message, `[回复给 未知消息]: `);
       }
@@ -94,8 +67,7 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
       prependMessageBridgingPrefix(message, `${message.bridgedMessage.userHandle}: `);
       applyMessageBridgingPrefix(message);
     }
-    const content =
-      `${this.renderEntitiesToDFM(message.entities ?? [], message.text)} ${message.media?.url ?? ''}`.trim();
+    const content = `${this.renderEntitiesToDFM(message.entities ?? [], message.text)} ${message.media?.url ?? ''}`.trim();
     const reply = message.messageIdReplied && !isWebhook ? { messageReference: message.messageIdReplied } : undefined;
     return { target, isWebhook, content, reply };
   }
@@ -114,8 +86,7 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
 
   public async editMessage(message: MessageToEdit): Promise<void> {
     const { target, content, reply } = await this.resolveTarget(message, false);
-    const edit =
-      target instanceof Webhook ? target.editMessage.bind(target) : target.messages.edit.bind(target.messages);
+    const edit = target instanceof Webhook ? target.editMessage.bind(target) : target.messages.edit.bind(target.messages);
     await edit(message.messageId, { content, reply, ...message.platformMessageExtra });
   }
 
@@ -152,15 +123,10 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
     const name = message.author?.globalName ?? message.author?.username;
     return {
       clientName: 'discord-bot',
-      text:
-        convertDiscordMessage(message.content ?? '') +
-        (attachments.length > 1 ? ' ' + attachments.map((a) => a.url).join(' ') : ''),
-      userId: message.author?.id,
-      userHandle: name,
-      userDisplayName: name,
+      text: convertDiscordMessage(message.content ?? '') + (attachments.length > 1 ? ' ' + attachments.map((a) => a.url).join(' ') : ''),
+      userId: message.author?.id, userHandle: name, userDisplayName: name,
       userLink: message.author?.id ? `https://discord.com/channels/@me/${message.author.id}` : undefined,
-      chatId: message.channelId,
-      messageId: message.id,
+      chatId: message.channelId, messageId: message.id,
       media: extractDiscordMedia(attachments),
       messageIdReplied: reference?.id,
       messageReplied: reference && (await this.transformMessage(reference)),
@@ -174,13 +140,9 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
   private async transformInteraction(interaction: Interaction): Promise<GenericMessage> {
     const name = interaction.user.globalName ?? interaction.user.username;
     return {
-      clientName: 'discord-bot',
-      text: interaction.toString(),
-      userId: interaction.user.id,
-      userHandle: name,
-      userDisplayName: name,
-      chatId: interaction.channelId!,
-      messageId: interaction.id,
+      clientName: 'discord-bot', text: interaction.toString(),
+      userId: interaction.user.id, userHandle: name, userDisplayName: name,
+      chatId: interaction.channelId!, messageId: interaction.id,
       platformMessage: interaction,
       unixDate: Math.floor(new Date(interaction.createdTimestamp).getTime() / 1000),
       isServiceMessage: !!interaction.user.bot,
@@ -191,15 +153,11 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
     if (!(await isDiscordWebhookEnabled(channel.id))) return undefined;
     try {
       if (!this.webhookForChannel.has(channel.id)) {
-        const existing = (await channel.fetchWebhooks()).find(
-          (w) => w.applicationId === config['discord-bot'].clientId,
-        );
-        const webhook =
-          existing ??
-          (await channel.createWebhook({
-            name: this.client?.user?.displayName ?? config.generalName,
-            avatar: this.client?.user?.avatarURL() ?? '',
-          }));
+        const existing = (await channel.fetchWebhooks()).find((w) => w.applicationId === config['discord-bot'].clientId);
+        const webhook = existing ?? (await channel.createWebhook({
+          name: this.client?.user?.displayName ?? config.generalName,
+          avatar: this.client?.user?.avatarURL() ?? '',
+        }));
         this.webhookForChannel.set(channel.id, webhook);
       }
       return this.webhookForChannel.get(channel.id)!;
@@ -209,14 +167,7 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
   }
 
   private renderEntitiesToDFM(entities: GenericMessageEntity[], text: string): string {
-    const tagMap: Record<string, string> = {
-      bold: '**',
-      italic: '_',
-      strikethrough: '~~',
-      underline: '__',
-      mention: '[@',
-      link: '[',
-    };
+    const tagMap: Record<string, string> = { bold: '**', italic: '_', strikethrough: '~~', underline: '__', mention: '[@', link: '[' };
     return renderEntities(entities, text, escapeMarkdown, (e, isOpen) => {
       const tag = tagMap[e.type] || e.type;
       return !tag.startsWith('[') || isOpen ? (isOpen ? `\u200D${tag}` : `${tag}\u200D`) : `](${e.url})`;

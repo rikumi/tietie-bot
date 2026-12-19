@@ -9,11 +9,8 @@ export const handleSlashCommand = async (message: GenericMessage) => {
   message.disableBridging = true;
   const replyLocal = async (text: string) => {
     await defaultClientSet.sendBotMessage({
-      clientName: message.clientName,
-      chatId: message.chatId,
-      text: `${text}\n本消息仅在当前平台可见`,
-      disableBridging: true,
-      messageIdReplied: message.messageId,
+      clientName: message.clientName, chatId: message.chatId,
+      text: `${text}\n本消息仅在当前平台可见`, disableBridging: true, messageIdReplied: message.messageId,
     });
     return undefined;
   };
@@ -33,10 +30,7 @@ export const handleSlashCommand = async (message: GenericMessage) => {
   if (!sticker) return await replyLocal(`未找到名称为 "${stickerName}" 的贴纸。`);
   const senderName = message.userDisplayName || message.userHandle || 'Unknown';
   await defaultClientSet.sendBotMessage({
-    clientName: message.clientName,
-    chatId: message.chatId,
-    text: senderName,
-    disableBridging: true,
+    clientName: message.clientName, chatId: message.chatId, text: senderName, disableBridging: true,
     media: { type: 'sticker', url: '', mimeType: 'image/jpeg', size: 0, telegramFileId: sticker.telegram_file_id },
     bridgedMessage: { ...message, userDisplayName: senderName, userHandle: message.userHandle || senderName },
   });

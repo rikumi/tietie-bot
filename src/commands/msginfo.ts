@@ -8,18 +8,8 @@ export const handleSlashCommand = async (message: GenericMessage | undefined) =>
   const code = JSON.stringify(message.messageReplied, null, 2);
   try {
     await defaultClientSet.sendBotMessage({
-      clientName: message.clientName,
-      chatId: message.chatId,
-      messageIdReplied: message.messageId,
-      text: code,
-      entities: [
-        {
-          type: 'expandable_blockquote' as any,
-          offset: 0,
-          length: Buffer.from(code, 'utf16le').length / 2,
-          codeLanguage: 'json',
-        },
-      ],
+      clientName: message.clientName, chatId: message.chatId, messageIdReplied: message.messageId, text: code,
+      entities: [{ type: 'expandable_blockquote' as any, offset: 0, length: Buffer.from(code, 'utf16le').length / 2, codeLanguage: 'json' }],
     });
   } catch (e: any) {
     return '回显消息结构体失败：' + (e?.message ?? '未知错误');
