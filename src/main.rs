@@ -19,7 +19,7 @@ use tietie_bot::config::{AppConfig, MatrixFederationConfig};
 use tietie_bot::db::bridge::format_bridge_migration_report;
 use tietie_bot::db::Database;
 use tietie_bot::log_sink::{LogLevel, LogSink, LogSinkOptions};
-use tietie_bot::matrix_federation::MatrixFederationServer;
+use tietie_bot::clients::matrix::federation::MatrixFederationServer;
 use tietie_bot::server::{build_router, ServerState};
 
 fn resolve_repo_root() -> PathBuf {

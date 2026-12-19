@@ -7,7 +7,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
-use crate::matrix_federation::MatrixFederationServer;
+use crate::clients::matrix::federation::MatrixFederationServer;
 use crate::server::ServerState;
 
 pub fn build_binary_response(

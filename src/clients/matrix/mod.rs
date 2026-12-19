@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex, Notify};
 use uuid::Uuid;
 
-use crate::matrix_federation::{InviteCallback, MatrixFederationServer, PuppetProfileInput};
+pub mod federation;
+
+use federation::{InviteCallback, MatrixFederationServer, PuppetProfileInput};
 
 use super::{
     apply_bridging_prefix, prepend_bridging_prefix, render_entities, ChatMembershipAction,

@@ -1,4 +1,5 @@
 pub mod bridge;
+pub mod matrix_federation;
 pub mod stores;
 
 use std::path::{Path, PathBuf};
@@ -36,6 +37,9 @@ impl Database {
     pub async fn init_all(&self) -> Result<()> {
         self.init_stores().await?;
         self.init_bridge().await?;
+        matrix_federation::FederationStore::new(self.clone())
+            .init()
+            .await?;
         Ok(())
     }
 

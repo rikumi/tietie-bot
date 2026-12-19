@@ -2020,9 +2020,9 @@ async fn discord_bot_shared_webhook_prevents_self_echo_and_edits_service_msg() -
 async fn matrix_federation_end_to_end_protocol_and_puppet_flow() -> Result<()> {
     use std::sync::atomic::AtomicBool;
     use tietie_bot::config::MatrixFederationConfig;
-    use tietie_bot::matrix_federation::signing::{now_millis, pct_encode, SigningKeyManager};
-    use tietie_bot::matrix_federation::store::FederationStore;
-    use tietie_bot::matrix_federation::{MatrixFederationServer, PuppetProfileInput};
+    use tietie_bot::clients::matrix::federation::signing::{now_millis, pct_encode, SigningKeyManager};
+    use tietie_bot::db::matrix_federation::FederationStore;
+    use tietie_bot::clients::matrix::federation::{MatrixFederationServer, PuppetProfileInput};
 
     let dir = tempdir()?;
     let http = reqwest::Client::new();
@@ -2375,7 +2375,7 @@ async fn matrix_federation_end_to_end_protocol_and_puppet_flow() -> Result<()> {
         .post(format!("{local_base}{uk_uri}"))
         .header(reqwest::header::AUTHORIZATION, uk_auth)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(tietie_bot::matrix_federation::signing::canonical_json_bytes(&uk_body)?)
+        .body(tietie_bot::clients::matrix::federation::signing::canonical_json_bytes(&uk_body)?)
         .send()
         .await?
         .json()
@@ -2394,7 +2394,7 @@ async fn matrix_federation_end_to_end_protocol_and_puppet_flow() -> Result<()> {
         avatar_url: Some(avatar_data_url.to_string()),
     };
     let inv_cb_flag = Arc::clone(&invited_flag);
-    let invite_cb: tietie_bot::matrix_federation::InviteCallback<'static> = Box::new(move |_rid, _uid| {
+    let invite_cb: tietie_bot::clients::matrix::federation::InviteCallback<'static> = Box::new(move |_rid, _uid| {
         let f = Arc::clone(&inv_cb_flag);
         Box::pin(async move {
             f.store(true, Ordering::SeqCst);
@@ -2514,7 +2514,7 @@ async fn matrix_federation_end_to_end_protocol_and_puppet_flow() -> Result<()> {
         .post(format!("{local_base}{me_uri}"))
         .header(reqwest::header::AUTHORIZATION, me_auth)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(tietie_bot::matrix_federation::signing::canonical_json_bytes(&me_body)?)
+        .body(tietie_bot::clients::matrix::federation::signing::canonical_json_bytes(&me_body)?)
         .send()
         .await?
         .json()
@@ -2547,7 +2547,7 @@ async fn matrix_federation_end_to_end_protocol_and_puppet_flow() -> Result<()> {
         .put(format!("{local_base}{send_uri}"))
         .header(reqwest::header::AUTHORIZATION, send_auth.clone())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(tietie_bot::matrix_federation::signing::canonical_json_bytes(&txn_body)?)
+        .body(tietie_bot::clients::matrix::federation::signing::canonical_json_bytes(&txn_body)?)
         .send()
         .await?;
     assert_eq!(send_res.status(), reqwest::StatusCode::OK);
@@ -2562,7 +2562,7 @@ async fn matrix_federation_end_to_end_protocol_and_puppet_flow() -> Result<()> {
         .put(format!("{local_base}{send_uri}"))
         .header(reqwest::header::AUTHORIZATION, send_auth)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(tietie_bot::matrix_federation::signing::canonical_json_bytes(&txn_body)?)
+        .body(tietie_bot::clients::matrix::federation::signing::canonical_json_bytes(&txn_body)?)
         .send()
         .await?
         .json()
@@ -2594,7 +2594,7 @@ async fn matrix_federation_end_to_end_protocol_and_puppet_flow() -> Result<()> {
         .put(format!("{local_base}{inv_uri}"))
         .header(reqwest::header::AUTHORIZATION, inv_auth.clone())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(tietie_bot::matrix_federation::signing::canonical_json_bytes(&inv_body)?)
+        .body(tietie_bot::clients::matrix::federation::signing::canonical_json_bytes(&inv_body)?)
         .send()
         .await?
         .json()
@@ -2607,7 +2607,7 @@ async fn matrix_federation_end_to_end_protocol_and_puppet_flow() -> Result<()> {
         .put(format!("{local_base}{decoded_inv_uri}"))
         .header(reqwest::header::AUTHORIZATION, inv_auth)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(tietie_bot::matrix_federation::signing::canonical_json_bytes(&inv_body)?)
+        .body(tietie_bot::clients::matrix::federation::signing::canonical_json_bytes(&inv_body)?)
         .send()
         .await?
         .json()
@@ -2643,9 +2643,9 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
     };
     use tietie_bot::clients::{ChatMembershipAction, GenericChatMember, GenericChatMemberEvent};
     use tietie_bot::config::MatrixFederationConfig;
-    use tietie_bot::matrix_federation::signing::{now_millis, SigningKeyManager};
-    use tietie_bot::matrix_federation::store::FederationStore;
-    use tietie_bot::matrix_federation::MatrixFederationServer;
+    use tietie_bot::clients::matrix::federation::signing::{now_millis, SigningKeyManager};
+    use tietie_bot::db::matrix_federation::FederationStore;
+    use tietie_bot::clients::matrix::federation::MatrixFederationServer;
 
     let dir = tempdir()?;
     let http = reqwest::Client::new();

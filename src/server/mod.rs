@@ -17,7 +17,7 @@ use crate::clients::ClientSet;
 use crate::config::AppConfig;
 use crate::db::Database;
 use crate::log_sink::{LogLevel, LogSink};
-use crate::matrix_federation::MatrixFederationServer;
+use crate::clients::matrix::federation::MatrixFederationServer;
 use crate::utils::update::UpdateOptions;
 
 #[derive(Clone)]

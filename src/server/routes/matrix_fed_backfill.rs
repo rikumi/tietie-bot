@@ -4,7 +4,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, MethodRouter};
 use axum::Json;
 
-use crate::matrix_federation::signing::pct_decode;
+use crate::clients::matrix::federation::signing::pct_decode;
 use crate::server::routes::helpers::{matrix_error, verify_federation_request};
 use crate::server::ServerState;
 

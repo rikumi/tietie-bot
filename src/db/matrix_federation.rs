@@ -1,11 +1,18 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
 
 use crate::db::Database;
-use crate::matrix_federation::signing::now_millis;
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone)]
 pub struct FedRoomMeta {
