@@ -109,9 +109,7 @@ export const prependMessageBridgingPrefix = (
   message.bridgingPrefix = prefix + (message.bridgingPrefix ?? '');
 };
 
-export const applyMessageBridgingPrefix = (
-  message: Pick<GenericMessage, 'text' | 'entities' | 'bridgingPrefix'>,
-) => {
+export const applyMessageBridgingPrefix = (message: Pick<GenericMessage, 'text' | 'entities' | 'bridgingPrefix'>) => {
   const prefix = message.bridgingPrefix ?? '';
   const prefixLength = Buffer.from(prefix, 'utf16le').length / 2;
   message.text = prefix + message.text;

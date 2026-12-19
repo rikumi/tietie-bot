@@ -13,14 +13,24 @@ import config from './config';
 import { notifyAllUpdateReceivers } from './utils/update';
 
 process.on('uncaughtException', (e) => console.error(e));
-process.on('unhandledRejection', (e) => { throw e; });
+process.on('unhandledRejection', (e) => {
+  throw e;
+});
 
 const commandMap = new Map<string, any>();
 
 const handleMessage = async (message: GenericMessage) => {
   if (/@(\w+bot)\b/.test(message.text)) {
-    const bots = [config.telegram?.username, config.discord?.username, config.matrix?.username, config.twitter?.username].filter(Boolean);
-    if (!bots.includes(RegExp.$1)) { clients.bridgeMessage({ ...message }); return; }
+    const bots = [
+      config.telegram?.username,
+      config.discord?.username,
+      config.matrix?.username,
+      config.twitter?.username,
+    ].filter(Boolean);
+    if (!bots.includes(RegExp.$1)) {
+      clients.bridgeMessage({ ...message });
+      return;
+    }
     message.text = message.text.replace(/@\w+bot\b/g, '');
   }
   autoreact.handleMessage(message);
@@ -66,7 +76,9 @@ const handleMessage = async (message: GenericMessage) => {
   }
 
   clients.setCommandList(
-    Array.from(commandMap.entries()).filter(([, m]) => !!m.USAGE).map(([command, m]) => ({ command, description: m.USAGE })),
+    Array.from(commandMap.entries())
+      .filter(([, m]) => !!m.USAGE)
+      .map(([command, m]) => ({ command, description: m.USAGE })),
   );
   startServer();
   notifyAllUpdateReceivers('tietie-bot 已成功重新启动');

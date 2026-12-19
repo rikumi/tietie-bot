@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'events';
 import mime from 'mime-types';
-import { fetch as undiciFetch, ProxyAgent, type RequestInit as UndiciRequestInit, type Response as UndiciResponse } from 'undici';
+import {
+  fetch as undiciFetch,
+  ProxyAgent,
+  type RequestInit as UndiciRequestInit,
+  type Response as UndiciResponse,
+} from 'undici';
 
 import config, { getServerRoot } from '../config';
 import { type FfmpegInfo, type GifProfile, probeFfmpeg, transcodeToGif } from '../utils/ffmpeg';
@@ -79,11 +84,21 @@ const STICKER_GIF_PROFILES: GifProfile[] = [
   { maxWidth: 256, fps: 12.5, transparent: true, dither: false },
 ];
 
-interface XChatEditContext { senderId: string; bridgingPrefix?: string; media?: GenericMedia; linkSuffix?: string; }
-interface OutgoingImageCandidate { source: GenericMedia | GenericMediaThumbnail; isOriginal: boolean; gifProfiles?: GifProfile[]; }
+interface XChatEditContext {
+  senderId: string;
+  bridgingPrefix?: string;
+  media?: GenericMedia;
+  linkSuffix?: string;
+}
+interface OutgoingImageCandidate {
+  source: GenericMedia | GenericMediaThumbnail;
+  isOriginal: boolean;
+  gifProfiles?: GifProfile[];
+}
 
 const DEFAULT_MESSAGE_PULL_VERSION = 1788882958;
-const TWITTER_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
+const TWITTER_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
 const DEFAULT_POLL_INTERVAL_MS = 5500;
 const MAX_BACKOFF_MS = 60000;
 const MAX_RATE_LIMIT_WAIT_MS = 16 * 60 * 1000;
@@ -94,26 +109,60 @@ const DEFAULT_MEDIA_CACHE_TTL_HOURS = 72;
 const MEDIA_CACHE_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 
 export interface TwitterClientConfig {
-  username?: string; authToken?: string; ct0?: string; identityPrivateKey?: string;
-  signingPrivateKey?: string; publicKeyVersion?: string;
+  username?: string;
+  authToken?: string;
+  ct0?: string;
+  identityPrivateKey?: string;
+  signingPrivateKey?: string;
+  publicKeyVersion?: string;
   conversationKeys?: Record<string, { key: string; version: string }>;
-  pollIntervalMs?: number; groupOnly?: boolean; conversationIds?: string[]; proxy?: string;
-  maxMediaBytes?: number; mediaCacheTtlHours?: number; ffmpegPath?: string; gifTargetBytes?: number;
+  pollIntervalMs?: number;
+  groupOnly?: boolean;
+  conversationIds?: string[];
+  proxy?: string;
+  maxMediaBytes?: number;
+  mediaCacheTtlHours?: number;
+  ffmpegPath?: string;
+  gifTargetBytes?: number;
 }
-export interface XChatUserInfo { userId: string; screenName?: string; name?: string; avatarUrl?: string; }
-interface ConversationKeyEntry { version: string; key: Buffer; }
+export interface XChatUserInfo {
+  userId: string;
+  screenName?: string;
+  name?: string;
+  avatarUrl?: string;
+}
+interface ConversationKeyEntry {
+  version: string;
+  key: Buffer;
+}
 interface XChatConversationState {
-  conversationId: string; isGroup: boolean; name?: string; conversationToken?: string;
-  participantIds: string[]; latestKeyVersion?: string; keys: Map<string, Buffer>;
+  conversationId: string;
+  isGroup: boolean;
+  name?: string;
+  conversationToken?: string;
+  participantIds: string[];
+  latestKeyVersion?: string;
+  keys: Map<string, Buffer>;
 }
 interface DecodedXChatEvent {
-  sequenceId: string; messageId: string; senderId: string; conversationId: string;
-  conversationToken?: string; timestampMs: number; signaturePublicKeyVersion?: string;
-  messageCreate?: { encryptedContents: Buffer; conversationKeyVersion: string; contentsEncryptionVersion: number; };
-  keyChange?: { keyVersion: string; participantKeys: Array<{ userId: string; encryptedKeyB64: string; publicKeyVersion?: string }>; };
+  sequenceId: string;
+  messageId: string;
+  senderId: string;
+  conversationId: string;
+  conversationToken?: string;
+  timestampMs: number;
+  signaturePublicKeyVersion?: string;
+  messageCreate?: { encryptedContents: Buffer; conversationKeyVersion: string; contentsEncryptionVersion: number };
+  keyChange?: {
+    keyVersion: string;
+    participantKeys: Array<{ userId: string; encryptedKeyB64: string; publicKeyVersion?: string }>;
+  };
 }
 export type FetchFunction = (input: string, init?: UndiciRequestInit) => Promise<UndiciResponse>;
-export interface TwitterClientOptions { config?: TwitterClientConfig; fetchImpl?: FetchFunction; }
+export interface TwitterClientOptions {
+  config?: TwitterClientConfig;
+  fetchImpl?: FetchFunction;
+}
 
 const setCapped = <K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_TRACKED_MESSAGES) => {
   map.set(key, value);
@@ -145,12 +194,16 @@ export const decodeXChatEncodedEvent = (encodedBase64: string): DecodedXChatEven
       };
     }
     const kc = payload?.[3] as ThriftStructMap | undefined;
-    const keyVersion = kc ? thriftStr(kc[1]) ?? '' : '';
+    const keyVersion = kc ? (thriftStr(kc[1]) ?? '') : '';
     if (kc && keyVersion) {
       result.keyChange = {
         keyVersion,
         participantKeys: ((kc[2] as ThriftStructMap[] | undefined) ?? [])
-          .map((i) => ({ userId: thriftStr(i[1]) ?? '', encryptedKeyB64: thriftStr(i[2]) ?? '', publicKeyVersion: thriftStr(i[3]) }))
+          .map((i) => ({
+            userId: thriftStr(i[1]) ?? '',
+            encryptedKeyB64: thriftStr(i[2]) ?? '',
+            publicKeyVersion: thriftStr(i[3]),
+          }))
           .filter((i) => i.userId && i.encryptedKeyB64),
       };
     }
@@ -162,7 +215,9 @@ export const decodeXChatEncodedEvent = (encodedBase64: string): DecodedXChatEven
 
 const parseRawKeyBuffer = (input: string): Buffer => {
   const t = input.trim();
-  return /^[0-9a-fA-F]{64}$/.test(t) ? Buffer.from(t, 'hex') : Buffer.from(t.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+  return /^[0-9a-fA-F]{64}$/.test(t)
+    ? Buffer.from(t, 'hex')
+    : Buffer.from(t.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
 };
 
 export class TwitterGroupClient extends EventEmitter implements GenericClient {
@@ -235,15 +290,23 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     this.scheduleNextPoll(cfg.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
 
     this.ffmpeg = await probeFfmpeg(cfg.ffmpegPath || 'ffmpeg');
-    if (!this.ffmpeg) console.warn('[TwitterGroupClient] ffmpeg not found: GIFs are sent as links and video stickers as still previews');
-    else if (!this.ffmpeg.hasLibvpxVp9) console.warn('[TwitterGroupClient] ffmpeg has no libvpx-vp9 decoder: video stickers are converted without transparency');
+    if (!this.ffmpeg)
+      console.warn(
+        '[TwitterGroupClient] ffmpeg not found: GIFs are sent as links and video stickers as still previews',
+      );
+    else if (!this.ffmpeg.hasLibvpxVp9)
+      console.warn(
+        '[TwitterGroupClient] ffmpeg has no libvpx-vp9 decoder: video stickers are converted without transparency',
+      );
 
     void this.pruneMediaCache();
     this.mediaCachePruneTimer = setInterval(() => void this.pruneMediaCache(), MEDIA_CACHE_PRUNE_INTERVAL_MS);
     this.mediaCachePruneTimer.unref();
 
     const groups = Array.from(this.conversations.values()).filter((c) => c.isGroup);
-    console.log(`[TwitterGroupClient] Started XChat client (${groups.length} group(s) discovered, ${groups.filter((g) => g.latestKeyVersion).length} unlocked)`);
+    console.log(
+      `[TwitterGroupClient] Started XChat client (${groups.length} group(s) discovered, ${groups.filter((g) => g.latestKeyVersion).length} unlocked)`,
+    );
   }
 
   public async stop(): Promise<void> {
@@ -276,8 +339,10 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       applyMessageBridgingPrefix(message);
     }
     const keyEntry = this.getLatestConversationKey(message.chatId);
-    if (!keyEntry) throw new Error(`No decrypted conversation key (cKey) available for XChat conversation ${message.chatId}`);
-    if (!this.signingPrivateKey || !this.publicKeyVersion) throw new Error('TwitterGroupClient requires signingPrivateKey and publicKeyVersion to send XChat messages');
+    if (!keyEntry)
+      throw new Error(`No decrypted conversation key (cKey) available for XChat conversation ${message.chatId}`);
+    if (!this.signingPrivateKey || !this.publicKeyVersion)
+      throw new Error('TwitterGroupClient requires signingPrivateKey and publicKeyVersion to send XChat messages');
     if (!this.selfUserId) throw new Error('TwitterGroupClient selfUserId is not resolved');
 
     const messageId = crypto.randomUUID();
@@ -291,26 +356,43 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
         attachedOriginal = candidate.isOriginal;
         break;
       } catch (e: any) {
-        console.warn(`[TwitterGroupClient] Upload of the ${candidate.isOriginal ? 'image' : 'still preview'} failed:`, e?.message ?? e);
+        console.warn(
+          `[TwitterGroupClient] Upload of the ${candidate.isOriginal ? 'image' : 'still preview'} failed:`,
+          e?.message ?? e,
+        );
       }
     }
-    if (candidates.length > 0 && attachments.length === 0) console.warn('[TwitterGroupClient] No image could be attached, sending the media as a link');
+    if (candidates.length > 0 && attachments.length === 0)
+      console.warn('[TwitterGroupClient] No image could be attached, sending the media as a link');
 
-    const mediaLink = attachedOriginal ? '' : message.media?.url ?? '';
+    const mediaLink = attachedOriginal ? '' : (message.media?.url ?? '');
     setCapped(this.editContextByMessageId, messageId, { senderId: this.selfUserId, linkSuffix: mediaLink });
     const text = `${message.text ?? ''} ${mediaLink}`.trim();
     if (!text && attachments.length === 0) throw new Error('Cannot send empty Twitter XChat message');
 
-    const plaintextBuf = encodePlaintextMessageContents(text, attachments, this.resolveReplyTarget(message.messageIdReplied));
+    const plaintextBuf = encodePlaintextMessageContents(
+      text,
+      attachments,
+      this.resolveReplyTarget(message.messageIdReplied),
+    );
     const { decodedReturned, resData } = await this.sendEncryptedContents({
-      chatId: message.chatId, messageId, plaintextBuf, keyEntry,
-      withFranking: attachments.length === 0, shouldNotify: true, extraVariables: message.platformMessageExtra,
+      chatId: message.chatId,
+      messageId,
+      plaintextBuf,
+      keyEntry,
+      withFranking: attachments.length === 0,
+      shouldNotify: true,
+      extraVariables: message.platformMessageExtra,
     });
     const returnedId = decodedReturned?.messageId || messageId;
     setCapped(this.quoteByMessageId, returnedId, { senderId: this.selfUserId, text });
 
     return {
-      ...message, clientName: 'twitter', text, chatId: message.chatId, messageId: returnedId,
+      ...message,
+      clientName: 'twitter',
+      text,
+      chatId: message.chatId,
+      messageId: returnedId,
       userId: this.selfUserId,
       userHandle: this.selfScreenName || this.selfUserId,
       userDisplayName: this.selfDisplayName || this.selfScreenName || config.generalName,
@@ -327,16 +409,21 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       const keyEntry = this.getLatestConversationKey(message.chatId);
       if (!targetSequenceId || !keyEntry || !context || context.senderId !== this.selfUserId) return;
 
-      if (message.bridgedMessage?.bridgingPrefix) prependMessageBridgingPrefix(message, message.bridgedMessage.bridgingPrefix);
-      if (message.bridgedMessage?.userDisplayName) prependMessageBridgingPrefix(message, `${message.bridgedMessage.userDisplayName}: `);
+      if (message.bridgedMessage?.bridgingPrefix)
+        prependMessageBridgingPrefix(message, message.bridgedMessage.bridgingPrefix);
+      if (message.bridgedMessage?.userDisplayName)
+        prependMessageBridgingPrefix(message, `${message.bridgedMessage.userDisplayName}: `);
       applyMessageBridgingPrefix(message);
       const updatedText = `${message.text ?? ''} ${context.linkSuffix ?? ''}`.trim();
       if (!updatedText) return;
 
       await this.sendEncryptedContents({
-        chatId: message.chatId, messageId: crypto.randomUUID(),
+        chatId: message.chatId,
+        messageId: crypto.randomUUID(),
         plaintextBuf: encodeEditContents({ targetSequenceId, targetMessageId: message.messageId, updatedText }),
-        keyEntry, withFranking: false, shouldNotify: false,
+        keyEntry,
+        withFranking: false,
+        shouldNotify: false,
       });
     } catch (e: any) {
       console.warn('[TwitterGroupClient] Failed to send edit:', e?.message ?? e);
@@ -344,7 +431,9 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   }
 
   private handleIncomingEdit(conv: XChatConversationState, ev: DecodedXChatEvent, edit: XChatEditContents): void {
-    const targetMessageId = edit.targetMessageId || (edit.targetSequenceId ? this.messageIdBySequenceId.get(edit.targetSequenceId) : undefined);
+    const targetMessageId =
+      edit.targetMessageId ||
+      (edit.targetSequenceId ? this.messageIdBySequenceId.get(edit.targetSequenceId) : undefined);
     const context = targetMessageId ? this.editContextByMessageId.get(targetMessageId) : undefined;
     if (!targetMessageId || !context) return;
     if (context.senderId !== ev.senderId) {
@@ -352,9 +441,14 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       return;
     }
     const edited: GenericMessage = {
-      clientName: 'twitter', text: edit.updatedText.trim(), ...this.buildSenderFields(ev.senderId),
-      chatId: conv.conversationId, messageId: targetMessageId, media: context.media,
-      unixDate: Math.floor(ev.timestampMs / 1000), platformMessage: ev,
+      clientName: 'twitter',
+      text: edit.updatedText.trim(),
+      ...this.buildSenderFields(ev.senderId),
+      chatId: conv.conversationId,
+      messageId: targetMessageId,
+      media: context.media,
+      unixDate: Math.floor(ev.timestampMs / 1000),
+      platformMessage: ev,
     };
     if (context.bridgingPrefix) {
       prependMessageBridgingPrefix(edited, context.bridgingPrefix);
@@ -386,9 +480,11 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
     try {
       await this.sendEncryptedContents({
-        chatId: reaction.chatId, messageId: crypto.randomUUID(),
+        chatId: reaction.chatId,
+        messageId: crypto.randomUUID(),
         plaintextBuf: encodeReactionContents({ targetSequenceId, emoji, isRemoval }),
-        keyEntry, withFranking: false,
+        keyEntry,
+        withFranking: false,
         shouldNotify: !isRemoval && !this.conversations.get(reaction.chatId)?.isGroup,
       });
     } catch (e: any) {
@@ -398,27 +494,43 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   }
 
   private async sendEncryptedContents(params: {
-    chatId: string; messageId: string; plaintextBuf: Buffer; keyEntry: ConversationKeyEntry;
-    withFranking: boolean; shouldNotify: boolean; extraVariables?: Record<string, unknown>;
+    chatId: string;
+    messageId: string;
+    plaintextBuf: Buffer;
+    keyEntry: ConversationKeyEntry;
+    withFranking: boolean;
+    shouldNotify: boolean;
+    extraVariables?: Record<string, unknown>;
   }): Promise<{ decodedReturned: DecodedXChatEvent | null; resData: unknown }> {
     const { chatId, messageId, plaintextBuf, keyEntry } = params;
-    if (!this.signingPrivateKey || !this.publicKeyVersion) throw new Error('TwitterGroupClient requires signingPrivateKey and publicKeyVersion to send XChat messages');
+    if (!this.signingPrivateKey || !this.publicKeyVersion)
+      throw new Error('TwitterGroupClient requires signingPrivateKey and publicKeyVersion to send XChat messages');
     if (!this.selfUserId) throw new Error('TwitterGroupClient selfUserId is not resolved');
 
     const msgKey = deriveMessageKey(keyEntry.key, this.selfUserId, messageId);
     const encryptedContents = await encryptWithSecretBox(plaintextBuf, msgKey);
-    const franking = params.withFranking ? await buildFrankingData(plaintextBuf, keyEntry.key, messageId, chatId) : undefined;
+    const franking = params.withFranking
+      ? await buildFrankingData(plaintextBuf, keyEntry.key, messageId, chatId)
+      : undefined;
     const variables = {
-      conversation_id: chatId, message_id: messageId,
+      conversation_id: chatId,
+      message_id: messageId,
       conversation_token: this.conversations.get(chatId)?.conversationToken,
       encoded_message_create_event: encodeMessageCreateEvent({
-        encryptedContents, conversationKeyVersion: keyEntry.version,
-        frankingTag: franking?.frankingTag, encryptedNonce: franking?.encryptedNonce, shouldNotify: params.shouldNotify,
+        encryptedContents,
+        conversationKeyVersion: keyEntry.version,
+        frankingTag: franking?.frankingTag,
+        encryptedNonce: franking?.encryptedNonce,
+        shouldNotify: params.shouldNotify,
       }),
       encoded_message_event_signature: await signAndEncodeMessageEventSignature({
-        messageId, senderUserId: this.selfUserId, conversationId: chatId,
-        conversationKeyVersion: keyEntry.version, encryptedContents,
-        publicKeyVersion: this.publicKeyVersion, signingPrivateKey: this.signingPrivateKey,
+        messageId,
+        senderUserId: this.selfUserId,
+        conversationId: chatId,
+        conversationKeyVersion: keyEntry.version,
+        encryptedContents,
+        publicKeyVersion: this.publicKeyVersion,
+        signingPrivateKey: this.signingPrivateKey,
       }),
       ...params.extraVariables,
     };
@@ -427,9 +539,12 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       data?: { xchat_send_create_message_event?: { encoded_message_event?: string } };
       errors?: Array<{ message?: string }>;
     }>(`${XCHAT_GRAPHQL_BASE}/${QUERY_ID_SEND_MESSAGE_CREATE}/SendMessageCreateMutation`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ variables: JSON.stringify(variables) }),
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ variables: JSON.stringify(variables) }),
     });
-    if (resData.errors?.length) throw new Error(`XChat SendMessageCreateMutation error: ${resData.errors.map((e) => e.message).join('; ')}`);
+    if (resData.errors?.length)
+      throw new Error(`XChat SendMessageCreateMutation error: ${resData.errors.map((e) => e.message).join('; ')}`);
 
     const encodedReturned = resData.data?.xchat_send_create_message_event?.encoded_message_event;
     const decodedReturned = encodedReturned ? decodeXChatEncodedEvent(encodedReturned) : null;
@@ -449,10 +564,13 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     const quote = this.quoteByMessageId.get(messageId);
     const sender = quote && this.usersCache.get(quote.senderId);
     return {
-      messageId, sequenceId, senderId: quote?.senderId,
-      senderDisplayName: quote?.senderId === this.selfUserId
-        ? this.selfDisplayName || this.selfScreenName || undefined
-        : sender?.name || sender?.screenName || undefined,
+      messageId,
+      sequenceId,
+      senderId: quote?.senderId,
+      senderDisplayName:
+        quote?.senderId === this.selfUserId
+          ? this.selfDisplayName || this.selfScreenName || undefined
+          : sender?.name || sender?.screenName || undefined,
       text: quote?.text.slice(0, MAX_REPLY_QUOTE_CHARS),
     };
   }
@@ -470,7 +588,9 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
   public async fetchProxiedMedia(token: string) {
     const buffer = await readXChatMedia(token);
-    return buffer ? { status: 200, contentType: sniffMediaMimeType(buffer), contentLength: String(buffer.length), buffer } : null;
+    return buffer
+      ? { status: 200, contentType: sniffMediaMimeType(buffer), contentLength: String(buffer.length), buffer }
+      : null;
   }
 
   public async pollOnce(): Promise<void> {
@@ -483,7 +603,12 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
   private async fetchInitialXChatPage(maxLocalSequenceId?: string): Promise<any> {
     const variables: Record<string, any> = {
-      query_settings: { conversation_event_limit: 50, inbox_conversation_event_limit: 10, inbox_conversation_limit: 20, user_event_limit: 100 },
+      query_settings: {
+        conversation_event_limit: 50,
+        inbox_conversation_event_limit: 10,
+        inbox_conversation_limit: 20,
+        user_event_limit: 100,
+      },
       message_pull_version: this.messagePullVersion,
       include_all_group_member_user_objects: true,
       include_participants_results_for_inbox_preview: true,
@@ -491,14 +616,22 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     };
     const url = `${XCHAT_GRAPHQL_BASE}/${QUERY_ID_GET_INITIAL_PAGE}/GetInitialXChatPageQuery?variables=${encodeURIComponent(JSON.stringify(variables))}&features=${encodeURIComponent(JSON.stringify({ android_profile_dark_images_fetch_enabled: false }))}`;
     const data = await this.xchatRequestJson<{ data?: { get_initial_chat_page?: any }; errors?: any[] }>(
-      url, { method: 'GET', signal: this.abortController?.signal }, true,
+      url,
+      { method: 'GET', signal: this.abortController?.signal },
+      true,
     );
-    if (data.errors?.length && !data.data?.get_initial_chat_page) throw new Error(`GetInitialXChatPageQuery failed: ${JSON.stringify(data.errors)}`);
-    if (!data.data?.get_initial_chat_page) throw new Error('GetInitialXChatPageQuery returned empty get_initial_chat_page');
+    if (data.errors?.length && !data.data?.get_initial_chat_page)
+      throw new Error(`GetInitialXChatPageQuery failed: ${JSON.stringify(data.errors)}`);
+    if (!data.data?.get_initial_chat_page)
+      throw new Error('GetInitialXChatPageQuery returned empty get_initial_chat_page');
     return data.data.get_initial_chat_page;
   }
 
-  private async dispatchDecodedEvent(conv: XChatConversationState, ev: DecodedXChatEvent, emitEvents: boolean): Promise<void> {
+  private async dispatchDecodedEvent(
+    conv: XChatConversationState,
+    ev: DecodedXChatEvent,
+    emitEvents: boolean,
+  ): Promise<void> {
     if (ev.sequenceId) this.advanceMaxSequenceId(ev.sequenceId);
     if (ev.conversationToken) conv.conversationToken = ev.conversationToken;
     if (!this.publicKeyVersion && ev.senderId === this.selfUserId && ev.signaturePublicKeyVersion) {
@@ -518,11 +651,21 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
         .filter((ev): ev is string => typeof ev === 'string')
         .map(decodeXChatEncodedEvent)
         .filter((ev): ev is DecodedXChatEvent => ev !== null)
-        .sort((a, b) => a.sequenceId && b.sequenceId && a.sequenceId !== b.sequenceId
-          ? (BigInt(a.sequenceId) < BigInt(b.sequenceId) ? -1 : 1) : a.timestampMs - b.timestampMs);
+        .sort((a, b) =>
+          a.sequenceId && b.sequenceId && a.sequenceId !== b.sequenceId
+            ? BigInt(a.sequenceId) < BigInt(b.sequenceId)
+              ? -1
+              : 1
+            : a.timestampMs - b.timestampMs,
+        );
       for (const ev of events) {
         if (ev.sequenceId) this.advanceMaxSequenceId(ev.sequenceId);
-        if (ev.conversationId) await this.dispatchDecodedEvent(this.getOrCreateConversation(ev.conversationId, ev.conversationId.startsWith('g')), ev, emitEvents);
+        if (ev.conversationId)
+          await this.dispatchDecodedEvent(
+            this.getOrCreateConversation(ev.conversationId, ev.conversationId.startsWith('g')),
+            ev,
+            emitEvents,
+          );
       }
     }
 
@@ -533,12 +676,18 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       const d = item.conversation_detail;
       const convId: string | undefined = d?.conversation_id;
       if (!convId) continue;
-      const conv = this.getOrCreateConversation(convId, d.__typename === 'XChatGroupConversationDetail' || convId.startsWith('g'));
-      if (d.group_metadata?.group_invite_details?.group_name) conv.name = d.group_metadata.group_invite_details.group_name;
+      const conv = this.getOrCreateConversation(
+        convId,
+        d.__typename === 'XChatGroupConversationDetail' || convId.startsWith('g'),
+      );
+      if (d.group_metadata?.group_invite_details?.group_name)
+        conv.name = d.group_metadata.group_invite_details.group_name;
       this.cacheUsersFromResults(d.participants_results);
       this.cacheUsersFromResults(d.group_members_results);
       if (d.group_created_by_user_results) this.cacheUsersFromResults([d.group_created_by_user_results]);
-      const memberIds = [...(d.group_members_results ?? []), ...(d.participants_results ?? [])].map((u: any) => String(u.rest_id)).filter(Boolean);
+      const memberIds = [...(d.group_members_results ?? []), ...(d.participants_results ?? [])]
+        .map((u: any) => String(u.rest_id))
+        .filter(Boolean);
       if (memberIds.length > 0) conv.participantIds = Array.from(new Set(memberIds));
     }
     if (!this.selfUserId) this.inferSelfUserId();
@@ -547,7 +696,10 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       const d = item.conversation_detail;
       const convId: string | undefined = d?.conversation_id;
       if (!convId) continue;
-      const conv = this.getOrCreateConversation(convId, d.__typename === 'XChatGroupConversationDetail' || convId.startsWith('g'));
+      const conv = this.getOrCreateConversation(
+        convId,
+        d.__typename === 'XChatGroupConversationDetail' || convId.startsWith('g'),
+      );
       for (const rawEv of (item.latest_conversation_key_change_events ?? []) as unknown[]) {
         const decoded = typeof rawEv === 'string' ? decodeXChatEncodedEvent(rawEv) : null;
         if (decoded) await this.dispatchDecodedEvent(conv, { ...decoded, messageCreate: undefined }, false);
@@ -572,30 +724,46 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     if (!kc) return;
     const myEntry = kc.participantKeys.find((p) => p.userId === this.selfUserId);
     if (myEntry?.publicKeyVersion && !this.publicKeyVersion) this.publicKeyVersion = myEntry.publicKeyVersion;
-    if (conv.keys.has(kc.keyVersion)) { conv.latestKeyVersion = kc.keyVersion; return; }
+    if (conv.keys.has(kc.keyVersion)) {
+      conv.latestKeyVersion = kc.keyVersion;
+      return;
+    }
     if (!myEntry || !this.identityPrivateKey) return;
     try {
-      const unwrapped = await unwrapConversationKey(Buffer.from(myEntry.encryptedKeyB64, 'base64'), this.identityPrivateKey);
-      if (unwrapped?.length === 32) { conv.keys.set(kc.keyVersion, unwrapped); conv.latestKeyVersion = kc.keyVersion; }
+      const unwrapped = await unwrapConversationKey(
+        Buffer.from(myEntry.encryptedKeyB64, 'base64'),
+        this.identityPrivateKey,
+      );
+      if (unwrapped?.length === 32) {
+        conv.keys.set(kc.keyVersion, unwrapped);
+        conv.latestKeyVersion = kc.keyVersion;
+      }
     } catch (e: any) {
       console.warn('[TwitterGroupClient] Failed to unwrap conversation key:', e?.message ?? e);
     }
   }
 
-  private async handleMessageCreateEvent(conv: XChatConversationState, ev: DecodedXChatEvent, emitEvents: boolean): Promise<void> {
+  private async handleMessageCreateEvent(
+    conv: XChatConversationState,
+    ev: DecodedXChatEvent,
+    emitEvents: boolean,
+  ): Promise<void> {
     this.trackMessageSequence(ev.messageId, ev.sequenceId);
     const dedupeKey = ev.sequenceId || ev.messageId;
     if (!dedupeKey || this.processedEventIds.has(dedupeKey) || this.processedEventIds.has(ev.messageId)) return;
     this.markEventProcessed(dedupeKey);
     if (ev.messageId) this.markEventProcessed(ev.messageId);
-    if (!emitEvents || !this.shouldHandleConversation(conv) || ev.senderId === this.selfUserId || !ev.messageCreate) return;
+    if (!emitEvents || !this.shouldHandleConversation(conv) || ev.senderId === this.selfUserId || !ev.messageCreate)
+      return;
 
     const mc = ev.messageCreate;
     const cKey = conv.keys.get(mc.conversationKeyVersion) ?? this.getLatestConversationKey(conv.conversationId)?.key;
     if (!cKey) {
       if (!this.warnedMissingKeyConversations.has(conv.conversationId)) {
         this.warnedMissingKeyConversations.add(conv.conversationId);
-        console.warn('[TwitterGroupClient] Received encrypted message but no decryption key is configured. Please set twitter.identityPrivateKey (or twitter.conversationKeys) in config.json.');
+        console.warn(
+          '[TwitterGroupClient] Received encrypted message but no decryption key is configured. Please set twitter.identityPrivateKey (or twitter.conversationKeys) in config.json.',
+        );
       }
       return;
     }
@@ -609,12 +777,17 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       usesMessageKey = !declaresMessageKey;
     }
     if (!decrypted) {
-      console.warn(`[TwitterGroupClient] Failed to decrypt incoming message (contents encryption v${mc.contentsEncryptionVersion})`);
+      console.warn(
+        `[TwitterGroupClient] Failed to decrypt incoming message (contents encryption v${mc.contentsEncryptionVersion})`,
+      );
       return;
     }
 
     const edit = decodeEditContents(decrypted);
-    if (edit) { this.handleIncomingEdit(conv, ev, edit); return; }
+    if (edit) {
+      this.handleIncomingEdit(conv, ev, edit);
+      return;
+    }
 
     const reaction = decodeReactionContents(decrypted);
     if (reaction) {
@@ -622,16 +795,22 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       if (!targetMessageId) return;
       const reactor = this.usersCache.get(ev.senderId);
       this.emit('reaction', {
-        clientName: 'twitter', chatId: conv.conversationId, messageId: targetMessageId,
-        reaction: reaction.emoji, isRetracted: reaction.isRemoval || undefined,
-        userId: ev.senderId, userDisplayName: reactor?.name || reactor?.screenName || ev.senderId,
+        clientName: 'twitter',
+        chatId: conv.conversationId,
+        messageId: targetMessageId,
+        reaction: reaction.emoji,
+        isRetracted: reaction.isRemoval || undefined,
+        userId: ev.senderId,
+        userDisplayName: reactor?.name || reactor?.screenName || ev.senderId,
       } satisfies GenericMessageReaction);
       return;
     }
 
-    const { text, forwardedText, links, mediaAttachments, replyMessageId, replySequenceId, replySenderId } = decodePlaintextMessageContents(decrypted);
+    const { text, forwardedText, links, mediaAttachments, replyMessageId, replySequenceId, replySenderId } =
+      decodePlaintextMessageContents(decrypted);
     let trimmedText = [forwardedText?.trim(), text.trim()].filter(Boolean).join('\n\n');
-    for (const link of links) if (!trimmedText.includes(link)) trimmedText = trimmedText ? `${trimmedText}\n${link}` : link;
+    for (const link of links)
+      if (!trimmedText.includes(link)) trimmedText = trimmedText ? `${trimmedText}\n${link}` : link;
 
     const mediaList: GenericMedia[] = [];
     const notes: string[] = [];
@@ -642,7 +821,15 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
         continue;
       }
       try {
-        mediaList.push(await this.fetchIncomingMedia(conv.conversationId, ev.messageId, attachment, cKey, usesMessageKey ? messageKey : undefined));
+        mediaList.push(
+          await this.fetchIncomingMedia(
+            conv.conversationId,
+            ev.messageId,
+            attachment,
+            cKey,
+            usesMessageKey ? messageKey : undefined,
+          ),
+        );
       } catch (e: any) {
         console.warn('[TwitterGroupClient] Failed to fetch incoming media:', e?.message ?? e);
         notes.push('[图片获取失败]');
@@ -651,15 +838,22 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     if (!trimmedText && mediaList.length === 0 && notes.length === 0) return;
 
     const baseMessage: GenericMessage = {
-      clientName: 'twitter', text: trimmedText, ...this.buildSenderFields(ev.senderId),
-      chatId: conv.conversationId, messageId: ev.messageId, unixDate: Math.floor(ev.timestampMs / 1000), platformMessage: ev,
+      clientName: 'twitter',
+      text: trimmedText,
+      ...this.buildSenderFields(ev.senderId),
+      chatId: conv.conversationId,
+      messageId: ev.messageId,
+      unixDate: Math.floor(ev.timestampMs / 1000),
+      platformMessage: ev,
     };
-    const messageIdReplied = replyMessageId || (replySequenceId ? this.messageIdBySequenceId.get(replySequenceId) : undefined);
+    const messageIdReplied =
+      replyMessageId || (replySequenceId ? this.messageIdBySequenceId.get(replySequenceId) : undefined);
     if (messageIdReplied) {
       const repliedSenderId = replySenderId || this.quoteByMessageId.get(messageIdReplied)?.senderId;
       const repliedUser = repliedSenderId ? this.usersCache.get(repliedSenderId) : undefined;
       Object.assign(baseMessage, {
-        messageIdReplied, userIdReplied: repliedSenderId,
+        messageIdReplied,
+        userIdReplied: repliedSenderId,
         userNameReplied: repliedUser?.name || repliedUser?.screenName || undefined,
         userLinkReplied: repliedUser?.screenName ? `https://x.com/${repliedUser.screenName}` : undefined,
       });
@@ -668,10 +862,20 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 
     const [firstMedia, ...moreMedia] = mediaList;
     const firstMessage: GenericMessage = { ...baseMessage, media: firstMedia };
-    const firstPrefix = [forwardedText ? '[转发]' : '', ...notes, firstMedia ? (firstMedia.type === 'photo' ? '[图片]' : '[文件]') : ''].filter(Boolean).join(' ');
+    const firstPrefix = [
+      forwardedText ? '[转发]' : '',
+      ...notes,
+      firstMedia ? (firstMedia.type === 'photo' ? '[图片]' : '[文件]') : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
     if (firstPrefix) prependMessageBridgingPrefix(firstMessage, `${firstPrefix} `);
     this.emit('message', firstMessage);
-    setCapped(this.editContextByMessageId, ev.messageId, { senderId: ev.senderId, bridgingPrefix: firstPrefix ? `${firstPrefix} ` : undefined, media: firstMedia });
+    setCapped(this.editContextByMessageId, ev.messageId, {
+      senderId: ev.senderId,
+      bridgingPrefix: firstPrefix ? `${firstPrefix} ` : undefined,
+      media: firstMedia,
+    });
 
     moreMedia.forEach((media, index) => {
       const followUp: GenericMessage = { ...baseMessage, text: '', messageId: `${ev.messageId}#${index + 1}`, media };
@@ -681,21 +885,30 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   }
 
   private async fetchIncomingMedia(
-    conversationId: string, messageId: string, attachment: XChatMediaAttachment, cKey: Buffer, messageKey: Buffer | undefined,
+    conversationId: string,
+    messageId: string,
+    attachment: XChatMediaAttachment,
+    cKey: Buffer,
+    messageKey: Buffer | undefined,
   ): Promise<GenericMedia> {
     const maxBytes = this.getConfig().maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
     if (attachment.filesizeBytes !== undefined && attachment.filesizeBytes > maxBytes) {
       throw new Error(`attachment is ${attachment.filesizeBytes} bytes, over the ${maxBytes} byte limit`);
     }
     const encrypted = await this.downloadXChatMedia(conversationId, attachment.mediaHashKey, maxBytes);
-    const candidateKeys = messageKey ? [deriveAttachmentKey(messageKey, resolveAttachmentId(attachment, messageId)), cKey] : [cKey];
+    const candidateKeys = messageKey
+      ? [deriveAttachmentKey(messageKey, resolveAttachmentId(attachment, messageId)), cKey]
+      : [cKey];
     let plaintext: Buffer | null = null;
     for (const key of candidateKeys) {
       plaintext = await decryptSecretStream(encrypted, key);
       if (plaintext) break;
     }
     if (!plaintext) throw new Error('media decryption failed');
-    if (attachment.plaintextSha256 && !crypto.createHash('sha256').update(plaintext).digest().equals(attachment.plaintextSha256)) {
+    if (
+      attachment.plaintextSha256 &&
+      !crypto.createHash('sha256').update(plaintext).digest().equals(attachment.plaintextSha256)
+    ) {
       throw new Error('decrypted media does not match the plaintext_sha256 of the message');
     }
     const mimeType = sniffMediaMimeType(plaintext, attachment.filename);
@@ -704,13 +917,19 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     return {
       type: mimeType.startsWith('image/') ? 'photo' : 'file',
       url: `${getServerRoot()}/xmedia/${token}${ext ? `.${ext}` : ''}`,
-      mimeType, size: plaintext.length, width: attachment.width, height: attachment.height,
+      mimeType,
+      size: plaintext.length,
+      width: attachment.width,
+      height: attachment.height,
     };
   }
 
   private pickOutgoingImages(message: MessageToSend): OutgoingImageCandidate[] {
     const { media } = message;
-    if (!media) return message.bridgedMessage?.stickerPreview ? [{ source: message.bridgedMessage.stickerPreview, isOriginal: false }] : [];
+    if (!media)
+      return message.bridgedMessage?.stickerPreview
+        ? [{ source: message.bridgedMessage.stickerPreview, isOriginal: false }]
+        : [];
     if (media.type === 'photo') return [{ source: media, isOriginal: true }];
     if (media.type === 'sticker') {
       const isVideo = media.mimeType.startsWith('video/');
@@ -740,11 +959,15 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   }
 
   private async uploadOutgoingImage(
-    candidate: OutgoingImageCandidate, conversationId: string, messageId: string, messageKey: Buffer,
+    candidate: OutgoingImageCandidate,
+    conversationId: string,
+    messageId: string,
+    messageKey: Buffer,
   ): Promise<XChatOutgoingMediaAttachment> {
     const media = candidate.source;
     const maxBytes = this.getConfig().maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
-    if (media.size !== undefined && media.size > maxBytes) throw new Error(`image is ${media.size} bytes, over the ${maxBytes} byte limit`);
+    if (media.size !== undefined && media.size > maxBytes)
+      throw new Error(`image is ${media.size} bytes, over the ${maxBytes} byte limit`);
 
     let plaintext = await this.loadOutgoingMedia(media, maxBytes);
     if (candidate.gifProfiles && sniffMediaMimeType(plaintext) !== 'image/gif') {
@@ -758,9 +981,12 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     const encrypted = await encryptSecretStream(plaintext, deriveAttachmentKey(messageKey, messageId));
     const mediaHashKey = await this.uploadXChatMedia(conversationId, messageId, encrypted);
     return {
-      mediaHashKey, attachmentId: messageId,
+      mediaHashKey,
+      attachmentId: messageId,
       mediaType: mimeType === 'image/gif' ? XCHAT_MEDIA_TYPE_GIF : XCHAT_MEDIA_TYPE_IMAGE,
-      width: size.width, height: size.height, filesizeBytes: encrypted.length,
+      width: size.width,
+      height: size.height,
+      filesizeBytes: encrypted.length,
       filename: `image.${mime.extension(mimeType) || 'bin'}`,
       plaintextSha256: crypto.createHash('sha256').update(plaintext).digest(),
     };
@@ -772,10 +998,14 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       data = await media.fetchData();
     } else {
       const res = await this.fetchImpl(media.url, { method: 'GET', signal: this.abortController?.signal });
-      if (!res.ok) { await res.body?.cancel().catch(() => {}); throw new Error(`could not read the image (HTTP ${res.status})`); }
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`could not read the image (HTTP ${res.status})`);
+      }
       data = Buffer.from(await res.arrayBuffer());
     }
-    if (data.length === 0 || data.length > maxBytes) throw new Error(`image is ${data.length} bytes, outside the 1..${maxBytes} byte range`);
+    if (data.length === 0 || data.length > maxBytes)
+      throw new Error(`image is ${data.length} bytes, outside the 1..${maxBytes} byte range`);
     return data;
   }
 
@@ -784,8 +1014,13 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       const res = await this.xchatRequestJson<{ data?: T; errors?: Array<{ message?: string }> }>(
         `${XCHAT_GRAPHQL_BASE}/${queryId}/${operationName}`,
         {
-          method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ operationName, variables, extensions: { persistedQuery: { version: 1, sha256Hash: queryId } } }),
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            operationName,
+            variables,
+            extensions: { persistedQuery: { version: 1, sha256Hash: queryId } },
+          }),
           signal: this.abortController?.signal,
         },
       );
@@ -793,19 +1028,32 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       return res.data;
     };
 
-    const init = (await mutate<{ xchat_initialize_media_upload?: { resume_upload_url?: string; media_hash_key?: string; resume_id?: string; upload_error?: string } }>(
-      QUERY_ID_INITIALIZE_MEDIA_UPLOAD, 'InitializeXChatMediaUploadMutation',
-      { conversation_id: conversationId, message_id: messageId, total_bytes: String(encrypted.length) },
-    ))?.xchat_initialize_media_upload;
+    const init = (
+      await mutate<{
+        xchat_initialize_media_upload?: {
+          resume_upload_url?: string;
+          media_hash_key?: string;
+          resume_id?: string;
+          upload_error?: string;
+        };
+      }>(QUERY_ID_INITIALIZE_MEDIA_UPLOAD, 'InitializeXChatMediaUploadMutation', {
+        conversation_id: conversationId,
+        message_id: messageId,
+        total_bytes: String(encrypted.length),
+      })
+    )?.xchat_initialize_media_upload;
     if (init?.upload_error) throw new Error(`upload refused: ${init.upload_error}`);
-    if (!init?.resume_upload_url?.startsWith('/') || !init.media_hash_key || !init.resume_id) throw new Error('upload initialization returned no upload target');
+    if (!init?.resume_upload_url?.startsWith('/') || !init.media_hash_key || !init.resume_id)
+      throw new Error('upload initialization returned no upload target');
 
     let numParts = 0;
     for (let offset = 0; offset < encrypted.length; offset += XCHAT_MEDIA_UPLOAD_PART_BYTES) {
       const res = await this.fetchImpl(`${XCHAT_MEDIA_TON_BASE}${init.resume_upload_url}&partNumber=${numParts}`, {
-        method: 'POST', headers: { ...this.buildTonHeaders(), 'content-type': 'application/octet-stream' },
+        method: 'POST',
+        headers: { ...this.buildTonHeaders(), 'content-type': 'application/octet-stream' },
         body: encrypted.subarray(offset, offset + XCHAT_MEDIA_UPLOAD_PART_BYTES),
-        dispatcher: this.dispatcher, signal: this.abortController?.signal,
+        dispatcher: this.dispatcher,
+        signal: this.abortController?.signal,
       });
       await res.body?.cancel().catch(() => {});
       if (res.status > 204) throw new Error(`upload of part ${numParts} failed (HTTP ${res.status})`);
@@ -813,10 +1061,19 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     }
 
     const fin = await mutate<{ xchat_finalize_media_upload?: { upload_error?: string } }>(
-      QUERY_ID_FINALIZE_MEDIA_UPLOAD, 'FinalizeXChatMediaUploadMutation',
-      { conversation_id: conversationId, message_id: messageId, media_hash_key: init.media_hash_key, resume_id: init.resume_id, num_parts: String(numParts), ttl_msec: null },
+      QUERY_ID_FINALIZE_MEDIA_UPLOAD,
+      'FinalizeXChatMediaUploadMutation',
+      {
+        conversation_id: conversationId,
+        message_id: messageId,
+        media_hash_key: init.media_hash_key,
+        resume_id: init.resume_id,
+        num_parts: String(numParts),
+        ttl_msec: null,
+      },
     );
-    if (fin?.xchat_finalize_media_upload?.upload_error) throw new Error(`upload not finalized: ${fin.xchat_finalize_media_upload.upload_error}`);
+    if (fin?.xchat_finalize_media_upload?.upload_error)
+      throw new Error(`upload not finalized: ${fin.xchat_finalize_media_upload.upload_error}`);
     return init.media_hash_key;
   }
 
@@ -835,14 +1092,24 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   private async downloadXChatMedia(conversationId: string, mediaHashKey: string, maxBytes: number): Promise<Buffer> {
     const esc = (s: string) => encodeURIComponent(s).replace(/%3A/gi, ':');
     const res = await this.fetchImpl(`${XCHAT_MEDIA_DOWNLOAD_BASE}/${esc(conversationId)}/${esc(mediaHashKey)}`, {
-      method: 'GET', headers: this.buildTonHeaders(), dispatcher: this.dispatcher, signal: this.abortController?.signal,
+      method: 'GET',
+      headers: this.buildTonHeaders(),
+      dispatcher: this.dispatcher,
+      signal: this.abortController?.signal,
     });
-    if (!res.ok) { await res.body?.cancel().catch(() => {}); throw new Error(`media download failed (HTTP ${res.status})`); }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`media download failed (HTTP ${res.status})`);
+    }
     const maxEncryptedBytes = Math.ceil(maxBytes * 1.02) + 64;
     const declared = Number(res.headers.get('content-length') ?? 0);
-    if (declared > maxEncryptedBytes) { await res.body?.cancel().catch(() => {}); throw new Error(`media is ${declared} bytes, over the ${maxBytes} byte limit`); }
+    if (declared > maxEncryptedBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`media is ${declared} bytes, over the ${maxBytes} byte limit`);
+    }
     const encrypted = Buffer.from(await res.arrayBuffer());
-    if (encrypted.length > maxEncryptedBytes) throw new Error(`media is ${encrypted.length} bytes, over the ${maxBytes} byte limit`);
+    if (encrypted.length > maxEncryptedBytes)
+      throw new Error(`media is ${encrypted.length} bytes, over the ${maxBytes} byte limit`);
     return encrypted;
   }
 
@@ -850,7 +1117,8 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     const ttlHours = this.getConfig().mediaCacheTtlHours ?? DEFAULT_MEDIA_CACHE_TTL_HOURS;
     try {
       const removed = await pruneXChatMediaCache(ttlHours * 60 * 60 * 1000);
-      if (removed > 0) console.log(`[TwitterGroupClient] Pruned ${removed} cached media file(s) older than ${ttlHours}h`);
+      if (removed > 0)
+        console.log(`[TwitterGroupClient] Pruned ${removed} cached media file(s) older than ${ttlHours}h`);
     } catch (e: any) {
       console.warn('[TwitterGroupClient] Failed to prune media cache:', e?.message ?? e);
     }
@@ -884,7 +1152,9 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       const avatar = item?.result?.avatar?.image_url as string | undefined;
       const prev = this.usersCache.get(userId);
       this.usersCache.set(userId, {
-        userId, screenName: core?.screen_name ?? prev?.screenName, name: core?.name ?? prev?.name,
+        userId,
+        screenName: core?.screen_name ?? prev?.screenName,
+        name: core?.name ?? prev?.name,
         avatarUrl: avatar ? avatar.replace(/_normal(\.\w+)$/, '_400x400$1') : prev?.avatarUrl,
       });
     }
@@ -895,7 +1165,9 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     if (target) {
       for (const u of this.usersCache.values()) {
         if (u.screenName?.toLowerCase() === target) {
-          this.selfUserId = u.userId; this.selfScreenName = u.screenName; this.selfDisplayName = u.name || u.screenName;
+          this.selfUserId = u.userId;
+          this.selfScreenName = u.screenName;
+          this.selfDisplayName = u.name || u.screenName;
           return;
         }
       }
@@ -911,7 +1183,10 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       const [id] = candidates;
       const u = this.usersCache.get(id);
       this.selfUserId = id;
-      if (u) { this.selfScreenName = u.screenName ?? this.selfScreenName; this.selfDisplayName = u.name ?? u.screenName ?? this.selfDisplayName; }
+      if (u) {
+        this.selfScreenName = u.screenName ?? this.selfScreenName;
+        this.selfDisplayName = u.name ?? u.screenName ?? this.selfDisplayName;
+      }
     }
   }
 
@@ -934,9 +1209,10 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       } catch (e: any) {
         if (!this.running || e?.name === 'AbortError') return;
         this.consecutiveErrors += 1;
-        nextDelay = typeof e?.retryAfterMs === 'number' && e.retryAfterMs > 0
-          ? Math.min(e.retryAfterMs, MAX_RATE_LIMIT_WAIT_MS)
-          : Math.min(base * Math.pow(2, Math.min(this.consecutiveErrors, 5)), MAX_BACKOFF_MS);
+        nextDelay =
+          typeof e?.retryAfterMs === 'number' && e.retryAfterMs > 0
+            ? Math.min(e.retryAfterMs, MAX_RATE_LIMIT_WAIT_MS)
+            : Math.min(base * Math.pow(2, Math.min(this.consecutiveErrors, 5)), MAX_BACKOFF_MS);
         console.warn(`[TwitterGroupClient] Poll error (retry in ${nextDelay}ms):`, e?.message ?? e);
       }
       this.scheduleNextPoll(nextDelay);
@@ -950,7 +1226,9 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     const usable = this.rateLimitRemaining - 10;
     if (usable <= 0) {
       const waitMs = Math.min(timeUntilReset + 1000, MAX_RATE_LIMIT_WAIT_MS);
-      console.warn(`[TwitterGroupClient] Poll rate-limit buffer reached (remaining=${this.rateLimitRemaining}), pausing ${waitMs}ms until reset`);
+      console.warn(
+        `[TwitterGroupClient] Poll rate-limit buffer reached (remaining=${this.rateLimitRemaining}), pausing ${waitMs}ms until reset`,
+      );
       return waitMs;
     }
     return Math.max(baseInterval, Math.min(Math.ceil(timeUntilReset / usable) + 250, 60000));
@@ -969,9 +1247,12 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       },
       dispatcher: this.dispatcher,
     });
-    const setCookies: string[] = typeof (res.headers as any).getSetCookie === 'function'
-      ? (res.headers as any).getSetCookie()
-      : res.headers.get('set-cookie') ? [res.headers.get('set-cookie')!] : [];
+    const setCookies: string[] =
+      typeof (res.headers as any).getSetCookie === 'function'
+        ? (res.headers as any).getSetCookie()
+        : res.headers.get('set-cookie')
+          ? [res.headers.get('set-cookie')!]
+          : [];
     for (const c of setCookies) {
       const m = /(?:^|;\s*)ct0=([^;]+)/.exec(c);
       if (m?.[1] && m[1] !== this.ct0) this.ct0 = m[1];
@@ -990,7 +1271,11 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       err.retryAfterMs = rst ? Math.max(5000, Number(rst) * 1000 - Date.now() + 1500) : 60000;
       throw err;
     }
-    if (!res.ok) { const err: any = new Error(`XChat API request failed (HTTP ${res.status}) on ${label}`); err.status = res.status; throw err; }
+    if (!res.ok) {
+      const err: any = new Error(`XChat API request failed (HTTP ${res.status}) on ${label}`);
+      err.status = res.status;
+      throw err;
+    }
     return (await res.json()) as T;
   }
 
@@ -1004,8 +1289,8 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
 }
 
 const TWITTER_CLIENT_SINGLETON_KEY = Symbol.for('tietie-bot.twitterClient');
-const defaultTwitterClient: TwitterGroupClient =
-  ((globalThis as Record<symbol, TwitterGroupClient | undefined>)[TWITTER_CLIENT_SINGLETON_KEY] ??=
-    new TwitterGroupClient());
+const defaultTwitterClient: TwitterGroupClient = ((globalThis as Record<symbol, TwitterGroupClient | undefined>)[
+  TWITTER_CLIENT_SINGLETON_KEY
+] ??= new TwitterGroupClient());
 
 export default defaultTwitterClient;

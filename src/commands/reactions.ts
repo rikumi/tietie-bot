@@ -11,6 +11,8 @@ export const handleSlashCommand = async (message: GenericMessage | undefined) =>
   if (!allReactions.length) {
     return '该消息暂无回应';
   }
-  const descriptions = allReactions.map((r) => `[${r.clientName}] ${r.userDisplayName ?? r.userId} 回应了 ${r.reaction} ${r.customReactionUrl ?? ''}`.trim());
+  const descriptions = allReactions.map((r) =>
+    `[${r.clientName}] ${r.userDisplayName ?? r.userId} 回应了 ${r.reaction} ${r.customReactionUrl ?? ''}`.trim(),
+  );
   return `该消息的所有回应：\n\n${descriptions.join('\n')}`.trim();
 };

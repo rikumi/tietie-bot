@@ -8,7 +8,10 @@ export const handleSlashCommand = async (message: GenericMessage | undefined) =>
   const text = message.messageReplied.text ?? '';
   try {
     await defaultClientSet.sendBotMessage({
-      clientName: message.clientName, chatId: message.chatId, messageIdReplied: message.messageId, text,
+      clientName: message.clientName,
+      chatId: message.chatId,
+      messageIdReplied: message.messageId,
+      text,
       entities: [{ type: 'expandable_blockquote' as any, offset: 0, length: Buffer.from(text, 'utf16le').length / 2 }],
     });
   } catch (e: any) {

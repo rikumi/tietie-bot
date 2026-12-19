@@ -12,7 +12,10 @@ export const createShortUrl = async (url: string) => {
   for (let i = 0; ; i++) {
     id = crypto.createHash('sha256').update(`${url}|${i}`).digest('hex').substring(0, 8).toLowerCase();
     const exists = await getOriginalUrl(id);
-    if (!exists) { await db.run(`INSERT INTO short_url (id, url) VALUES (?, ?)`, [id, url]); break; }
+    if (!exists) {
+      await db.run(`INSERT INTO short_url (id, url) VALUES (?, ?)`, [id, url]);
+      break;
+    }
     if (exists === url) break;
   }
   return `${getServerRoot()}/s/${id}`;

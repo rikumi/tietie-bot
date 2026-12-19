@@ -1,6 +1,11 @@
 import { setTietieEnabled, isTietieEnabled } from '../database/tietie';
 import { isAutodelEnabled } from 'src/database/autodel';
-import { applyMessageBridgingPrefix, GenericMessage, GenericMessageEntity, prependMessageBridgingPrefix } from 'src/clients/base';
+import {
+  applyMessageBridgingPrefix,
+  GenericMessage,
+  GenericMessageEntity,
+  prependMessageBridgingPrefix,
+} from 'src/clients/base';
 import defaultClientSet from 'src/clients';
 import telegram from 'src/clients/telegram';
 import config from '../config';
@@ -22,15 +27,25 @@ export const handleMessage = async (message: GenericMessage) => {
 
   const replied = message.messageReplied;
   const first = replied?.entities?.[0];
-  const repliedMention = replied && replied.userHandle === (config as any)[message.clientName]?.username
-    && first?.offset === 0 && first.url && !first.url.startsWith('https://httpbin.org/') && !replied?.text?.startsWith(first.url)
-    ? first : undefined;
+  const repliedMention =
+    replied &&
+    replied.userHandle === (config as any)[message.clientName]?.username &&
+    first?.offset === 0 &&
+    first.url &&
+    !first.url.startsWith('https://httpbin.org/') &&
+    !replied?.text?.startsWith(first.url)
+      ? first
+      : undefined;
 
   const senderLink = message.userLink;
-  const receiverLink = repliedMention ? repliedMention.url! : message.userLinkReplied ?? message.userLink!;
+  const receiverLink = repliedMention ? repliedMention.url! : (message.userLinkReplied ?? message.userLink!);
   const senderName = message.userDisplayName ?? '?';
-  const receiverName = receiverLink === senderLink ? '自己'
-    : repliedMention ? replied!.text.slice(0, repliedMention.length) : message.userNameReplied ?? '自己';
+  const receiverName =
+    receiverLink === senderLink
+      ? '自己'
+      : repliedMention
+        ? replied!.text.slice(0, repliedMention.length)
+        : (message.userNameReplied ?? '自己');
 
   const [action, ...rest] = message.text.slice(1).split(/\s+/);
   const suffix = rest.join(' ').trim();
@@ -47,8 +62,10 @@ export const handleMessage = async (message: GenericMessage) => {
     telegram.bot.telegram.deleteMessage(message.chatId, Number(message.messageId)).catch(() => {});
   }
   defaultClientSet.sendBotMessage({
-    clientName: message.clientName, chatId: message.chatId,
+    clientName: message.clientName,
+    chatId: message.chatId,
     messageIdReplied: shouldAutodel ? undefined : message.messageId,
-    ...result, platformMessageExtra: { disable_web_page_preview: true },
+    ...result,
+    platformMessageExtra: { disable_web_page_preview: true },
   });
 };

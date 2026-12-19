@@ -6,12 +6,25 @@ import { fetch, Agent } from 'undici';
 import { load as $ } from 'cheerio';
 import { MatrixClient, SimpleFsStorageProvider, AutojoinRoomsMixin, IWhoAmI } from 'matrix-bot-sdk';
 import config, { getServerRoot } from '../config';
-import { applyMessageBridgingPrefix, GenericClient, GenericMedia, GenericMessage, GenericMessageEntity, GenericMessageReaction, MessageToEdit, MessageToSend, prependMessageBridgingPrefix, renderEntities } from './base';
+import {
+  applyMessageBridgingPrefix,
+  GenericClient,
+  GenericMedia,
+  GenericMessage,
+  GenericMessageEntity,
+  GenericMessageReaction,
+  MessageToEdit,
+  MessageToSend,
+  prependMessageBridgingPrefix,
+  renderEntities,
+} from './base';
 
-const escapeHTML = (str: string) => str.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' }[c]!));
+const escapeHTML = (str: string) =>
+  str.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' })[c]!);
 const mxcLogFile = path.resolve(__dirname, '../../matrix-log.txt');
 if (fs.existsSync(mxcLogFile)) fs.rmSync(mxcLogFile, { recursive: true, force: true });
-const mxcLog = (text: string) => fs.appendFileSync(mxcLogFile, `[${new Date().toISOString().replace(/T/, ' ').trim()}] ${text}\n`);
+const mxcLog = (text: string) =>
+  fs.appendFileSync(mxcLogFile, `[${new Date().toISOString().replace(/T/, ' ').trim()}] ${text}\n`);
 
 export const mxcToUrl = (mxcUri: string) => `${getServerRoot()}/mxc/${mxcUri.replace(/^mxc:\/\//, '')}`;
 
@@ -37,11 +50,18 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
     });
     AutojoinRoomsMixin.setupOnClient(this.bot);
     this.fetchBotInfo();
-    process.on('SIGINT', async () => { await this.pendingMediaUpload; process.exit(0); });
+    process.on('SIGINT', async () => {
+      await this.pendingMediaUpload;
+      process.exit(0);
+    });
   }
 
-  public async start(): Promise<void> { this.bot?.start(); }
-  public async stop(): Promise<void> { this.bot?.stop(); }
+  public async start(): Promise<void> {
+    this.bot?.start();
+  }
+  public async stop(): Promise<void> {
+    this.bot?.stop();
+  }
 
   private applyPrefix(message: MessageToSend) {
     if (message.bridgedMessage?.userDisplayName) {
@@ -52,7 +72,8 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
 
   private async buildMediaPayload(media: GenericMedia, body: string) {
     const { type, mimeType, width, height, size, url, thumbnail } = media;
-    const matrixType = type === 'sticker' && !mimeType.startsWith('image/') ? 'video' : type === 'photo' ? 'image' : type;
+    const matrixType =
+      type === 'sticker' && !mimeType.startsWith('image/') ? 'video' : type === 'photo' ? 'image' : type;
     return {
       matrixType,
       content: {
@@ -60,9 +81,17 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
         msgtype: 'm.' + matrixType,
         url: await this.getMxcUriAndBeginUpload(url!),
         info: {
-          w: width, h: height, mimetype: mimeType!, size: size!,
+          w: width,
+          h: height,
+          mimetype: mimeType!,
+          size: size!,
           thumbnail_url: thumbnail && (await this.getMxcUriAndBeginUpload(thumbnail.url)),
-          thumbnail_info: thumbnail && { w: thumbnail.width, h: thumbnail.height, mimetype: thumbnail.mimeType, size: thumbnail.size },
+          thumbnail_info: thumbnail && {
+            w: thumbnail.width,
+            h: thumbnail.height,
+            mimetype: thumbnail.mimeType,
+            size: thumbnail.size,
+          },
         },
       },
     };
@@ -73,22 +102,35 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
     let mediaMessageId: string | undefined;
     if (message.media) {
       const { matrixType, content } = await this.buildMediaPayload(message.media, '');
-      mediaMessageId = await this.bot.sendEvent(message.chatId, matrixType === 'sticker' ? 'm.sticker' : 'm.room.message', {
-        ...content, 'mx.rkm.tietie-bot.message': message,
-      });
+      mediaMessageId = await this.bot.sendEvent(
+        message.chatId,
+        matrixType === 'sticker' ? 'm.sticker' : 'm.room.message',
+        {
+          ...content,
+          'mx.rkm.tietie-bot.message': message,
+        },
+      );
     }
     const messageId = await this.bot.sendEvent(message.chatId, 'm.room.message', {
       body: message.text,
       format: message.entities ? 'org.matrix.custom.html' : undefined,
       formatted_body: message.entities ? this.renderEntitiesToHTML(message.entities, message.text) : message.text,
       msgtype: 'm.text',
-      'm.relates_to': message.messageIdReplied ? { 'm.in_reply_to': { event_id: message.messageIdReplied } } : undefined,
+      'm.relates_to': message.messageIdReplied
+        ? { 'm.in_reply_to': { event_id: message.messageIdReplied } }
+        : undefined,
       'mx.rkm.tietie-bot.message': message,
     });
     return {
-      ...message, clientName: 'matrix', messageId, mediaMessageId,
-      userId: this.botInfo!.user_id, userHandle: this.botInfo!.user_id, userDisplayName: this.botInfo!.user_id,
-      platformMessage: { id: messageId, content: message.text }, unixDate: Math.floor(Date.now() / 1000),
+      ...message,
+      clientName: 'matrix',
+      messageId,
+      mediaMessageId,
+      userId: this.botInfo!.user_id,
+      userHandle: this.botInfo!.user_id,
+      userDisplayName: this.botInfo!.user_id,
+      platformMessage: { id: messageId, content: message.text },
+      unixDate: Math.floor(Date.now() / 1000),
     };
   }
 
@@ -97,13 +139,16 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
     if (message.media && message.mediaMessageId) {
       const { content } = await this.buildMediaPayload(message.media, '[已编辑媒体]');
       await this.bot.sendEvent(message.chatId, 'm.room.message', {
-        body: '[已编辑媒体]', msgtype: content.msgtype, 'mx.rkm.tietie-bot.message': message,
+        body: '[已编辑媒体]',
+        msgtype: content.msgtype,
+        'mx.rkm.tietie-bot.message': message,
         'm.new_content': content,
         'm.relates_to': { rel_type: 'm.replace', event_id: message.mediaMessageId },
       });
     }
     await this.bot.sendEvent(message.chatId, 'm.room.message', {
-      body: `* ${message.text}`, msgtype: 'm.text',
+      body: `* ${message.text}`,
+      msgtype: 'm.text',
       'm.new_content': {
         body: message.text,
         format: message.entities ? 'org.matrix.custom.html' : undefined,
@@ -134,11 +179,16 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
   private async transformMessage(message: any, roomId: string): Promise<GenericMessage> {
     const attType = message.content.info?.mimetype?.split('/')[0];
     const edited = message.content['m.new_content'];
-    const getBody = (m: any) => (m.formatted_body ? $(m.formatted_body.split(/<\/\s*mx-reply\s*>/i).pop()).text() : m.body);
-    const media = attType ? {
-      type: ({ image: 'photo', video: 'video' } as any)[attType] || 'file',
-      url: mxcToUrl(message.content.url), mimeType: message.content.info?.mimetype, size: message.content.info?.size,
-    } : undefined;
+    const getBody = (m: any) =>
+      m.formatted_body ? $(m.formatted_body.split(/<\/\s*mx-reply\s*>/i).pop()).text() : m.body;
+    const media = attType
+      ? {
+          type: ({ image: 'photo', video: 'video' } as any)[attType] || 'file',
+          url: mxcToUrl(message.content.url),
+          mimeType: message.content.info?.mimetype,
+          size: message.content.info?.size,
+        }
+      : undefined;
     const repliedId = message.content['m.relates_to']?.['m.in_reply_to']?.event_id;
     const repliedMsg = repliedId && (await this.bot.getEvent(roomId, repliedId).catch(console.error));
     const [senderUser, repliedUser] = await Promise.all([
@@ -147,15 +197,22 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
     ]);
     const handle = message.sender.match(/\w+/)[0];
     const result: GenericMessage = {
-      clientName: 'matrix', text: getBody(edited ?? message.content),
-      userId: message.sender, userHandle: handle, userDisplayName: senderUser?.displayname ?? handle,
+      clientName: 'matrix',
+      text: getBody(edited ?? message.content),
+      userId: message.sender,
+      userHandle: handle,
+      userDisplayName: senderUser?.displayname ?? handle,
       userLink: `https://matrix.to/#/${message.sender}`,
       userAvatarUrl: senderUser?.avatar_url ? mxcToUrl(senderUser.avatar_url) : undefined,
-      chatId: roomId, messageId: edited ? message.content['m.relates_to'].event_id : message.event_id,
-      media, messageIdReplied: repliedId,
+      chatId: roomId,
+      messageId: edited ? message.content['m.relates_to'].event_id : message.event_id,
+      media,
+      messageIdReplied: repliedId,
       messageReplied: repliedMsg ? await this.transformMessage(repliedMsg, roomId) : undefined,
-      userIdReplied: repliedMsg?.sender, userNameReplied: repliedId && repliedUser?.displayname,
-      platformMessage: message, unixDate: Math.floor(message.origin_server_ts / 1000),
+      userIdReplied: repliedMsg?.sender,
+      userNameReplied: repliedId && repliedUser?.displayname,
+      platformMessage: message,
+      unixDate: Math.floor(message.origin_server_ts / 1000),
     };
     if (result.media?.url) {
       try {
@@ -163,7 +220,11 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
         console.warn('MatrixUserBotClient HEAD media finished:', res.status);
       } catch (e) {
         console.warn('MatrixUserBotClient HEAD media error, falling back to text link:', e);
-        return { ...result, media: undefined, text: `${result.text} \n\n[损坏或异步的媒体文件] ${result.media.url}`.trim() };
+        return {
+          ...result,
+          media: undefined,
+          text: `${result.text} \n\n[损坏或异步的媒体文件] ${result.media.url}`.trim(),
+        };
       }
     }
     return result;
@@ -180,8 +241,11 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
     if (message.sender === this.botInfo?.user_id) return;
     const sender = await this.bot.getUserProfile(message.sender).catch(console.error);
     const reaction: GenericMessageReaction = {
-      clientName: 'matrix', chatId: roomId, messageId: message.content['m.relates_to'].event_id,
-      userId: message.sender, userDisplayName: sender?.displayname ?? message.sender.match(/\w+/)[0],
+      clientName: 'matrix',
+      chatId: roomId,
+      messageId: message.content['m.relates_to'].event_id,
+      userId: message.sender,
+      userDisplayName: sender?.displayname ?? message.sender.match(/\w+/)[0],
       reaction: message.content['m.relates_to'].key,
     };
     this.recentReceivedReactions.set(message.event_id, reaction);
@@ -194,9 +258,13 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
     if (!reaction) return;
     const sender = await this.bot.getUserProfile(message.sender).catch(console.error);
     this.emit('reaction', {
-      clientName: 'matrix', chatId: roomId, messageId: reaction.messageId,
-      userId: message.sender, userDisplayName: sender?.displayname ?? message.sender.match(/\w+/)[0],
-      reaction: reaction.reaction, isRetracted: true,
+      clientName: 'matrix',
+      chatId: roomId,
+      messageId: reaction.messageId,
+      userId: message.sender,
+      userDisplayName: sender?.displayname ?? message.sender.match(/\w+/)[0],
+      reaction: reaction.reaction,
+      isRetracted: true,
     } satisfies GenericMessageReaction);
   };
 
@@ -222,7 +290,9 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
     this.pendingMediaUpload = Promise.race([
       uriPromise.then((uri) => this.uploadToMxcUri(uri, url)),
       new Promise<void>((r) => setTimeout(r, 60000)),
-    ]).finally(() => { this.pendingMediaUpload = undefined; });
+    ]).finally(() => {
+      this.pendingMediaUpload = undefined;
+    });
     return await uriPromise;
   }
 
@@ -232,10 +302,19 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
     for (let retry = 0; retry < 3; retry++) {
       try {
         const res = await fetch(url, { dispatcher: new Agent({ connect: { rejectUnauthorized: false } }) });
-        const contentType = res.headers.get('Content-Type') ?? res.headers.get('content-type') ?? 'application/octet-stream';
+        const contentType =
+          res.headers.get('Content-Type') ?? res.headers.get('content-type') ?? 'application/octet-stream';
         const buffer = Buffer.from(await res.arrayBuffer());
         console.warn('[MatrixUserBotClient] Uploading to Matrix:', mxcUri);
-        await this.bot.doRequest('PUT', `/_matrix/media/v3/upload/${serverName}/${mediaId}`, { filename: contentType.replace(/\//g, '.') }, buffer, 60000, undefined, contentType);
+        await this.bot.doRequest(
+          'PUT',
+          `/_matrix/media/v3/upload/${serverName}/${mediaId}`,
+          { filename: contentType.replace(/\//g, '.') },
+          buffer,
+          60000,
+          undefined,
+          contentType,
+        );
         this.cachedMedia.set(url, mxcUri);
         mxcLog(`Uploaded to MXC URI ${mxcUri}`);
         break;
@@ -249,15 +328,37 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
   public async flushMedia(mxcUri: string) {
     if (!mxcUri) return;
     const [, serverName, mediaId] = /^mxc:\/\/(.*?)\/(.+)$/.exec(mxcUri)!;
-    await this.bot.doRequest('PUT', `/_matrix/media/v3/upload/${serverName}/${mediaId}`, { filename: 'invalid' }, Buffer.from('Resource failed to upload'), 60000, undefined, 'text/plain');
+    await this.bot.doRequest(
+      'PUT',
+      `/_matrix/media/v3/upload/${serverName}/${mediaId}`,
+      { filename: 'invalid' },
+      Buffer.from('Resource failed to upload'),
+      60000,
+      undefined,
+      'text/plain',
+    );
   }
 
   private renderEntitiesToHTML(entities: GenericMessageEntity[], text: string): string {
-    const tagMap: Record<string, string> = { bold: 'strong', italic: 'em', strikethrough: 'del', underline: 'u', mention: 'a', link: 'a', newline: 'br' };
-    return renderEntities(entities, text, escapeHTML, (e, isOpen) => {
-      const tag = tagMap[e.type] || e.type;
-      return isOpen ? `<${tag}${e.url ? ` href="${e.url.replace(/"/g, '&quot;')}"` : ''}>` : `</${tag}>`;
-    }, true);
+    const tagMap: Record<string, string> = {
+      bold: 'strong',
+      italic: 'em',
+      strikethrough: 'del',
+      underline: 'u',
+      mention: 'a',
+      link: 'a',
+      newline: 'br',
+    };
+    return renderEntities(
+      entities,
+      text,
+      escapeHTML,
+      (e, isOpen) => {
+        const tag = tagMap[e.type] || e.type;
+        return isOpen ? `<${tag}${e.url ? ` href="${e.url.replace(/"/g, '&quot;')}"` : ''}>` : `</${tag}>`;
+      },
+      true,
+    );
   }
 }
 

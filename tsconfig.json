@@ -11,7 +11,7 @@
     "rootDir": "src",
     "resolveJsonModule": true,
     "paths": {
-      "src/*": ["./src/*"],
+      "src/*": ["./src/*"]
     }
   },
   "include": ["src"]

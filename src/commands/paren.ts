@@ -18,6 +18,11 @@ export const handleGeneralMessage = async (message: GenericMessage) => {
   if (!(await isParenEnabled(message.clientName, message.chatId))) return false;
   const diff = (message.text.match(/[(（]/g)?.length ?? 0) - (message.text.match(/[）)]/g)?.length ?? 0);
   if (diff <= 0) return false;
-  defaultClientSet.sendBotMessage({ clientName: message.clientName, chatId: message.chatId, text: '）'.repeat(diff), messageIdReplied: message.messageId });
+  defaultClientSet.sendBotMessage({
+    clientName: message.clientName,
+    chatId: message.chatId,
+    text: '）'.repeat(diff),
+    messageIdReplied: message.messageId,
+  });
   return true;
 };

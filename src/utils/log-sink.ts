@@ -10,7 +10,10 @@ export interface LogSinkOptions {
   apiRoot?: string;
   fetchImpl?: typeof fetch;
 }
-export interface LogSink { flush(): Promise<void>; uninstall(): void; }
+export interface LogSink {
+  flush(): Promise<void>;
+  uninstall(): void;
+}
 
 type ConsoleMethod = 'log' | 'info' | 'warn' | 'error';
 const TELEGRAM_MESSAGE_LIMIT = 4096;
@@ -44,7 +47,8 @@ export const installLogSink = (options: LogSinkOptions): LogSink => {
 
   const enqueue = (method: ConsoleMethod, args: unknown[]) => {
     let entry = redact(util.formatWithOptions({ colors: false, depth: 3, breakLength: 120 }, ...args));
-    if (entry.length > MAX_ENTRY_CHARS) entry = `${entry.slice(0, MAX_ENTRY_CHARS)}… (+${entry.length - MAX_ENTRY_CHARS})`;
+    if (entry.length > MAX_ENTRY_CHARS)
+      entry = `${entry.slice(0, MAX_ENTRY_CHARS)}… (+${entry.length - MAX_ENTRY_CHARS})`;
     entry = LEVEL_TAGS[method] + entry;
     buffer.push(entry);
     bufferedChars += entry.length + 1;
@@ -82,11 +86,18 @@ export const installLogSink = (options: LogSinkOptions): LogSink => {
       const res = await fetchImpl(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ chat_id: options.chatId, text: msg.text, disable_notification: true, link_preview_options: { is_disabled: true } }),
+        body: JSON.stringify({
+          chat_id: options.chatId,
+          text: msg.text,
+          disable_notification: true,
+          link_preview_options: { is_disabled: true },
+        }),
         signal: AbortSignal.timeout(15_000),
       });
       if (res.ok) return true;
-      const body = (await res.json().catch(() => undefined)) as { description?: string; parameters?: { retry_after?: number } } | undefined;
+      const body = (await res.json().catch(() => undefined)) as
+        | { description?: string; parameters?: { retry_after?: number } }
+        | undefined;
       if (res.status === 429) {
         pausedUntil = Date.now() + (body?.parameters?.retry_after ?? 30) * 1000;
         putBack(msg);
@@ -107,17 +118,27 @@ export const installLogSink = (options: LogSinkOptions): LogSink => {
     originals.set(method, original);
     console[method] = (...args: unknown[]) => {
       original.apply(console, args);
-      try { enqueue(method, args); } catch {}
+      try {
+        enqueue(method, args);
+      } catch {}
     };
   }
 
   const timer = setInterval(() => {
-    if (!sending) sending = sendOne().then(() => undefined).finally(() => { sending = undefined; });
+    if (!sending)
+      sending = sendOne()
+        .then(() => undefined)
+        .finally(() => {
+          sending = undefined;
+        });
   }, options.flushIntervalMs ?? 3000);
   timer.unref();
 
   return {
-    async flush() { await sending; while (await sendOne()); },
+    async flush() {
+      await sending;
+      while (await sendOne());
+    },
     uninstall() {
       clearInterval(timer);
       for (const [m, orig] of originals) console[m] = orig as any;
