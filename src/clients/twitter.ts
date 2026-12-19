@@ -64,12 +64,26 @@ const XCHAT_MEDIA_UPLOAD_PART_BYTES = 512 * 1024;
 const UPLOADABLE_IMAGE_MIME_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
 /** A GIF attachment on X is a real .gif file; larger ones are not accepted */
 const MAX_GIF_BYTES = 15 * 1024 * 1024;
-/** How clips are turned into GIFs, tried in order until the result fits */
+/**
+ * A GIF is many times the size of the clip it comes from (a 230 KB photographic video sticker is
+ * 5 MB at 384 px and 20 fps), and everyone in the chat downloads it. Conversions aim for this size.
+ */
+const DEFAULT_GIF_TARGET_BYTES = 1.5 * 1024 * 1024;
+/**
+ * How clips are turned into GIFs, best quality first: the first result within the target size is
+ * sent, so simple clips stay sharp and only heavy ones are shrunk.
+ */
 const ANIMATION_GIF_PROFILES: GifProfile[] = [
   { maxWidth: 480, fps: 20, transparent: false },
-  { maxWidth: 320, fps: 10, transparent: false },
+  { maxWidth: 320, fps: 12.5, transparent: false },
+  { maxWidth: 240, fps: 10, transparent: false },
 ];
-const STICKER_GIF_PROFILES: GifProfile[] = [{ maxWidth: 384, fps: 20, transparent: true }];
+// Stickers are mostly flat-coloured drawings, which dithering only makes noisy and larger
+const STICKER_GIF_PROFILES: GifProfile[] = [
+  { maxWidth: 384, fps: 20, transparent: true, dither: false },
+  { maxWidth: 320, fps: 12.5, transparent: true, dither: false },
+  { maxWidth: 256, fps: 12.5, transparent: true, dither: false },
+];
 
 interface OutgoingImageCandidate {
   source: GenericMedia | GenericMediaThumbnail;
@@ -109,6 +123,8 @@ export interface TwitterClientConfig {
   mediaCacheTtlHours?: number;
   /** ffmpeg binary used to turn GIFs and video stickers into .gif files (default "ffmpeg" on the PATH) */
   ffmpegPath?: string;
+  /** Size converted GIFs are kept under where possible, by lowering their resolution and frame rate (default 1.5 MB) */
+  gifTargetBytes?: number;
 }
 
 export interface XChatUserInfo {
@@ -1002,18 +1018,23 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     return [];
   }
 
-  /** Turn a clip into a GIF X accepts, moving to a smaller profile while the result is too large */
+  /**
+   * Turn a clip into a GIF X accepts. Profiles are tried from the best down until one comes out
+   * within the target size; if none does, the smallest result is sent as long as X would take it.
+   */
   private async convertToGif(clip: Buffer, profiles: GifProfile[], maxBytes: number): Promise<Buffer> {
     if (!this.ffmpeg) {
       throw new Error('ffmpeg is not available');
     }
-    let size = 0;
+    const targetBytes = Math.min(this.getConfig().gifTargetBytes || DEFAULT_GIF_TARGET_BYTES, maxBytes);
+    let smallest: Buffer | undefined;
     for (const profile of profiles) {
       const gif = await transcodeToGif(this.ffmpeg, clip, profile);
-      if (gif.length <= maxBytes) return gif;
-      size = gif.length;
+      if (gif.length <= targetBytes) return gif;
+      if (!smallest || gif.length < smallest.length) smallest = gif;
     }
-    throw new Error(`the converted GIF is ${size} bytes, over the ${maxBytes} byte limit`);
+    if (smallest && smallest.length <= maxBytes) return smallest;
+    throw new Error(`the converted GIF is ${smallest?.length ?? 0} bytes, over the ${maxBytes} byte limit`);
   }
 
   /** Read an image, encrypt it for one message and upload it; returns the attachment to put in that message */

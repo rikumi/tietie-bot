@@ -15,10 +15,15 @@ export interface FfmpegInfo {
 export interface GifProfile {
   /** Wider input is scaled down to this width; narrower input is left as it is */
   maxWidth: number;
-  /** 10, 20 or 25 play at the right speed: GIF frame delays are whole hundredths of a second */
+  /** 10, 12.5, 20 or 25 give even frame timing: GIF frame delays are whole hundredths of a second */
   fps: number;
   /** Keep the input's alpha channel as GIF transparency */
   transparent: boolean;
+  /**
+   * Dithering hides the banding of a 256-colour palette in photographic clips, at the cost of
+   * larger files and of noise in flat-coloured drawings. Default true.
+   */
+  dither?: boolean;
 }
 
 const run = (
@@ -66,7 +71,10 @@ const convertToGif = async (
     `fps=${profile.fps}`,
     `scale=w='min(${profile.maxWidth},iw)':h=-1:flags=lanczos`,
     `split[a][b];[a]palettegen${transparent ? '=reserve_transparent=1' : ''}[p]`,
-  ].join(',') + `;[b][p]paletteuse${transparent ? '=alpha_threshold=128' : ''}`;
+  ].join(',') + `;[b][p]paletteuse=${[
+    ...(transparent ? ['alpha_threshold=128'] : []),
+    `dither=${profile.dither === false ? 'none' : 'sierra2_4a'}`,
+  ].join(':')}`;
 
   // Temp files rather than pipes: an MP4 whose index sits at its end cannot be read from a pipe
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tietie-ffmpeg-'));

@@ -28,7 +28,8 @@
     "groupOnly": true,
     "maxMediaBytes": 20971520,
     "mediaCacheTtlHours": 72,
-    "ffmpegPath": "ffmpeg"
+    "ffmpegPath": "ffmpeg",
+    "gifTargetBytes": 1572864
   },
   "server": {
     "host": "example.com",
