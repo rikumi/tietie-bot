@@ -608,12 +608,36 @@ test('TwitterGroupClient: outgoing URL entities, UrlAttachment preview hydration
   const c = await import('../src/clients/twitter');
   const { fetch: undiciFetch } = await import('undici');
 
-  // Verify UTF-16 entity offsets with surrogate-pair emoji and trailing punctuation
+  // Verify UTF-16 entity offsets with surrogate-pair emoji, CJK punctuation, and CJK URL paths
   const entities = c.extractUrlEntities('🎉 check (https://example.com/a(b))。');
   assert.equal(entities.length, 1);
   assert.equal(entities[0].url, 'https://example.com/a(b)');
   assert.equal(entities[0].start, 10);
   assert.equal(entities[0].end, 34);
+
+  const cjkSplit = c.extractUrlEntities('看https://example.com/path，挺好的 https://zh.wikipedia.org/wiki/贴贴。');
+  assert.deepEqual(
+    cjkSplit.map((e) => ({ url: e.url, start: e.start, end: e.end })),
+    [
+      { url: 'https://example.com/path', start: 1, end: 25 },
+      { url: 'https://zh.wikipedia.org/wiki/贴贴', start: 30, end: 62 },
+    ],
+  );
+
+  // Verify edit contents carry URL RichTextEntity in field 3
+  const editedWithUrl = c.encodeEditContents({ targetSequenceId: '1', updatedText: 'go https://example.com/edit' });
+  const editedStruct = c.decodeThriftStruct(editedWithUrl).fields[1][4];
+  assert.equal(editedStruct[3].length, 1);
+  assert.equal(editedStruct[3][0][1], 3);
+  assert.equal(editedStruct[3][0][2], 27);
+
+  // Verify SSRF host/IP checks do not false-positive on fc*/fd* domains while blocking private ranges
+  for (const okHost of ['fc2.com', 'fda.gov', 'fdroid.org', '8.8.8.8', '2606:4700:4700::1111']) {
+    assert.equal(c.isPrivateOrLocalHost(okHost), false, `expected ${okHost} to be allowed`);
+  }
+  for (const blocked of ['localhost', 'a.localhost', 'box.local', 'svc.internal', '127.0.0.1', '10.0.0.1', '100.64.0.1', '169.254.169.254', '172.16.0.1', '192.168.1.1', '::1', 'fc00::1', 'fd12:3456::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:7f00:1']) {
+    assert.equal(c.isPrivateOrLocalHost(blocked), true, `expected ${blocked} to be blocked`);
+  }
 
   // Build minimal valid 2x3 PNG for banner & favicon
   const png = Buffer.alloc(24);
@@ -643,6 +667,14 @@ test('TwitterGroupClient: outgoing URL entities, UrlAttachment preview hydration
       if (url === '/og.png' || url === '/fav.png') {
         res.writeHead(200, { 'content-type': 'image/png' });
         res.end(png);
+        return;
+      }
+      if (url === '/large-page') {
+        const head = '<html><head><meta property="og:title" content="Large Page Title"><link rel="Shortcut Icon" href="/fav.png"></head><body>';
+        const padding = 'x'.repeat(600 * 1024);
+        const body = `${head}${padding}</body></html>`;
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': String(Buffer.byteLength(body)) });
+        res.end(body);
         return;
       }
       if (url === '/broken-page') {
@@ -785,6 +817,18 @@ test('TwitterGroupClient: outgoing URL entities, UrlAttachment preview hydration
     assert.equal(third.inner[2].length, 1);
     assert.equal(c.thriftStr(third.inner[3][0][3][1]), 'https://example.com/broken-page');
     assert.equal(third.inner[3][0][3][4], undefined);
+
+    // 4. Large (>512KB) HTML page -> truncates safely and still hydrates title + case-insensitive favicon
+    await client.sendMessage({
+      clientName: 'twitter',
+      chatId: 'g123',
+      text: 'https://example.com/large-page',
+    });
+    assert.equal(postedMessages.length, 4);
+    const fourth = await decryptSent(postedMessages[3]);
+    const largeAtt = fourth.inner[3][0][3];
+    assert.equal(c.thriftStr(largeAtt[4]), 'Large Page Title');
+    assert.ok(c.thriftStr(largeAtt[3][1]));
   } finally {
     await client.stop();
     srv.close();

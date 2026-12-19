@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
 import * as cheerio from 'cheerio';
 import { EventEmitter } from 'events';
@@ -229,8 +231,8 @@ export interface XChatReplyTarget {
   messageId: string; sequenceId: string; senderId?: string; senderDisplayName?: string; text?: string;
 }
 
-const URL_ENTITY_RE = /https?:\/\/[^\s<>"'`]+/gi;
-const TRAILING_PUNCT_RE = /[.,;:!?\]}>"'，。；：！？】》」』]+$/;
+const URL_ENTITY_RE = /https?:\/\/[^\s<>"'`\u3000-\u303F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65]+/gi;
+const TRAILING_PUNCT_RE = /[.,;:!?\]}>"']+$/;
 
 export const extractUrlEntities = (text: string): Array<XChatRichTextEntity & { url: string }> => {
   const results: Array<XChatRichTextEntity & { url: string }> = [];
@@ -627,33 +629,72 @@ const LINK_PREVIEW_MAX_HTML_BYTES = 512 * 1024;
 const LINK_PREVIEW_MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const X_POST_URL_RE = /^https?:\/\/(?:www\.|mobile\.)?(?:x\.com|twitter\.com)\/(?:i\/web|[A-Za-z0-9_]+)\/status\/(\d+)/i;
 
-const isPrivateOrLocalHost = (hostname: string): boolean => {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) return true;
-  if (h === '::1' || h === '::' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80:') || h.startsWith('::ffff:')) return true;
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (!ipv4) return false;
-  const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
-  return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+const isPrivateIpv4 = (ip: string): boolean => {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  return (
+    a === 0 ||
+    a === 10 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    a >= 224
+  );
 };
 
-const readResponseWithLimit = async (res: UndiciResponse, maxBytes: number): Promise<Buffer> => {
-  const declared = Number(res.headers.get('content-length') ?? 0);
-  if (declared > maxBytes) {
-    await res.body?.cancel().catch(() => {});
-    throw new Error(`response is ${declared} bytes, over the ${maxBytes} byte limit`);
+export const isPrivateIp = (rawIp: string): boolean => {
+  const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  const ver = net.isIP(ip);
+  if (ver === 4) return isPrivateIpv4(ip);
+  if (ver !== 6) return false;
+  if (ip === '::' || ip === '::1') return true;
+  if (ip.startsWith('::ffff:')) {
+    const rest = ip.slice(7);
+    if (net.isIPv4(rest)) return isPrivateIpv4(rest);
+    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest);
+    if (hex) {
+      const hi = parseInt(hex[1], 16);
+      const lo = parseInt(hex[2], 16);
+      return isPrivateIpv4(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+    }
+    return true;
+  }
+  return /^(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]|ff[0-9a-f]{2}):/i.test(ip);
+};
+
+export const isPrivateOrLocalHost = (hostname: string): boolean => {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  return net.isIP(h) !== 0 ? isPrivateIp(h) : false;
+};
+
+const readResponseWithLimit = async (res: UndiciResponse, maxBytes: number, truncate = false): Promise<Buffer> => {
+  if (!truncate) {
+    const declared = Number(res.headers.get('content-length') ?? 0);
+    if (declared > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`response is ${declared} bytes, over the ${maxBytes} byte limit`);
+    }
   }
   if (!res.body) return Buffer.alloc(0);
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of res.body) {
     const buf = Buffer.from(chunk);
-    total += buf.length;
-    if (total > maxBytes) {
+    if (total + buf.length > maxBytes) {
+      if (truncate) {
+        chunks.push(buf.subarray(0, maxBytes - total));
+        await res.body.cancel().catch(() => {});
+        break;
+      }
       await res.body.cancel().catch(() => {});
       throw new Error(`response exceeded ${maxBytes} bytes`);
     }
     chunks.push(buf);
+    total += buf.length;
   }
   return Buffer.concat(chunks);
 };
@@ -1342,15 +1383,25 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     };
   }
 
-  private canFetchExternalUrl(rawUrl: string): URL | undefined {
+  private async canFetchExternalUrl(rawUrl: string): Promise<URL | undefined> {
+    let parsed: URL;
     try {
-      const parsed = new URL(rawUrl);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
-      if (!this.hasCustomFetch && isPrivateOrLocalHost(parsed.hostname)) return undefined;
-      return parsed;
+      parsed = new URL(rawUrl);
     } catch {
       return undefined;
     }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    if (this.hasCustomFetch) return parsed;
+    if (isPrivateOrLocalHost(parsed.hostname)) return undefined;
+    if (!this.dispatcher && net.isIP(parsed.hostname.replace(/^\[|\]$/g, '')) === 0) {
+      try {
+        const records = await dns.lookup(parsed.hostname, { all: true });
+        if (records.length === 0 || records.some((r) => isPrivateIp(r.address))) return undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    return parsed;
   }
 
   private createPreviewSignal(): AbortSignal {
@@ -1363,7 +1414,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   ): Promise<{ res: UndiciResponse; finalUrl: string } | undefined> {
     let currentUrl = rawUrl;
     for (let hops = 0; hops < 4; hops++) {
-      if (!this.canFetchExternalUrl(currentUrl)) return undefined;
+      if (!(await this.canFetchExternalUrl(currentUrl))) return undefined;
       const res = await this.fetchImpl(currentUrl, {
         method: 'GET', headers, redirect: 'manual', dispatcher: this.dispatcher, signal: this.createPreviewSignal(),
       });
@@ -1371,7 +1422,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
         const location = res.headers.get('location');
         await res.body?.cancel().catch(() => {});
         if (!location) return undefined;
-        currentUrl = new URL(location, currentUrl).toString();
+        try { currentUrl = new URL(location, currentUrl).toString(); } catch { return undefined; }
         continue;
       }
       return { res, finalUrl: currentUrl };
@@ -1392,7 +1443,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       await res.body?.cancel().catch(() => {});
       return {};
     }
-    const html = (await readResponseWithLimit(res, LINK_PREVIEW_MAX_HTML_BYTES)).toString('utf8');
+    const html = (await readResponseWithLimit(res, LINK_PREVIEW_MAX_HTML_BYTES, true)).toString('utf8');
     const $ = cheerio.load(html);
     const meta = (selector: string) => $(selector).first().attr('content')?.trim() || undefined;
     const resolveAsset = (raw?: string) => {
@@ -1404,11 +1455,15 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     const bannerUrl = resolveAsset(
       meta('meta[property="og:image"]') || meta('meta[property="og:image:secure_url"]') || meta('meta[name="twitter:image"]') || meta('meta[name="twitter:image:src"]'),
     );
-    const faviconHref =
-      $('link[rel="apple-touch-icon"]').first().attr('href')?.trim() ||
-      $('link[rel="icon"]').first().attr('href')?.trim() ||
-      $('link[rel="shortcut icon"]').first().attr('href')?.trim();
-    const faviconUrl = resolveAsset(faviconHref);
+    const iconLinks = $('link[rel][href]').toArray();
+    const findIcon = (predicate: (tokens: string[]) => boolean) =>
+      iconLinks
+        .find((el) => predicate(($(el).attr('rel') ?? '').toLowerCase().split(/\s+/).filter(Boolean)))
+        ?.attribs?.href?.trim();
+    const faviconUrl = resolveAsset(
+      findIcon((t) => t.includes('apple-touch-icon') || t.includes('apple-touch-icon-precomposed')) ||
+      findIcon((t) => t.includes('icon')),
+    );
     return { displayTitle, bannerUrl, faviconUrl };
   }
 
