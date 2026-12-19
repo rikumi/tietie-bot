@@ -2699,12 +2699,38 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
         other => panic!("expected MemberChanged(Leave), got {other:?}"),
     }
 
-    // 2. Mock Discord Bot REST (channels/{id} + guilds/{gid}/members)
+    // 2. Mock Discord Bot REST (channels/{id} + guilds/{gid} + guilds/{gid}/members) with private channel overwrites
     let dc_router = axum::Router::new()
         .route(
             "/channels/ch-9",
             axum::routing::get(|| async {
-                axum::Json(json!({ "id": "ch-9", "name": "general", "guild_id": "g-9" }))
+                axum::Json(json!({
+                    "id": "ch-9",
+                    "name": "bot-testing",
+                    "type": 0,
+                    "guild_id": "g-9",
+                    "permission_overwrites": [
+                        { "id": "g-9", "type": 0, "allow": "0", "deny": "1024" },
+                        { "id": "role-vip", "type": 0, "allow": "1024", "deny": "0" },
+                        { "id": "dc-allow", "type": 1, "allow": "1024", "deny": "0" },
+                        { "id": "dc-deny", "type": 1, "allow": "0", "deny": "1024" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/guilds/g-9",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "id": "g-9",
+                    "name": "TestGuild",
+                    "owner_id": "dc-owner",
+                    "roles": [
+                        { "id": "g-9", "permissions": "1024" },
+                        { "id": "role-admin", "permissions": "8" },
+                        { "id": "role-vip", "permissions": "0" }
+                    ]
+                }))
             }),
         )
         .route(
@@ -2713,7 +2739,28 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
                 axum::Json(json!([
                     {
                         "nick": "CarolNick",
+                        "roles": ["role-vip"],
                         "user": { "id": "dc-303", "username": "carol", "avatar": "abc123" }
+                    },
+                    {
+                        "roles": [],
+                        "user": { "id": "dc-owner", "username": "owner" }
+                    },
+                    {
+                        "roles": ["role-admin"],
+                        "user": { "id": "dc-admin", "username": "admin" }
+                    },
+                    {
+                        "roles": [],
+                        "user": { "id": "dc-allow", "username": "explicit_allow" }
+                    },
+                    {
+                        "roles": [],
+                        "user": { "id": "dc-noperm", "username": "outsider" }
+                    },
+                    {
+                        "roles": ["role-vip"],
+                        "user": { "id": "dc-deny", "username": "explicit_deny" }
                     }
                 ]))
             }),
@@ -2731,8 +2778,8 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
         db.clone(),
     );
     let dc_members = dcb.get_chat_members("ch-9").await?.unwrap();
-    assert_eq!(dc_members.len(), 1);
-    assert_eq!(dc_members[0].user_id, "dc-303");
+    let dc_ids: Vec<&str> = dc_members.iter().map(|m| m.user_id.as_str()).collect();
+    assert_eq!(dc_ids, vec!["dc-303", "dc-owner", "dc-admin", "dc-allow"]);
     assert_eq!(dc_members[0].user_display_name.as_deref(), Some("CarolNick"));
     assert_eq!(
         dc_members[0].user_avatar_url.as_deref(),
@@ -2782,10 +2829,12 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
     let left_puppets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let real_bot_sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let invite_429_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let dc_429_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let jp_c = Arc::clone(&joined_puppets);
     let lp_c = Arc::clone(&left_puppets);
     let rbs_c = Arc::clone(&real_bot_sent);
     let inv_429_c = Arc::clone(&invite_429_once);
+    let dc_429_c = Arc::clone(&dc_429_once);
     let st_c = Arc::clone(&init_state);
     let cid_j = create_id.clone();
     let pid_j = pl_id.clone();
@@ -2795,10 +2844,22 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
     let mx_remote_router = axum::Router::new()
         .route(
             "/_matrix/client/v3/rooms/{room_id}/invite",
-            axum::routing::post(move || {
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
                 let flag = Arc::clone(&inv_429_c);
+                let dc_flag = Arc::clone(&dc_429_c);
                 async move {
-                    if flag.swap(false, Ordering::SeqCst) {
+                    let uid = body.get("user_id").and_then(|v| v.as_str()).unwrap_or("");
+                    if uid.contains("discord-bot_dc-303") && dc_flag.swap(false, Ordering::SeqCst) {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            axum::Json(json!({
+                                "errcode": "M_LIMIT_EXCEEDED",
+                                "error": "Too Many Requests",
+                                "retry_after_ms": 120
+                            })),
+                        );
+                    }
+                    if uid.contains("telegram_101") && flag.swap(false, Ordering::SeqCst) {
                         return (
                             StatusCode::TOO_MANY_REQUESTS,
                             axum::Json(json!({
@@ -2837,18 +2898,31 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
         )
         .route(
             "/_matrix/federation/v1/make_join/{room_id}/{user_id}",
-            axum::routing::get(move |axum::extract::Path((rid, uid)): axum::extract::Path<(String, String)>| {
-                let cid = cid_j.clone();
-                let pid = pid_j.clone();
-                async move {
-                    axum::Json(json!({
-                        "room_version": "10",
-                        "event": {
-                            "room_id": rid, "sender": uid, "type": "m.room.member", "state_key": uid,
-                            "content": { "membership": "join" },
-                            "prev_events": [pid], "auth_events": [cid, pid], "depth": 3
+            axum::routing::get({
+                let dc_429_m = Arc::clone(&dc_429_once);
+                move |axum::extract::Path((rid, uid)): axum::extract::Path<(String, String)>| {
+                    let cid = cid_j.clone();
+                    let pid = pid_j.clone();
+                    let dc_m = Arc::clone(&dc_429_m);
+                    async move {
+                        if uid.contains("discord-bot_dc-303") && dc_m.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                axum::Json(json!({ "errcode": "M_FORBIDDEN", "error": "You are not invited" })),
+                            );
                         }
-                    }))
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "room_version": "10",
+                                "event": {
+                                    "room_id": rid, "sender": uid, "type": "m.room.member", "state_key": uid,
+                                    "content": { "membership": "join" },
+                                    "prev_events": [pid], "auth_events": [cid, pid], "depth": 3
+                                }
+                            })),
+                        )
+                    }
                 }
             }),
         )
@@ -2932,7 +3006,7 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
         .await?;
     let clients = ClientSet::new(db.clone(), None);
     clients.register_client(tg as _).await;
-    clients.register_client(mx as _).await;
+    clients.register_client(Arc::clone(&mx) as _).await;
 
     // Bot's own service message bridged to Matrix must use the real Matrix bot account, never creating a bot puppet
     clients
@@ -2951,6 +3025,7 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
 
     // sync_all_bridged_members queries Telegram members and pre-provisions Alice puppet in Matrix
     clients.sync_all_bridged_members().await;
+    mx.flush_puppet_sync_queue().await;
     assert_eq!(
         joined_puppets.lock().await.as_slice(),
         &["@_tietie_telegram_101:puppets.local".to_string()]
@@ -2962,7 +3037,30 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
         .unwrap();
     assert_eq!(alice_rec.displayname.as_deref(), Some("Alice (Telegram)"));
 
-    // Member Join event -> pre-provisions Bob puppet in Matrix
+    // Test platform-wide 429 deferral to queue tail:
+    // Enqueue discord-bot dc-303 (triggers 429) & dc-owner, followed by telegram 202.
+    // All discord-bot tasks defer to tail; telegram 202 joins FIRST, then discord-bot retries after cooldown.
+    mx.sync_chat_members(
+        room_id,
+        "discord-bot",
+        &[
+            GenericChatMember {
+                client_name: "discord-bot".to_string(),
+                chat_id: "ch-9".to_string(),
+                user_id: "dc-303".to_string(),
+                user_display_name: Some("Carol".to_string()),
+                ..Default::default()
+            },
+            GenericChatMember {
+                client_name: "discord-bot".to_string(),
+                chat_id: "ch-9".to_string(),
+                user_id: "dc-owner".to_string(),
+                user_display_name: Some("Owner".to_string()),
+                ..Default::default()
+            },
+        ],
+    )
+    .await?;
     clients
         .handle_member_changed(GenericChatMemberEvent {
             member: GenericChatMember {
@@ -2976,12 +3074,25 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
             action: ChatMembershipAction::Join,
         })
         .await;
-    assert_eq!(
-        joined_puppets.lock().await.as_slice(),
-        &[
-            "@_tietie_telegram_101:puppets.local".to_string(),
-            "@_tietie_telegram_202:puppets.local".to_string()
-        ]
+    mx.flush_puppet_sync_queue().await;
+    let joined_snapshot = joined_puppets.lock().await.clone();
+    assert_eq!(joined_snapshot.len(), 4);
+    // Telegram 202 must precede deferred discord-bot members after dc-303 hit 429
+    let pos_tg_202 = joined_snapshot
+        .iter()
+        .position(|u| u == "@_tietie_telegram_202:puppets.local")
+        .unwrap();
+    let pos_dc_303 = joined_snapshot
+        .iter()
+        .position(|u| u == "@_tietie_discord-bot_dc-303:puppets.local")
+        .unwrap();
+    let pos_dc_owner = joined_snapshot
+        .iter()
+        .position(|u| u == "@_tietie_discord-bot_dc-owner:puppets.local")
+        .unwrap();
+    assert!(
+        pos_tg_202 < pos_dc_303 && pos_tg_202 < pos_dc_owner,
+        "expected telegram:202 before deferred discord-bot tasks, got {joined_snapshot:?}"
     );
 
     // Member Leave event -> removes Bob puppet from Matrix room
@@ -2998,6 +3109,7 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
             action: ChatMembershipAction::Leave,
         })
         .await;
+    mx.flush_puppet_sync_queue().await;
     assert_eq!(
         left_puppets.lock().await.as_slice(),
         &["@_tietie_telegram_202:puppets.local".to_string()]

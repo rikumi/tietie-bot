@@ -10,8 +10,9 @@ use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::discord::{
-    convert_discord_message, emit_discord_guild_members, extract_discord_media,
-    extract_discord_text_channel_ids, parse_discord_guild_member, parse_discord_user_member,
+    can_member_view_discord_channel, convert_discord_message, emit_discord_guild_members,
+    extract_discord_media, extract_discord_text_channels, is_discord_thread_channel,
+    parse_discord_guild_member, parse_discord_user_member,
 };
 use super::{
     apply_bridging_prefix, prepend_bridging_prefix, render_entities, BotCommandSpec,
@@ -60,7 +61,7 @@ pub struct DiscordBotClient {
     http: reqwest::Client,
     self_user_id: Arc<Mutex<Option<String>>>,
     guild_names: Arc<Mutex<HashMap<String, String>>>,
-    guild_channels: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    guilds: Arc<Mutex<HashMap<String, Value>>>,
     webhooks: Arc<Mutex<HashMap<String, CachedWebhook>>>,
     webhook_message_ids: Arc<Mutex<HashSet<String>>>,
     reactions: Arc<Mutex<ReactionStack>>,
@@ -93,7 +94,7 @@ impl DiscordBotClient {
             http,
             self_user_id: Arc::new(Mutex::new(None)),
             guild_names: Arc::new(Mutex::new(HashMap::new())),
-            guild_channels: Arc::new(Mutex::new(HashMap::new())),
+            guilds: Arc::new(Mutex::new(HashMap::new())),
             webhooks: Arc::new(Mutex::new(HashMap::new())),
             webhook_message_ids: Arc::new(Mutex::new(HashSet::new())),
             reactions: Arc::new(Mutex::new(ReactionStack::default())),
@@ -111,7 +112,7 @@ impl DiscordBotClient {
             http: self.http.clone(),
             self_user_id: Arc::clone(&self.self_user_id),
             guild_names: Arc::clone(&self.guild_names),
-            guild_channels: Arc::clone(&self.guild_channels),
+            guilds: Arc::clone(&self.guilds),
             webhooks: Arc::clone(&self.webhooks),
             webhook_message_ids: Arc::clone(&self.webhook_message_ids),
             reactions: Arc::clone(&self.reactions),
@@ -436,48 +437,62 @@ impl GenericClient for DiscordBotClient {
                                     let event_name = payload.get("t").and_then(|v| v.as_str()).unwrap_or("");
                                     let d = &payload["d"];
                                     match event_name {
-                                        "GUILD_CREATE" => {
-                                            if let (Some(id), Some(name)) = (
-                                                d.get("id").and_then(|v| v.as_str()),
-                                                d.get("name").and_then(|v| v.as_str()),
-                                            ) {
-                                                runner.guild_names.lock().await.insert(id.to_string(), name.to_string());
-                                                let chs = extract_discord_text_channel_ids(d);
-                                                runner.guild_channels.lock().await.insert(id.to_string(), chs);
+                                        "GUILD_CREATE" | "GUILD_UPDATE" => {
+                                            if let Some(id) = d.get("id").and_then(|v| v.as_str()) {
+                                                if let Some(name) = d.get("name").and_then(|v| v.as_str()) {
+                                                    runner.guild_names.lock().await.insert(id.to_string(), name.to_string());
+                                                }
+                                                runner.guilds.lock().await.insert(id.to_string(), d.clone());
                                             }
-                                            let self_uid = runner.self_user_id.lock().await.clone();
-                                            emit_discord_guild_members(
-                                                "discord-bot",
-                                                d,
-                                                self_uid.as_deref(),
-                                                &tx,
-                                            );
-                                        }
-                                        "GUILD_MEMBER_ADD" | "GUILD_MEMBER_REMOVE" => {
-                                            if let Some(gid) = d.get("guild_id").and_then(|v| v.as_str()) {
-                                                let action = if event_name == "GUILD_MEMBER_ADD" {
-                                                    ChatMembershipAction::Join
-                                                } else {
-                                                    ChatMembershipAction::Leave
-                                                };
+                                            if event_name == "GUILD_CREATE" {
                                                 let self_uid = runner.self_user_id.lock().await.clone();
-                                                let chs = runner
-                                                    .guild_channels
-                                                    .lock()
-                                                    .await
-                                                    .get(gid)
-                                                    .cloned()
-                                                    .unwrap_or_default();
-                                                for ch_id in chs {
-                                                    if let Some(member) = parse_discord_guild_member(
-                                                        "discord-bot",
-                                                        &ch_id,
-                                                        d,
-                                                        self_uid.as_deref(),
-                                                    ) {
-                                                        let _ = tx.send(ClientEvent::MemberChanged(
-                                                            GenericChatMemberEvent { member, action },
-                                                        ));
+                                                emit_discord_guild_members(
+                                                    "discord-bot",
+                                                    d,
+                                                    self_uid.as_deref(),
+                                                    &tx,
+                                                );
+                                            }
+                                        }
+                                        "GUILD_MEMBER_ADD" | "GUILD_MEMBER_REMOVE" | "GUILD_MEMBER_UPDATE" => {
+                                            if let Some(gid) = d.get("guild_id").and_then(|v| v.as_str()) {
+                                                let self_uid = runner.self_user_id.lock().await.clone();
+                                                let guild_opt = runner.guilds.lock().await.get(gid).cloned();
+                                                if let Some(guild) = guild_opt {
+                                                    for ch in extract_discord_text_channels(&guild) {
+                                                        let Some(ch_id) = ch.get("id").and_then(|v| v.as_str()) else {
+                                                            continue;
+                                                        };
+                                                        let action = match event_name {
+                                                            "GUILD_MEMBER_REMOVE" => Some(ChatMembershipAction::Leave),
+                                                            "GUILD_MEMBER_ADD" => {
+                                                                if can_member_view_discord_channel(&guild, ch, d) {
+                                                                    Some(ChatMembershipAction::Join)
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            }
+                                                            "GUILD_MEMBER_UPDATE" => {
+                                                                if can_member_view_discord_channel(&guild, ch, d) {
+                                                                    Some(ChatMembershipAction::Join)
+                                                                } else {
+                                                                    Some(ChatMembershipAction::Leave)
+                                                                }
+                                                            }
+                                                            _ => None,
+                                                        };
+                                                        if let Some(action) = action {
+                                                            if let Some(member) = parse_discord_guild_member(
+                                                                "discord-bot",
+                                                                ch_id,
+                                                                d,
+                                                                self_uid.as_deref(),
+                                                            ) {
+                                                                let _ = tx.send(ClientEvent::MemberChanged(
+                                                                    GenericChatMemberEvent { member, action },
+                                                                ));
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -769,6 +784,27 @@ impl GenericClient for DiscordBotClient {
         let Some(gid) = ch.get("guild_id").and_then(|v| v.as_str()) else {
             return Ok(None);
         };
+        let perm_channel = if is_discord_thread_channel(&ch) {
+            match ch.get("parent_id").and_then(|v| v.as_str()) {
+                Some(pid) => self
+                    .rest_json(reqwest::Method::GET, &format!("channels/{pid}"), None)
+                    .await
+                    .unwrap_or_else(|_| ch.clone()),
+                None => ch.clone(),
+            }
+        } else {
+            ch.clone()
+        };
+        let guild_val = match self
+            .rest_json(reqwest::Method::GET, &format!("guilds/{gid}"), None)
+            .await
+        {
+            Ok(g) => Some(g),
+            Err(_) => self.guilds.lock().await.get(gid).cloned(),
+        };
+        let Some(guild) = guild_val else {
+            return Ok(None);
+        };
         let Ok(Value::Array(list)) = self
             .rest_json(
                 reqwest::Method::GET,
@@ -781,6 +817,7 @@ impl GenericClient for DiscordBotClient {
         };
         let parsed: Vec<GenericChatMember> = list
             .iter()
+            .filter(|m| can_member_view_discord_channel(&guild, &perm_channel, m))
             .filter_map(|m| {
                 parse_discord_guild_member("discord-bot", chat_id, m, self_uid.as_deref())
             })

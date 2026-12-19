@@ -310,7 +310,14 @@ impl Database {
     pub async fn list_all_bridged_chats(&self) -> Result<Vec<BridgedChat>> {
         let conn = self.lock_conn().await;
         let mut stmt = conn.prepare(
-            "SELECT client_name, chat_id FROM bridge_v2 ORDER BY group_id, client_name, chat_id",
+            "SELECT client_name, chat_id FROM bridge_v2
+             ORDER BY CASE client_name
+                 WHEN 'telegram' THEN 0
+                 WHEN 'twitter' THEN 1
+                 WHEN 'discord-bot' THEN 2
+                 WHEN 'discord' THEN 3
+                 ELSE 4
+             END, group_id, chat_id",
         )?;
         let rows = stmt
             .query_map([], |row| {

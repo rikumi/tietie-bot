@@ -463,31 +463,46 @@ impl GenericClient for DiscordUserBotClient {
                                                         runner.guilds.lock().await.remove(id);
                                                     }
                                                 }
-                                                "GUILD_MEMBER_ADD" | "GUILD_MEMBER_REMOVE" => {
+                                                "GUILD_MEMBER_ADD" | "GUILD_MEMBER_REMOVE" | "GUILD_MEMBER_UPDATE" => {
                                                     if let Some(gid) = d.get("guild_id").and_then(|v| v.as_str()) {
-                                                        let action = if t == "GUILD_MEMBER_ADD" {
-                                                            ChatMembershipAction::Join
-                                                        } else {
-                                                            ChatMembershipAction::Leave
-                                                        };
                                                         let self_uid = runner.self_user_id.lock().await.clone();
                                                         let self_opt = if self_uid.is_empty() { None } else { Some(self_uid.as_str()) };
-                                                        let channel_ids: Vec<String> = {
-                                                            let gmap = runner.guilds.lock().await;
-                                                            gmap.get(gid)
-                                                                .map(extract_discord_text_channel_ids)
-                                                                .unwrap_or_default()
-                                                        };
-                                                        for ch_id in channel_ids {
-                                                            if let Some(member) = parse_discord_guild_member(
-                                                                "discord",
-                                                                &ch_id,
-                                                                d,
-                                                                self_opt,
-                                                            ) {
-                                                                let _ = tx.send(ClientEvent::MemberChanged(
-                                                                    GenericChatMemberEvent { member, action },
-                                                                ));
+                                                        let guild_opt = runner.guilds.lock().await.get(gid).cloned();
+                                                        if let Some(guild) = guild_opt {
+                                                            for ch in extract_discord_text_channels(&guild) {
+                                                                let Some(ch_id) = ch.get("id").and_then(|v| v.as_str()) else {
+                                                                    continue;
+                                                                };
+                                                                let action = match t {
+                                                                    "GUILD_MEMBER_REMOVE" => Some(ChatMembershipAction::Leave),
+                                                                    "GUILD_MEMBER_ADD" => {
+                                                                        if can_member_view_discord_channel(&guild, ch, d) {
+                                                                            Some(ChatMembershipAction::Join)
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    }
+                                                                    "GUILD_MEMBER_UPDATE" => {
+                                                                        if can_member_view_discord_channel(&guild, ch, d) {
+                                                                            Some(ChatMembershipAction::Join)
+                                                                        } else {
+                                                                            Some(ChatMembershipAction::Leave)
+                                                                        }
+                                                                    }
+                                                                    _ => None,
+                                                                };
+                                                                if let Some(action) = action {
+                                                                    if let Some(member) = parse_discord_guild_member(
+                                                                        "discord",
+                                                                        ch_id,
+                                                                        d,
+                                                                        self_opt,
+                                                                    ) {
+                                                                        let _ = tx.send(ClientEvent::MemberChanged(
+                                                                            GenericChatMemberEvent { member, action },
+                                                                        ));
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -701,17 +716,18 @@ impl GenericClient for DiscordUserBotClient {
         {
             let guilds = self.guilds.lock().await;
             for g in guilds.values() {
-                let has_ch = g
+                let target_ch = g
                     .get("channels")
                     .and_then(|v| v.as_array())
-                    .is_some_and(|chs| {
+                    .and_then(|chs| {
                         chs.iter()
-                            .any(|c| c.get("id").and_then(|v| v.as_str()) == Some(chat_id))
+                            .find(|c| c.get("id").and_then(|v| v.as_str()) == Some(chat_id))
                     });
-                if has_ch {
+                if let Some(ch) = target_ch {
                     if let Some(members) = g.get("members").and_then(|v| v.as_array()) {
                         let parsed: Vec<GenericChatMember> = members
                             .iter()
+                            .filter(|m| can_member_view_discord_channel(g, ch, m))
                             .filter_map(|m| {
                                 parse_discord_guild_member("discord", chat_id, m, self_opt)
                             })
@@ -742,6 +758,27 @@ impl GenericClient for DiscordUserBotClient {
             return Ok(if parsed.is_empty() { None } else { Some(parsed) });
         }
         if let Some(gid) = ch.get("guild_id").and_then(|v| v.as_str()) {
+            let perm_channel = if is_discord_thread_channel(&ch) {
+                match ch.get("parent_id").and_then(|v| v.as_str()) {
+                    Some(pid) => self
+                        .rest_json(reqwest::Method::GET, &format!("channels/{pid}"), None)
+                        .await
+                        .unwrap_or_else(|_| ch.clone()),
+                    None => ch.clone(),
+                }
+            } else {
+                ch.clone()
+            };
+            let guild_val = match self
+                .rest_json(reqwest::Method::GET, &format!("guilds/{gid}"), None)
+                .await
+            {
+                Ok(g) => Some(g),
+                Err(_) => self.guilds.lock().await.get(gid).cloned(),
+            };
+            let Some(guild) = guild_val else {
+                return Ok(None);
+            };
             if let Ok(Value::Array(list)) = self
                 .rest_json(
                     reqwest::Method::GET,
@@ -752,6 +789,7 @@ impl GenericClient for DiscordUserBotClient {
             {
                 let parsed: Vec<GenericChatMember> = list
                     .iter()
+                    .filter(|m| can_member_view_discord_channel(&guild, &perm_channel, m))
                     .filter_map(|m| parse_discord_guild_member("discord", chat_id, m, self_opt))
                     .collect();
                 if !parsed.is_empty() {
@@ -782,7 +820,120 @@ impl GenericClient for DiscordUserBotClient {
     }
 }
 
-pub(crate) fn extract_discord_text_channel_ids(guild: &Value) -> Vec<String> {
+const DISCORD_PERM_ADMINISTRATOR: u64 = 1 << 3;
+const DISCORD_PERM_VIEW_CHANNEL: u64 = 1 << 10;
+
+pub(crate) fn is_discord_thread_channel(channel: &Value) -> bool {
+    matches!(channel.get("type").and_then(|v| v.as_u64()), Some(10..=12))
+}
+
+fn parse_discord_perm_bits(v: Option<&Value>) -> u64 {
+    match v {
+        Some(Value::String(s)) => s.parse::<u64>().unwrap_or(0),
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Compute whether a guild member has `VIEW_CHANNEL` permission for a channel,
+/// following Discord's permission hierarchy (owner -> base roles -> ADMINISTRATOR ->
+/// `@everyone` overwrite -> role overwrites -> member overwrite).
+pub fn can_member_view_discord_channel(guild: &Value, channel: &Value, member: &Value) -> bool {
+    let Some(guild_id) = guild.get("id").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let Some(user_id) = member.pointer("/user/id").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if guild.get("owner_id").and_then(|v| v.as_str()) == Some(user_id) {
+        return true;
+    }
+
+    // Build role_id -> permission bits map from guild.roles
+    let mut role_perms: HashMap<&str, u64> = HashMap::new();
+    let Some(roles) = guild.get("roles").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    for r in roles {
+        if let Some(rid) = r.get("id").and_then(|v| v.as_str()) {
+            role_perms.insert(rid, parse_discord_perm_bits(r.get("permissions")));
+        }
+    }
+
+    let member_roles: Vec<&str> = member
+        .get("roles")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+
+    let mut perms = *role_perms.get(guild_id).unwrap_or(&0);
+    for rid in &member_roles {
+        if let Some(bits) = role_perms.get(rid) {
+            perms |= *bits;
+        }
+    }
+    if (perms & DISCORD_PERM_ADMINISTRATOR) != 0 {
+        return true;
+    }
+
+    // Resolve parent channel overwrites if this is a thread inside a cached guild
+    let effective_channel = if is_discord_thread_channel(channel) {
+        channel
+            .get("parent_id")
+            .and_then(|v| v.as_str())
+            .and_then(|pid| {
+                guild
+                    .get("channels")
+                    .and_then(|v| v.as_array())
+                    .and_then(|chs| chs.iter().find(|c| c.get("id").and_then(|v| v.as_str()) == Some(pid)))
+            })
+            .unwrap_or(channel)
+    } else {
+        channel
+    };
+
+    if let Some(overwrites) = effective_channel
+        .get("permission_overwrites")
+        .and_then(|v| v.as_array())
+    {
+        // 1. @everyone overwrite (id == guild_id)
+        if let Some(ow) = overwrites
+            .iter()
+            .find(|o| o.get("id").and_then(|v| v.as_str()) == Some(guild_id))
+        {
+            perms &= !parse_discord_perm_bits(ow.get("deny"));
+            perms |= parse_discord_perm_bits(ow.get("allow"));
+        }
+
+        // 2. Role-specific overwrites
+        let mut role_allow = 0u64;
+        let mut role_deny = 0u64;
+        for ow in overwrites {
+            let Some(ow_id) = ow.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if member_roles.contains(&ow_id) {
+                role_allow |= parse_discord_perm_bits(ow.get("allow"));
+                role_deny |= parse_discord_perm_bits(ow.get("deny"));
+            }
+        }
+        perms &= !role_deny;
+        perms |= role_allow;
+
+        // 3. Member-specific overwrite (id == user_id)
+        if let Some(ow) = overwrites
+            .iter()
+            .find(|o| o.get("id").and_then(|v| v.as_str()) == Some(user_id))
+        {
+            perms &= !parse_discord_perm_bits(ow.get("deny"));
+            perms |= parse_discord_perm_bits(ow.get("allow"));
+        }
+    }
+
+    (perms & DISCORD_PERM_VIEW_CHANNEL) != 0
+}
+
+pub(crate) fn extract_discord_text_channels(guild: &Value) -> Vec<&Value> {
     guild
         .get("channels")
         .and_then(|v| v.as_array())
@@ -794,7 +945,6 @@ pub(crate) fn extract_discord_text_channel_ids(guild: &Value) -> Vec<String> {
                         Some(0 | 5 | 10 | 11 | 12) | None
                     )
                 })
-                .filter_map(|c| c.get("id").and_then(|v| v.as_str()).map(ToOwned::to_owned))
                 .collect()
         })
         .unwrap_or_default()
@@ -863,15 +1013,19 @@ pub(crate) fn emit_discord_guild_members(
     if raw_members.is_empty() {
         return;
     }
-    for ch_id in extract_discord_text_channel_ids(guild) {
+    for ch in extract_discord_text_channels(guild) {
+        let Some(ch_id) = ch.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
         let parsed: Vec<GenericChatMember> = raw_members
             .iter()
-            .filter_map(|m| parse_discord_guild_member(client_name, &ch_id, m, self_user_id))
+            .filter(|m| can_member_view_discord_channel(guild, ch, m))
+            .filter_map(|m| parse_discord_guild_member(client_name, ch_id, m, self_user_id))
             .collect();
         if !parsed.is_empty() {
             let _ = tx.send(ClientEvent::ChatMembers {
                 client_name: client_name.to_string(),
-                chat_id: ch_id,
+                chat_id: ch_id.to_string(),
                 members: parsed,
             });
         }

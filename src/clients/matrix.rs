@@ -1,13 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use scraper::Html;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 use uuid::Uuid;
 
 use crate::matrix_federation::{InviteCallback, MatrixFederationServer, PuppetProfileInput};
@@ -39,6 +39,32 @@ impl std::fmt::Display for MatrixApiError {
 
 impl std::error::Error for MatrixApiError {}
 
+#[derive(Debug, Clone)]
+struct PuppetSyncTask {
+    room_id: String,
+    member: GenericChatMember,
+    action: ChatMembershipAction,
+    attempts: u8,
+    not_before: Instant,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct PuppetSyncQueueState {
+    queue: VecDeque<PuppetSyncTask>,
+    next_seq: u64,
+    worker_running: bool,
+    in_flight: bool,
+}
+
+impl PuppetSyncQueueState {
+    fn sort_by_schedule(&mut self) {
+        let mut items: Vec<PuppetSyncTask> = self.queue.drain(..).collect();
+        items.sort_by_key(|t| (t.not_before, t.seq));
+        self.queue = items.into();
+    }
+}
+
 pub struct MatrixUserBotClient {
     base_url: String,
     access_token: String,
@@ -52,6 +78,9 @@ pub struct MatrixUserBotClient {
     outgoing_reaction_users: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     puppet_sent_reactions: Arc<Mutex<HashMap<String, (String, String)>>>,
     federation: Arc<Mutex<Option<Arc<MatrixFederationServer>>>>,
+    puppet_sync: Arc<Mutex<PuppetSyncQueueState>>,
+    puppet_sync_wake: Arc<Notify>,
+    puppet_sync_drained: Arc<Notify>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
@@ -85,6 +114,9 @@ impl MatrixUserBotClient {
             outgoing_reaction_users: Arc::new(Mutex::new(HashMap::new())),
             puppet_sent_reactions: Arc::new(Mutex::new(HashMap::new())),
             federation: Arc::new(Mutex::new(None)),
+            puppet_sync: Arc::new(Mutex::new(PuppetSyncQueueState::default())),
+            puppet_sync_wake: Arc::new(Notify::new()),
+            puppet_sync_drained: Arc::new(Notify::new()),
             stop_tx: Mutex::new(None),
         })
     }
@@ -97,35 +129,43 @@ impl MatrixUserBotClient {
         self.federation.lock().await.clone()
     }
 
-    pub async fn invite_user(&self, room_id: &str, user_id: &str) -> Result<()> {
+    pub async fn invite_user_once(&self, room_id: &str, user_id: &str) -> Result<()> {
         let enc_room = percent_encode_segment(room_id);
         let path = format!("/_matrix/client/v3/rooms/{enc_room}/invite");
-        for attempt in 0..=5u8 {
-            match self
-                .request_json(
-                    reqwest::Method::POST,
-                    &path,
-                    Some(&json!({ "user_id": user_id })),
-                )
-                .await
-            {
-                Ok(_) => return Ok(()),
+        match self
+            .request_json(
+                reqwest::Method::POST,
+                &path,
+                Some(&json!({ "user_id": user_id })),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                if let Some(me) = err.downcast_ref::<MatrixApiError>() {
+                    if me.errcode == "M_FORBIDDEN"
+                        && me.error.to_ascii_lowercase().contains("already in the room")
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn invite_user(&self, room_id: &str, user_id: &str) -> Result<()> {
+        for attempt in 0..=2u8 {
+            match self.invite_user_once(room_id, user_id).await {
+                Ok(()) => return Ok(()),
                 Err(err) => {
                     if let Some(me) = err.downcast_ref::<MatrixApiError>() {
                         if (me.status_code == 429 || me.errcode == "M_LIMIT_EXCEEDED")
-                            && attempt < 5
+                            && attempt < 2
                         {
-                            let wait = me
-                                .retry_after_ms
-                                .unwrap_or(2000 * (attempt as u64 + 1))
-                                .clamp(300, 30_000);
-                            tokio::time::sleep(Duration::from_millis(wait + 250)).await;
+                            let wait = me.retry_after_ms.unwrap_or(1500).clamp(50, 10_000);
+                            tokio::time::sleep(Duration::from_millis(wait + 100)).await;
                             continue;
-                        }
-                        if me.errcode == "M_FORBIDDEN"
-                            && me.error.to_ascii_lowercase().contains("already in the room")
-                        {
-                            return Ok(());
                         }
                     }
                     return Err(err);
@@ -140,6 +180,229 @@ impl MatrixUserBotClient {
         Box::new(move |room_id, user_id| {
             Box::pin(async move { client.invite_user(&room_id, &user_id).await })
         })
+    }
+
+    fn make_nonblocking_invite_callback(&self) -> InviteCallback<'static> {
+        let client = self.share_handle();
+        Box::new(move |room_id, user_id| {
+            Box::pin(async move { client.invite_user_once(&room_id, &user_id).await })
+        })
+    }
+
+    async fn enqueue_puppet_sync_task(
+        &self,
+        room_id: String,
+        member: GenericChatMember,
+        action: ChatMembershipAction,
+    ) {
+        let should_spawn = {
+            let mut st = self.puppet_sync.lock().await;
+            // Replace any pending task for the same (room_id, source_client, user_id)
+            st.queue.retain(|t| {
+                !(t.room_id == room_id
+                    && t.member.client_name == member.client_name
+                    && t.member.user_id == member.user_id)
+            });
+            let seq = st.next_seq;
+            st.next_seq = st.next_seq.wrapping_add(1);
+            st.queue.push_back(PuppetSyncTask {
+                room_id,
+                member,
+                action,
+                attempts: 0,
+                not_before: Instant::now(),
+                seq,
+            });
+            st.sort_by_schedule();
+            if st.worker_running {
+                false
+            } else {
+                st.worker_running = true;
+                true
+            }
+        };
+        if should_spawn {
+            let worker = self.share_handle();
+            tokio::spawn(async move {
+                worker.run_puppet_sync_worker().await;
+            });
+        } else {
+            self.puppet_sync_wake.notify_one();
+        }
+    }
+
+    pub async fn flush_puppet_sync_queue(&self) {
+        loop {
+            let notified = self.puppet_sync_drained.notified();
+            {
+                let st = self.puppet_sync.lock().await;
+                if st.queue.is_empty() && !st.in_flight && !st.worker_running {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    async fn run_puppet_sync_worker(&self) {
+        loop {
+            let next_task = {
+                let mut st = self.puppet_sync.lock().await;
+                if st.queue.is_empty() {
+                    st.in_flight = false;
+                    st.worker_running = false;
+                    self.puppet_sync_drained.notify_waiters();
+                    return;
+                }
+                let now = Instant::now();
+                // Queue is kept sorted by (not_before, seq), so front is always earliest ready
+                if st.queue.front().is_some_and(|t| t.not_before <= now) {
+                    st.in_flight = true;
+                    Ok(st.queue.pop_front().expect("non-empty queue"))
+                } else {
+                    let earliest = st
+                        .queue
+                        .front()
+                        .map(|t| t.not_before)
+                        .unwrap_or(now);
+                    st.in_flight = false;
+                    Err(earliest.saturating_duration_since(now))
+                }
+            };
+
+            let task = match next_task {
+                Ok(t) => t,
+                Err(wait) => {
+                    // Wait like setTimeout until earliest retry time, or wake early if a new task arrives
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait.max(Duration::from_millis(10))) => {}
+                        _ = self.puppet_sync_wake.notified() => {}
+                    }
+                    continue;
+                }
+            };
+
+            let requeue_delay = self.execute_puppet_sync_task(&task).await;
+            if let Some(delay) = requeue_delay {
+                let mut st = self.puppet_sync.lock().await;
+                st.in_flight = false;
+                let retry_at = Instant::now() + delay;
+                // Defer all pending tasks of this source platform to the tail, ordered by retry time
+                for pending in &mut st.queue {
+                    if pending.member.client_name == task.member.client_name
+                        && pending.not_before < retry_at
+                    {
+                        pending.not_before = retry_at;
+                    }
+                }
+                if task.attempts < 10 {
+                    let seq = st.next_seq;
+                    st.next_seq = st.next_seq.wrapping_add(1);
+                    st.queue.push_back(PuppetSyncTask {
+                        room_id: task.room_id,
+                        member: task.member,
+                        action: task.action,
+                        attempts: task.attempts + 1,
+                        not_before: retry_at,
+                        seq,
+                    });
+                } else {
+                    tracing::warn!(
+                        "[MatrixUserBotClient] Dropping rate-limited puppet task {}:{} in {} after {} attempts",
+                        task.member.client_name,
+                        task.member.user_id,
+                        task.room_id,
+                        task.attempts
+                    );
+                }
+                st.sort_by_schedule();
+            } else {
+                self.puppet_sync.lock().await.in_flight = false;
+            }
+        }
+    }
+
+    async fn execute_puppet_sync_task(&self, task: &PuppetSyncTask) -> Option<Duration> {
+        let fed = self.get_federation().await?;
+        if task.member.client_name == "matrix" || task.member.user_id.trim().is_empty() {
+            return None;
+        }
+        match task.action {
+            ChatMembershipAction::Join => {
+                let input = puppet_profile_from_member(&task.member);
+                let mxid = fed.build_puppet_mxid(&input.source_client, &input.source_user_id);
+                let formatted =
+                    fed.format_puppet_displayname(&input.source_client, &input.displayname);
+                let already_synced = fed
+                    .store
+                    .get_puppet_membership(&mxid, &task.room_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| {
+                        m.membership == "join"
+                            && m.last_displayname.as_deref() == Some(formatted.as_str())
+                    });
+                if already_synced {
+                    return None;
+                }
+                let via = self.via_server_name().await;
+                match fed
+                    .ensure_puppet_joined(
+                        &task.room_id,
+                        &input,
+                        via.as_deref(),
+                        Some(self.make_nonblocking_invite_callback()),
+                    )
+                    .await
+                {
+                    Ok(_) => None,
+                    Err(err) => {
+                        if let Some(delay) = extract_matrix_429_delay(&err, task.attempts) {
+                            tracing::info!(
+                                "[MatrixUserBotClient] 429 rate-limited pre-join {}:{} in {}, deferring to queue tail ({}ms)",
+                                task.member.client_name,
+                                task.member.user_id,
+                                task.room_id,
+                                delay.as_millis()
+                            );
+                            return Some(delay);
+                        }
+                        tracing::warn!(
+                            "[MatrixUserBotClient] Pre-provision puppet for {}:{} in {} failed: {err:#}",
+                            task.member.client_name,
+                            task.member.user_id,
+                            task.room_id
+                        );
+                        None
+                    }
+                }
+            }
+            ChatMembershipAction::Leave => {
+                let mxid =
+                    fed.build_puppet_mxid(&task.member.client_name, &task.member.user_id);
+                let is_joined = fed
+                    .store
+                    .get_puppet_membership(&mxid, &task.room_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| m.membership == "join");
+                if !is_joined {
+                    return None;
+                }
+                if let Err(err) = fed.leave_room(&task.room_id, &mxid).await {
+                    if let Some(delay) = extract_matrix_429_delay(&err, task.attempts) {
+                        return Some(delay);
+                    }
+                    tracing::warn!(
+                        "[MatrixUserBotClient] Remove puppet {mxid} from {} failed: {err:#}",
+                        task.room_id
+                    );
+                }
+                None
+            }
+        }
     }
 
     async fn via_server_name(&self) -> Option<String> {
@@ -180,6 +443,9 @@ impl MatrixUserBotClient {
             outgoing_reaction_users: Arc::clone(&self.outgoing_reaction_users),
             puppet_sent_reactions: Arc::clone(&self.puppet_sent_reactions),
             federation: Arc::clone(&self.federation),
+            puppet_sync: Arc::clone(&self.puppet_sync),
+            puppet_sync_wake: Arc::clone(&self.puppet_sync_wake),
+            puppet_sync_drained: Arc::clone(&self.puppet_sync_drained),
             stop_tx: Mutex::new(None),
         })
     }
@@ -504,6 +770,24 @@ impl MatrixUserBotClient {
             ..Default::default()
         })
     }
+}
+
+fn extract_matrix_429_delay(err: &anyhow::Error, attempts: u8) -> Option<Duration> {
+    if let Some(me) = err.downcast_ref::<MatrixApiError>() {
+        if me.status_code == 429 || me.errcode == "M_LIMIT_EXCEEDED" {
+            let ms = me
+                .retry_after_ms
+                .unwrap_or(3000 * (attempts as u64 + 1))
+                .clamp(50, 60_000);
+            return Some(Duration::from_millis(ms + 50));
+        }
+    }
+    let msg = err.to_string();
+    if msg.contains("429") || msg.contains("M_LIMIT_EXCEEDED") {
+        let ms = (3000 * (attempts as u64 + 1)).clamp(500, 60_000);
+        return Some(Duration::from_millis(ms));
+    }
+    None
 }
 
 fn puppet_profile_from_member(member: &GenericChatMember) -> PuppetProfileInput {
@@ -1373,47 +1657,19 @@ impl GenericClient for MatrixUserBotClient {
         _source_client: &str,
         members: &[GenericChatMember],
     ) -> Result<()> {
-        let Some(fed) = self.get_federation().await else {
+        if self.get_federation().await.is_none() {
             return Ok(());
-        };
-        let via = self.via_server_name().await;
+        }
         for member in members {
             if member.client_name == "matrix" || member.user_id.trim().is_empty() {
                 continue;
             }
-            let input = puppet_profile_from_member(member);
-            let mxid = fed.build_puppet_mxid(&input.source_client, &input.source_user_id);
-            let formatted = fed.format_puppet_displayname(&input.source_client, &input.displayname);
-            let already_synced = fed
-                .store
-                .get_puppet_membership(&mxid, chat_id)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|m| {
-                    m.membership == "join" && m.last_displayname.as_deref() == Some(formatted.as_str())
-                });
-            if already_synced {
-                continue;
-            }
-            if let Err(err) = fed
-                .ensure_puppet_joined(
-                    chat_id,
-                    &input,
-                    via.as_deref(),
-                    Some(self.make_invite_callback()),
-                )
-                .await
-            {
-                tracing::warn!(
-                    "[MatrixUserBotClient] Pre-provision puppet for {}:{} in {} failed: {err:#}",
-                    member.client_name,
-                    member.user_id,
-                    chat_id
-                );
-            }
-            // Pace batch pre-provisioning gently to avoid exhausting remote HS invite rate limits
-            tokio::time::sleep(Duration::from_millis(1200)).await;
+            self.enqueue_puppet_sync_task(
+                chat_id.to_string(),
+                member.clone(),
+                ChatMembershipAction::Join,
+            )
+            .await;
         }
         Ok(())
     }
@@ -1423,52 +1679,14 @@ impl GenericClient for MatrixUserBotClient {
         chat_id: &str,
         event: &GenericChatMemberEvent,
     ) -> Result<()> {
-        let Some(fed) = self.get_federation().await else {
+        if self.get_federation().await.is_none() {
             return Ok(());
-        };
+        }
         if event.member.client_name == "matrix" || event.member.user_id.trim().is_empty() {
             return Ok(());
         }
-        match event.action {
-            ChatMembershipAction::Join => {
-                let input = puppet_profile_from_member(&event.member);
-                let via = self.via_server_name().await;
-                if let Err(err) = fed
-                    .ensure_puppet_joined(
-                        chat_id,
-                        &input,
-                        via.as_deref(),
-                        Some(self.make_invite_callback()),
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        "[MatrixUserBotClient] Pre-join puppet for {}:{} in {} failed: {err:#}",
-                        event.member.client_name,
-                        event.member.user_id,
-                        chat_id
-                    );
-                }
-            }
-            ChatMembershipAction::Leave => {
-                let mxid =
-                    fed.build_puppet_mxid(&event.member.client_name, &event.member.user_id);
-                let is_joined = fed
-                    .store
-                    .get_puppet_membership(&mxid, chat_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|m| m.membership == "join");
-                if is_joined {
-                    if let Err(err) = fed.leave_room(chat_id, &mxid).await {
-                        tracing::warn!(
-                            "[MatrixUserBotClient] Remove puppet {mxid} from {chat_id} failed: {err:#}"
-                        );
-                    }
-                }
-            }
-        }
+        self.enqueue_puppet_sync_task(chat_id.to_string(), event.member.clone(), event.action)
+            .await;
         Ok(())
     }
 
