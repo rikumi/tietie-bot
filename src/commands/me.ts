@@ -8,8 +8,8 @@ export const handleSlashCommand = async (message: GenericMessage) => {
   const content = message.text!.trim().replace(/^.*?\s+/, '');
   if (!content) return;
   const shouldAutodel = await isAutodelEnabled(message.userId);
-  if (shouldAutodel) {
-    telegram.bot.telegram.deleteMessage(message.chatId, Number(message.messageId)).catch();
+  if (shouldAutodel && message.clientName === 'telegram') {
+    telegram.bot.telegram.deleteMessage(message.chatId, Number(message.messageId)).catch(() => {});
   }
   return `${message.userDisplayName} ${content}！`;
 };

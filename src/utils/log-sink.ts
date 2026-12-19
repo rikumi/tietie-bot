@@ -18,6 +18,7 @@ const MAX_ENTRY_CHARS = 1500;
 const MAX_BUFFERED_CHARS = 64 * 1024;
 const LEVEL_TAGS: Record<ConsoleMethod, string> = { log: '', info: '', warn: '⚠️ ', error: '❌ ' };
 const BOT_TOKEN_PATTERN = /\b\d{6,}:[A-Za-z0-9_-]{30,}/g;
+const NODE_DEPRECATION_WARNING_PATTERN = /^\(node:\d+\) \[DEP\d+\] DeprecationWarning:/;
 
 export const installLogSink = (options: LogSinkOptions): LogSink => {
   const methods: ConsoleMethod[] = options.level === 'all' ? ['log', 'info', 'warn', 'error'] : ['warn', 'error'];
@@ -44,6 +45,7 @@ export const installLogSink = (options: LogSinkOptions): LogSink => {
 
   const enqueue = (method: ConsoleMethod, args: unknown[]) => {
     let entry = redact(util.formatWithOptions({ colors: false, depth: 3, breakLength: 120 }, ...args));
+    if (NODE_DEPRECATION_WARNING_PATTERN.test(entry)) return;
     if (entry.length > MAX_ENTRY_CHARS) entry = `${entry.slice(0, MAX_ENTRY_CHARS)}… (+${entry.length - MAX_ENTRY_CHARS})`;
     entry = LEVEL_TAGS[method] + entry;
     buffer.push(entry);

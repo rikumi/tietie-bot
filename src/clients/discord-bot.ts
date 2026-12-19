@@ -19,7 +19,6 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
     this.client = new discord.Client({
       intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
     });
-    this.botReady = new Promise((r) => this.client!.on(Events.ClientReady, () => r()));
 
     this.client.on(Events.MessageCreate, async (message) => {
       if (message.author.id === this.client?.user?.id || (!message.content && !message.attachments?.size)) return;
@@ -37,7 +36,14 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
     this.client.on(Events.MessageReactionAdd, emitReaction());
     this.client.on(Events.MessageReactionRemove, emitReaction(true));
 
-    this.client.login(config['discord-bot'].token);
+    this.botReady = new Promise<void>((resolve, reject) => {
+      this.client!.once(Events.ClientReady, () => resolve());
+      this.client!.login(config['discord-bot'].token).catch((err) => {
+        this.client?.destroy();
+        this.client = undefined;
+        reject(err);
+      });
+    });
     await this.botReady;
     console.log(`[DiscordBotClient] Started! Bot invite link: ${this.getInviteLink()}`);
   }
@@ -74,10 +80,15 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
 
   public async sendMessage(message: MessageToSend): Promise<GenericMessage> {
     const { target, isWebhook, content, reply } = await this.resolveTarget(message, true);
+    const hasExtraPayload = Boolean(
+      message.platformMessageExtra?.files?.length ||
+      message.platformMessageExtra?.embeds?.length ||
+      message.platformMessageExtra?.stickers?.length,
+    );
     const sent = await target.send({
       username: isWebhook ? message.bridgedMessage?.userDisplayName : undefined,
       avatarURL: isWebhook ? message.bridgedMessage?.userAvatarUrl : undefined,
-      content,
+      content: content || (hasExtraPayload ? undefined : '[空消息]'),
       reply,
       ...message.platformMessageExtra,
     });
@@ -86,8 +97,9 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
 
   public async editMessage(message: MessageToEdit): Promise<void> {
     const { target, content, reply } = await this.resolveTarget(message, false);
+    if (!content && !message.platformMessageExtra) return;
     const edit = target instanceof Webhook ? target.editMessage.bind(target) : target.messages.edit.bind(target.messages);
-    await edit(message.messageId, { content, reply, ...message.platformMessageExtra });
+    await edit(message.messageId, { content: content || undefined, reply, ...message.platformMessageExtra });
   }
 
   public async applyReaction(reaction: GenericMessageReaction) {
@@ -113,13 +125,20 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
     await this.rest?.put(Routes.applicationCommands(config['discord-bot'].clientId), { body: [] });
   }
 
+  public async getChatTitle(chatId: string): Promise<string | undefined> {
+    const channel: any = await this.client?.channels.fetch(chatId);
+    if (!channel) return undefined;
+    if (channel.guild?.name && channel.name) return `${channel.guild.name} / #${channel.name}`;
+    return channel.name || undefined;
+  }
+
   public getInviteLink() {
     return `https://discordapp.com/oauth2/authorize?client_id=${config['discord-bot'].clientId}&permissions=8533303838112832&scope=bot`;
   }
 
   private async transformMessage(message: Message): Promise<GenericMessage> {
     const attachments = [...message.attachments.values()];
-    const reference = message.reference ? await message.fetchReference() : undefined;
+    const reference = message.reference ? await message.fetchReference().catch(() => undefined) : undefined;
     const name = message.author?.globalName ?? message.author?.username;
     return {
       clientName: 'discord-bot',

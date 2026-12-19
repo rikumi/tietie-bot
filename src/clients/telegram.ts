@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events';
+import https from 'https';
 import { Context, Telegraf } from 'telegraf';
 import type { ChatMemberUpdated, Message, MessageEntity, MessageReactionUpdated, TelegramEmoji, Update, User } from 'telegraf/types';
 import mime from 'mime-types';
@@ -43,8 +44,10 @@ const toTelegramEntities = (entities?: GenericMessageEntity[]) =>
     offset: e.offset, length: e.length, url: e.url, language: e.codeLanguage,
   }));
 
+const telegramApiAgent = new https.Agent({ keepAlive: true, autoSelectFamilyAttemptTimeout: 5000 });
+
 export class TelegramBotClient extends EventEmitter implements GenericClient<Message, User, any> {
-  public bot: Telegraf<Context<Update>> = new Telegraf(config.telegram.token);
+  public bot: Telegraf<Context<Update>> = new Telegraf(config.telegram.token, { telegram: { agent: telegramApiAgent } });
   private reactions = new ReactionStack();
 
   public constructor() {
@@ -67,7 +70,9 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
   }
 
   public async start(): Promise<void> {
-    this.bot.launch({ allowedUpdates: ['message', 'edited_message', 'chat_member', 'poll', 'message_reaction'] });
+    this.bot
+      .launch({ allowedUpdates: ['message', 'edited_message', 'chat_member', 'poll', 'message_reaction'] })
+      .catch((e) => console.error('[TelegramBotClient] Polling launch failed:', e));
   }
 
   public async stop(): Promise<void> {
@@ -81,69 +86,127 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
     }
   }
 
-  public async sendMessage(message: MessageToSend): Promise<GenericMessage> {
-    try {
-      this.applyPrefix(message);
-      const method = ({
-        sticker: 'sendSticker',
-        photo: (message.media?.size ?? 0) < 5000000 ? 'sendPhoto' : 'sendDocument',
-        video: 'sendVideo',
-        file: 'sendDocument',
-      } as const)[message.media?.type as 'sticker' | 'photo' | 'video' | 'file'] ?? 'sendMessage';
-
-      const options = {
-        reply_to_message_id: message.messageIdReplied ? Number(message.messageIdReplied) : undefined,
-        caption: message.media ? message.text : undefined,
-        [message.media ? 'caption_entities' : 'entities']: toTelegramEntities(message.entities),
-        disable_notification: true,
-        ...message.platformMessageExtra,
-      };
-      const content = message.media?.telegramFileId ?? message.media?.url ?? message.text;
-      const sent = await (this.bot.telegram as any)[method](message.chatId, content, options);
-      if (message.media?.type === 'sticker') {
-        const second = await this.bot.telegram.sendMessage(message.chatId, message.text, options);
-        return { ...message, ...(await this.transformMessage(sent)), mediaMessageId: String(sent.message_id), messageId: String(second.message_id) };
+  private async callWithRateLimitRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await fn();
+      } catch (e: any) {
+        const retryAfter = Number(e?.response?.parameters?.retry_after);
+        if (e?.response?.error_code !== 429 || !Number.isFinite(retryAfter) || retryAfter > 15 || attempt >= maxRetries) {
+          throw e;
+        }
+        await new Promise((r) => setTimeout(r, Math.max(retryAfter, 1) * 1000 + 500));
       }
-      const result: GenericMessage = { ...message, ...(await this.transformMessage(sent)) };
-      this.emit('sent-message', result);
-      return result;
-    } catch (e) {
-      console.error('TelegramBotClient Error sending message', e);
-      throw e;
     }
+  }
+
+  private isTelegramRemoteUrlFetchError(e: any): boolean {
+    const desc = String(e?.response?.description ?? e?.message ?? '');
+    return e?.response?.error_code === 400 && /failed to get HTTP URL content|wrong file identifier\/HTTP URL specified/i.test(desc);
+  }
+
+  public async sendMessage(message: MessageToSend): Promise<GenericMessage> {
+    this.applyPrefix(message);
+    const method = ({
+      sticker: 'sendSticker',
+      photo: (message.media?.size ?? 0) < 5000000 ? 'sendPhoto' : 'sendDocument',
+      video: 'sendVideo',
+      file: 'sendDocument',
+    } as const)[message.media?.type as 'sticker' | 'photo' | 'video' | 'file'] ?? 'sendMessage';
+
+    const options = {
+      reply_to_message_id: message.messageIdReplied ? Number(message.messageIdReplied) : undefined,
+      caption: message.media ? message.text : undefined,
+      [message.media ? 'caption_entities' : 'entities']: toTelegramEntities(message.entities),
+      disable_notification: true,
+      ...message.platformMessageExtra,
+    };
+    const content = message.media?.telegramFileId ?? message.media?.url ?? message.text;
+    let sent: any;
+    let fellBackToText = false;
+    try {
+      sent = await this.callWithRateLimitRetry(() => (this.bot.telegram as any)[method](message.chatId, content, options));
+    } catch (e) {
+      if (!message.media || !this.isTelegramRemoteUrlFetchError(e)) throw e;
+      if (message.media.fetchData) {
+        try {
+          const source = await message.media.fetchData();
+          sent = await this.callWithRateLimitRetry(() =>
+            (this.bot.telegram as any)[method](message.chatId, { source }, options),
+          );
+        } catch (uploadErr) {
+          console.warn('[TelegramBotClient] Direct media upload fallback failed, falling back to link:', (uploadErr as any)?.message ?? uploadErr);
+        }
+      }
+      if (!sent) {
+        fellBackToText = true;
+        const fallbackText = `${message.text} ${message.media.url ?? ''}`.trim();
+        sent = await this.callWithRateLimitRetry(() =>
+          this.bot.telegram.sendMessage(message.chatId, fallbackText, {
+            reply_to_message_id: options.reply_to_message_id,
+            entities: toTelegramEntities(message.entities),
+            disable_notification: true,
+            ...message.platformMessageExtra,
+          }),
+        );
+      }
+    }
+    if (message.media?.type === 'sticker' && !fellBackToText) {
+      const second = await this.callWithRateLimitRetry(() => this.bot.telegram.sendMessage(message.chatId, message.text, options));
+      return { ...message, ...(await this.transformMessage(sent)), mediaMessageId: String(sent.message_id), messageId: String(second.message_id) };
+    }
+    const result: GenericMessage = { ...message, ...(await this.transformMessage(sent)) };
+    this.emit('sent-message', result);
+    return result;
   }
 
   public async editMessage(message: MessageToEdit): Promise<void> {
     this.applyPrefix(message);
     const entities = toTelegramEntities(message.entities);
     if (!message.media) {
-      await this.bot.telegram.editMessageText(message.chatId, Number(message.messageId), undefined, message.text, { entities });
+      await this.callWithRateLimitRetry(() =>
+        this.bot.telegram.editMessageText(message.chatId, Number(message.messageId), undefined, message.text, { entities }),
+      );
       return;
     }
     if (message.media.type === 'sticker') return;
-    await this.bot.telegram.editMessageMedia(message.chatId, Number(message.messageId), undefined, {
-      type: message.media.type === 'file' ? 'document' : message.media.type,
-      media: message.media.url!,
-      caption: message.text,
-      caption_entities: entities,
-    });
+    const mediaType = message.media.type === 'file' ? 'document' : message.media.type;
+    const mediaUrl = message.media.url!;
+    await this.callWithRateLimitRetry(() =>
+      this.bot.telegram.editMessageMedia(message.chatId, Number(message.messageId), undefined, {
+        type: mediaType,
+        media: mediaUrl,
+        caption: message.text,
+        caption_entities: entities,
+      }),
+    );
   }
 
   public async applyReaction(reaction: GenericMessageReaction) {
     if (reaction.isRetracted) return await this.retractReaction(reaction);
     const { chatId, messageId, reaction: emoji } = reaction;
     this.reactions.push(`${chatId}|${messageId}`, emoji);
-    await this.bot.telegram.setMessageReaction(chatId, Number(messageId), [{ type: 'emoji', emoji: toTelegramReactionEmoji(emoji) }]);
+    await this.callWithRateLimitRetry(() =>
+      this.bot.telegram.setMessageReaction(chatId, Number(messageId), [{ type: 'emoji', emoji: toTelegramReactionEmoji(emoji) }]),
+    );
   }
 
   public async retractReaction(reaction: GenericMessageReaction) {
     const { chatId, messageId, reaction: emoji } = reaction;
     const last = this.reactions.remove(`${chatId}|${messageId}`, emoji);
-    await this.bot.telegram.setMessageReaction(chatId, Number(messageId), last ? [{ type: 'emoji', emoji: toTelegramReactionEmoji(last) }] : []);
+    await this.callWithRateLimitRetry(() =>
+      this.bot.telegram.setMessageReaction(chatId, Number(messageId), last ? [{ type: 'emoji', emoji: toTelegramReactionEmoji(last) }] : []),
+    );
   }
 
   public async setCommandList(commandList: { command: string; description: string }[]): Promise<void> {
     await this.bot.telegram.setMyCommands(commandList);
+  }
+
+  public async getChatTitle(chatId: string): Promise<string | undefined> {
+    const chat: any = await this.bot.telegram.getChat(chatId);
+    const title = chat?.title || [chat?.first_name, chat?.last_name].filter(Boolean).join(' ') || chat?.username;
+    return typeof title === 'string' && title.trim() ? title.trim() : undefined;
   }
 
   public async transformMessage(message: Message): Promise<GenericMessage> {

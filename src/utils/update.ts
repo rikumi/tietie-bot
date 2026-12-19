@@ -25,8 +25,16 @@ export const unsafeUpdateBot = async (
 
 export const notifyAllUpdateReceivers = async (title: string, content = '') => {
   const receivers = await getUpdateReceivers();
-  await Promise.all(receivers.map((r) => defaultClientSet.sendBotMessage({
-    clientName: r.clientName, chatId: r.chatId, text: `${title}\n\n${content}`.trim(),
-    entities: [{ type: 'bold' as const, offset: 0, length: Buffer.from(title, 'utf16le').length / 2 }],
-  })));
+  await Promise.all(
+    receivers.map((r) =>
+      defaultClientSet
+        .sendBotMessage({
+          clientName: r.clientName,
+          chatId: r.chatId,
+          text: `${title}\n\n${content}`.trim(),
+          entities: [{ type: 'bold' as const, offset: 0, length: Buffer.from(title, 'utf16le').length / 2 }],
+        })
+        .catch((e) => console.error(`[Update] Failed to notify ${r.clientName}:${r.chatId}`, e)),
+    ),
+  );
 };

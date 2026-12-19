@@ -618,6 +618,7 @@ const DEFAULT_MESSAGE_PULL_VERSION = 1788882958;
 const TWITTER_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
 const DEFAULT_POLL_INTERVAL_MS = 5500;
 const MAX_BACKOFF_MS = 60000;
+const AUTH_ERROR_BACKOFF_MS = 5 * 60 * 1000;
 const MAX_RATE_LIMIT_WAIT_MS = 16 * 60 * 1000;
 const MAX_TRACKED_MESSAGES = 5000;
 const MAX_REPLY_QUOTE_CHARS = 500;
@@ -787,11 +788,13 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   private maxSequenceId?: string;
   private messagePullVersion = DEFAULT_MESSAGE_PULL_VERSION;
   private running = false;
+  private initialized = false;
   private pollTimer?: ReturnType<typeof setTimeout>;
   private mediaCachePruneTimer?: ReturnType<typeof setInterval>;
   private ffmpeg?: FfmpegInfo;
   private abortController?: AbortController;
   private consecutiveErrors = 0;
+  private lastPollErrorKey = '';
   private rateLimitRemaining?: number;
   private rateLimitResetMs?: number;
 
@@ -828,7 +831,9 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     this.dispatcher = cfg.proxy ? new ProxyAgent(cfg.proxy) : undefined;
     this.abortController = new AbortController();
     this.running = true;
+    this.initialized = false;
     this.consecutiveErrors = 0;
+    this.lastPollErrorKey = '';
 
     if (cfg.identityPrivateKey) this.identityPrivateKey = await importP256PrivateKey(cfg.identityPrivateKey, 'ECDH');
     if (cfg.signingPrivateKey) this.signingPrivateKey = await importP256PrivateKey(cfg.signingPrivateKey, 'ECDSA');
@@ -839,9 +844,6 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       state.latestKeyVersion = entry.version;
     }
 
-    await this.initializeSession();
-    this.scheduleNextPoll(cfg.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
-
     this.ffmpeg = await probeFfmpeg(cfg.ffmpegPath || 'ffmpeg');
     if (!this.ffmpeg) console.warn('[TwitterGroupClient] ffmpeg not found: GIFs are sent as links and video stickers as still previews');
     else if (!this.ffmpeg.hasLibvpxVp9) console.warn('[TwitterGroupClient] ffmpeg has no libvpx-vp9 decoder: video stickers are converted without transparency');
@@ -850,12 +852,25 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     this.mediaCachePruneTimer = setInterval(() => void this.pruneMediaCache(), MEDIA_CACHE_PRUNE_INTERVAL_MS);
     this.mediaCachePruneTimer.unref();
 
-    const groups = Array.from(this.conversations.values()).filter((c) => c.isGroup);
-    console.log(`[TwitterGroupClient] Started XChat client (${groups.length} group(s) discovered, ${groups.filter((g) => g.latestKeyVersion).length} unlocked)`);
+    const basePollMs = cfg.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    try {
+      await this.initializeSession();
+      this.initialized = true;
+      this.scheduleNextPoll(basePollMs);
+      const groups = Array.from(this.conversations.values()).filter((c) => c.isGroup);
+      console.log(`[TwitterGroupClient] Started XChat client (${groups.length} group(s) discovered, ${groups.filter((g) => g.latestKeyVersion).length} unlocked)`);
+    } catch (e: any) {
+      if (!this.running || e?.name === 'AbortError') return;
+      const retryDelay = this.recordPollFailure(e, basePollMs);
+      this.lastPollErrorKey = `${e?.status ?? ''}:${e?.message ?? e}`;
+      console.warn(`[TwitterGroupClient] Initial session setup failed (will retry in ${retryDelay}ms):`, e?.message ?? e);
+      this.scheduleNextPoll(retryDelay);
+    }
   }
 
   public async stop(): Promise<void> {
     this.running = false;
+    this.initialized = false;
     clearTimeout(this.pollTimer);
     clearInterval(this.mediaCachePruneTimer);
     this.pollTimer = undefined;
@@ -864,6 +879,15 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     this.abortController = undefined;
     await this.dispatcher?.close().catch(() => {});
     this.dispatcher = undefined;
+  }
+
+  public async getChatTitle(chatId: string): Promise<string | undefined> {
+    const conv = this.conversations.get(chatId);
+    if (!conv) return undefined;
+    if (conv.name?.trim()) return conv.name.trim();
+    const otherId = conv.participantIds.find((id) => id !== this.selfUserId);
+    const other = otherId ? this.usersCache.get(otherId) : undefined;
+    return other?.name || other?.screenName || undefined;
   }
 
   private buildSenderFields(senderId: string) {
@@ -884,7 +908,13 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       applyMessageBridgingPrefix(message);
     }
     const keyEntry = this.getLatestConversationKey(message.chatId);
-    if (!keyEntry) throw new Error(`No decrypted conversation key (cKey) available for XChat conversation ${message.chatId}`);
+    if (!keyEntry) {
+      throw new Error(
+        this.initialized
+          ? `No decrypted conversation key (cKey) available for XChat conversation ${message.chatId}`
+          : `TwitterGroupClient session is not initialized yet (waiting for recovery) for XChat conversation ${message.chatId}`,
+      );
+    }
     if (!this.signingPrivateKey || !this.publicKeyVersion) throw new Error('TwitterGroupClient requires signingPrivateKey and publicKeyVersion to send XChat messages');
     if (!this.selfUserId) throw new Error('TwitterGroupClient selfUserId is not resolved');
 
@@ -900,6 +930,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
         break;
       } catch (e: any) {
         console.warn(`[TwitterGroupClient] Upload of the ${candidate.isOriginal ? 'image' : 'still preview'} failed:`, e?.message ?? e);
+        if (e?.status === 401 || e?.status === 403 || e?.status === 429) break;
       }
     }
     if (candidates.length > 0 && attachments.length === 0) console.warn('[TwitterGroupClient] No image could be attached, sending the media as a link');
@@ -1091,6 +1122,13 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   }
 
   public async pollOnce(): Promise<void> {
+    if (!this.initialized) {
+      await this.initializeSession();
+      this.initialized = true;
+      const groups = Array.from(this.conversations.values()).filter((c) => c.isGroup);
+      console.log(`[TwitterGroupClient] Recovered XChat session (${groups.length} group(s) discovered, ${groups.filter((g) => g.latestKeyVersion).length} unlocked)`);
+      return;
+    }
     await this.processInboxPage(await this.fetchInitialXChatPage(this.maxSequenceId), true);
   }
 
@@ -1322,6 +1360,11 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       type: mimeType.startsWith('image/') ? 'photo' : 'file',
       url: `${getServerRoot()}/xmedia/${token}${ext ? `.${ext}` : ''}`,
       mimeType, size: plaintext.length, width: attachment.width, height: attachment.height,
+      fetchData: async () => {
+        const cached = await readXChatMedia(token);
+        if (!cached) throw new Error('cached XChat media has expired');
+        return cached;
+      },
     };
   }
 
@@ -1671,6 +1714,15 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     return cfg.groupOnly !== false ? conv.isGroup : true;
   }
 
+  private recordPollFailure(e: any, base: number): number {
+    this.consecutiveErrors += 1;
+    if (typeof e?.retryAfterMs === 'number' && e.retryAfterMs > 0) {
+      return Math.min(e.retryAfterMs, MAX_RATE_LIMIT_WAIT_MS);
+    }
+    const maxBackoff = e?.status === 401 || e?.status === 403 ? AUTH_ERROR_BACKOFF_MS : MAX_BACKOFF_MS;
+    return Math.min(base * Math.pow(2, Math.min(this.consecutiveErrors, 6)), maxBackoff);
+  }
+
   private scheduleNextPoll(delayMs: number): void {
     if (!this.running) return;
     this.pollTimer = setTimeout(async () => {
@@ -1678,16 +1730,24 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       const base = this.getConfig().pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
       let nextDelay = base;
       try {
+        const hadErrors = this.consecutiveErrors;
         await this.pollOnce();
+        if (hadErrors > 0) console.log(`[TwitterGroupClient] Poll recovered after ${hadErrors} error(s)`);
         this.consecutiveErrors = 0;
+        this.lastPollErrorKey = '';
         nextDelay = this.computeAdaptivePollDelay(base);
       } catch (e: any) {
         if (!this.running || e?.name === 'AbortError') return;
-        this.consecutiveErrors += 1;
-        nextDelay = typeof e?.retryAfterMs === 'number' && e.retryAfterMs > 0
-          ? Math.min(e.retryAfterMs, MAX_RATE_LIMIT_WAIT_MS)
-          : Math.min(base * Math.pow(2, Math.min(this.consecutiveErrors, 5)), MAX_BACKOFF_MS);
-        console.warn(`[TwitterGroupClient] Poll error (retry in ${nextDelay}ms):`, e?.message ?? e);
+        nextDelay = this.recordPollFailure(e, base);
+        const errKey = `${e?.status ?? ''}:${e?.message ?? e}`;
+        const isNewError = errKey !== this.lastPollErrorKey;
+        this.lastPollErrorKey = errKey;
+        const msg = `[TwitterGroupClient] Poll error #${this.consecutiveErrors} (retry in ${nextDelay}ms):`;
+        if (isNewError || this.consecutiveErrors === 1 || this.consecutiveErrors === 3 || this.consecutiveErrors % 10 === 0) {
+          console.warn(msg, e?.message ?? e);
+        } else {
+          console.log(msg, e?.message ?? e);
+        }
       }
       this.scheduleNextPoll(nextDelay);
     }, delayMs);
@@ -1706,7 +1766,26 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     return Math.max(baseInterval, Math.min(Math.ceil(timeUntilReset / usable) + 250, 60000));
   }
 
-  private async xchatRequestJson<T>(url: string, init: UndiciRequestInit = {}, trackPollRateLimit = false): Promise<T> {
+  private summarizeErrorBody(rawBody: string): string {
+    const trimmed = rawBody.trim();
+    if (!trimmed) return '';
+    try {
+      const parsed = JSON.parse(trimmed) as { errors?: Array<{ code?: number; message?: string }>; detail?: string; title?: string };
+      if (Array.isArray(parsed.errors) && parsed.errors.length > 0) {
+        return parsed.errors
+          .map((item) => [item.code !== undefined ? `code=${item.code}` : '', item.message ?? ''].filter(Boolean).join(': '))
+          .filter(Boolean)
+          .join('; ')
+          .slice(0, 200);
+      }
+      if (parsed.title || parsed.detail) return [parsed.title, parsed.detail].filter(Boolean).join(': ').slice(0, 200);
+    } catch {
+      // Non-JSON response (e.g. Cloudflare/HTML)
+    }
+    return trimmed.replace(/\s+/g, ' ').slice(0, 200);
+  }
+
+  private async xchatRequestJson<T>(url: string, init: UndiciRequestInit = {}, trackPollRateLimit = false, allowCsrfRetry = true): Promise<T> {
     const res = await this.fetchImpl(url, {
       ...init,
       headers: {
@@ -1722,9 +1801,10 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     const setCookies: string[] = typeof (res.headers as any).getSetCookie === 'function'
       ? (res.headers as any).getSetCookie()
       : res.headers.get('set-cookie') ? [res.headers.get('set-cookie')!] : [];
+    let ct0Updated = false;
     for (const c of setCookies) {
       const m = /(?:^|;\s*)ct0=([^;]+)/.exec(c);
-      if (m?.[1] && m[1] !== this.ct0) this.ct0 = m[1];
+      if (m?.[1] && m[1] !== this.ct0) { this.ct0 = m[1]; ct0Updated = true; }
     }
     if (trackPollRateLimit) {
       const rem = Number(res.headers.get('x-rate-limit-remaining'));
@@ -1732,15 +1812,25 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       if (res.headers.get('x-rate-limit-remaining') !== null && Number.isFinite(rem)) this.rateLimitRemaining = rem;
       if (res.headers.get('x-rate-limit-reset') !== null && Number.isFinite(rst)) this.rateLimitResetMs = rst * 1000;
     }
+    if (res.status === 403 && ct0Updated && allowCsrfRetry) {
+      await res.body?.cancel().catch(() => {});
+      return await this.xchatRequestJson<T>(url, init, trackPollRateLimit, false);
+    }
     const label = url.split('?')[0];
     if (res.status === 429) {
+      const detail = this.summarizeErrorBody(await res.text().catch(() => ''));
       const rst = res.headers.get('x-rate-limit-reset');
-      const err: any = new Error(`XChat API rate limited (429) on ${label}`);
+      const err: any = new Error(`XChat API rate limited (429) on ${label}${detail ? `: ${detail}` : ''}`);
       err.status = 429;
       err.retryAfterMs = rst ? Math.max(5000, Number(rst) * 1000 - Date.now() + 1500) : 60000;
       throw err;
     }
-    if (!res.ok) { const err: any = new Error(`XChat API request failed (HTTP ${res.status}) on ${label}`); err.status = res.status; throw err; }
+    if (!res.ok) {
+      const detail = this.summarizeErrorBody(await res.text().catch(() => ''));
+      const err: any = new Error(`XChat API request failed (HTTP ${res.status}) on ${label}${detail ? `: ${detail}` : ''}`);
+      err.status = res.status;
+      throw err;
+    }
     return (await res.json()) as T;
   }
 

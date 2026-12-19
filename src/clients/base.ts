@@ -79,6 +79,7 @@ export interface GenericClient<_T = any, _U = any, _V = {}> {
   applyReaction?(reaction: GenericMessageReaction): Promise<void>;
   callOtherBotCommand?(text: string, chatId: string): Promise<void>;
   setCommandList?(commandList: { command: string; description: string }[]): Promise<void>;
+  getChatTitle?(chatId: string): Promise<string | undefined>;
 }
 
 export interface MessageToSend {

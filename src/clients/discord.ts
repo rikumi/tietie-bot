@@ -153,8 +153,9 @@ export class DiscordUserBotClient extends EventEmitter implements GenericClient 
   }
 
   public async sendMessage(message: MessageToSend): Promise<GenericMessage> {
+    const content = this.applyDiscordPrefix(message);
     const body: Record<string, any> = {
-      content: this.applyDiscordPrefix(message),
+      content: content || (message.platformMessageExtra?.embeds?.length || message.platformMessageExtra?.sticker_ids?.length ? '' : '[空消息]'),
       nonce: generateSnowflakeNonce(),
       tts: false,
       flags: 0,
@@ -167,10 +168,24 @@ export class DiscordUserBotClient extends EventEmitter implements GenericClient 
   }
 
   public async editMessage(message: MessageToEdit): Promise<void> {
+    const content = this.applyDiscordPrefix(message);
+    if (!content) return;
     await this.discordRequestJson(`channels/${message.chatId}/messages/${message.messageId}`, {
       method: 'PATCH',
-      body: JSON.stringify({ content: this.applyDiscordPrefix(message) }),
+      body: JSON.stringify({ content }),
     });
+  }
+
+  public async getChatTitle(chatId: string): Promise<string | undefined> {
+    for (const guild of this.guilds.values()) {
+      const ch = guild?.channels?.find((c: any) => c?.id === chatId);
+      if (ch?.name) return guild.name ? `${guild.name} / #${ch.name}` : `#${ch.name}`;
+    }
+    if (!this.token) return undefined;
+    const ch = await this.discordRequestJson<any>(`channels/${chatId}`, { method: 'GET' });
+    if (!ch?.name) return undefined;
+    const guildName = ch.guild_id ? this.guilds.get(ch.guild_id)?.name : undefined;
+    return guildName ? `${guildName} / #${ch.name}` : `#${ch.name}`;
   }
 
   public async callOtherBotCommand(text: string, chatId: string): Promise<void> {
@@ -359,7 +374,8 @@ export class DiscordUserBotClient extends EventEmitter implements GenericClient 
     clearTimeout(this.reconnectTimer);
     this.reconnectAttempts += 1;
     const delayMs = explicitDelayMs ?? Math.min(2000 * Math.pow(2, Math.min(this.reconnectAttempts - 1, 5)), 60000);
-    console.warn(`[DiscordUserBotClient] ${reason}; reconnecting in ${delayMs}ms (resume=${attemptResume})`);
+    const logReconnect = this.reconnectAttempts === 1 && attemptResume ? console.log : console.warn;
+    logReconnect(`[DiscordUserBotClient] ${reason}; reconnecting in ${delayMs}ms (resume=${attemptResume})`);
     this.reconnectTimer = setTimeout(() => { this.reconnectTimer = undefined; this.connectGateway(attemptResume); }, delayMs);
   }
 

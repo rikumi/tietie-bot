@@ -21,6 +21,7 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
   private cachedMedia = new Map<string, string>();
   private recentReceivedReactions = new Map<string, GenericMessageReaction>();
   private recentSentReactions = new Map<string, string>();
+  private outgoingReactionUsers = new Map<string, Set<string>>();
   private pendingMediaUpload?: Promise<void>;
 
   public constructor() {
@@ -42,6 +43,19 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
 
   public async start(): Promise<void> { this.bot?.start(); }
   public async stop(): Promise<void> { this.bot?.stop(); }
+
+  public async getChatTitle(chatId: string): Promise<string | undefined> {
+    if (!this.bot) return undefined;
+    try {
+      const nameState = await this.bot.getRoomStateEvent(chatId, 'm.room.name', '');
+      if (typeof nameState?.name === 'string' && nameState.name.trim()) return nameState.name.trim();
+    } catch {}
+    try {
+      const aliasState = await this.bot.getRoomStateEvent(chatId, 'm.room.canonical_alias', '');
+      if (typeof aliasState?.alias === 'string' && aliasState.alias.trim()) return aliasState.alias.trim();
+    } catch {}
+    return undefined;
+  }
 
   private applyPrefix(message: MessageToSend) {
     if (message.bridgedMessage?.userDisplayName) {
@@ -68,16 +82,29 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
     };
   }
 
+  private async sendEventWithRetry(roomId: string, eventType: string, content: any, maxRetries = 2): Promise<string> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.bot.sendEvent(roomId, eventType, content);
+      } catch (e: any) {
+        const isRateLimited = e?.errcode === 'M_LIMIT_EXCEEDED' || e?.statusCode === 429;
+        if (!isRateLimited || attempt >= maxRetries) throw e;
+        const retryMs = Math.min(Math.max(Number(e?.retryAfterMs ?? e?.body?.retry_after_ms ?? 1500), 200), 10_000);
+        await new Promise((r) => setTimeout(r, retryMs + 100));
+      }
+    }
+  }
+
   public async sendMessage(message: MessageToSend): Promise<GenericMessage> {
     this.applyPrefix(message);
     let mediaMessageId: string | undefined;
     if (message.media) {
       const { matrixType, content } = await this.buildMediaPayload(message.media, '');
-      mediaMessageId = await this.bot.sendEvent(message.chatId, matrixType === 'sticker' ? 'm.sticker' : 'm.room.message', {
+      mediaMessageId = await this.sendEventWithRetry(message.chatId, matrixType === 'sticker' ? 'm.sticker' : 'm.room.message', {
         ...content, 'mx.rkm.tietie-bot.message': message,
       });
     }
-    const messageId = await this.bot.sendEvent(message.chatId, 'm.room.message', {
+    const messageId = await this.sendEventWithRetry(message.chatId, 'm.room.message', {
       body: message.text,
       format: message.entities ? 'org.matrix.custom.html' : undefined,
       formatted_body: message.entities ? this.renderEntitiesToHTML(message.entities, message.text) : message.text,
@@ -96,13 +123,13 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
     this.applyPrefix(message);
     if (message.media && message.mediaMessageId) {
       const { content } = await this.buildMediaPayload(message.media, '[已编辑媒体]');
-      await this.bot.sendEvent(message.chatId, 'm.room.message', {
+      await this.sendEventWithRetry(message.chatId, 'm.room.message', {
         body: '[已编辑媒体]', msgtype: content.msgtype, 'mx.rkm.tietie-bot.message': message,
         'm.new_content': content,
         'm.relates_to': { rel_type: 'm.replace', event_id: message.mediaMessageId },
       });
     }
-    await this.bot.sendEvent(message.chatId, 'm.room.message', {
+    await this.sendEventWithRetry(message.chatId, 'm.room.message', {
       body: `* ${message.text}`, msgtype: 'm.text',
       'm.new_content': {
         body: message.text,
@@ -118,17 +145,41 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
     if (reaction.isRetracted) return await this.retractReaction(reaction);
     const { chatId, messageId, reaction: emoji } = reaction;
     const key = `${messageId}|${emoji}`;
-    const eventId = await this.bot.sendEvent(chatId, 'm.reaction', {
-      'm.relates_to': { rel_type: 'm.annotation', event_id: messageId, key: emoji },
-    });
-    this.recentSentReactions.set(key, eventId);
-    setTimeout(() => this.recentSentReactions.delete(key), 1000 * 60 * 60).unref();
+    const user = reaction.userId ?? '';
+    const users = this.outgoingReactionUsers.get(key) ?? new Set<string>();
+    const alreadySent = users.size > 0 || this.recentSentReactions.has(key);
+    users.add(user);
+    this.outgoingReactionUsers.set(key, users);
+    if (alreadySent) return;
+    try {
+      const eventId = await this.sendEventWithRetry(chatId, 'm.reaction', {
+        'm.relates_to': { rel_type: 'm.annotation', event_id: messageId, key: emoji },
+      });
+      this.recentSentReactions.set(key, eventId);
+      setTimeout(() => {
+        this.recentSentReactions.delete(key);
+        this.outgoingReactionUsers.delete(key);
+      }, 1000 * 60 * 60).unref();
+    } catch (e: any) {
+      if (e?.errcode === 'M_DUPLICATE_ANNOTATION') return;
+      users.delete(user);
+      if (users.size === 0) this.outgoingReactionUsers.delete(key);
+      throw e;
+    }
   }
 
   public async retractReaction(reaction: GenericMessageReaction) {
     const key = `${reaction.messageId}|${reaction.reaction}`;
-    await this.bot.sendEvent(reaction.chatId, 'm.room.redaction', { redacts: this.recentSentReactions.get(key) });
+    const users = this.outgoingReactionUsers.get(key);
+    if (users) {
+      users.delete(reaction.userId ?? '');
+      if (users.size > 0) return;
+      this.outgoingReactionUsers.delete(key);
+    }
+    const eventId = this.recentSentReactions.get(key);
+    if (!eventId) return;
     this.recentSentReactions.delete(key);
+    await this.sendEventWithRetry(reaction.chatId, 'm.room.redaction', { redacts: eventId });
   }
 
   private async transformMessage(message: any, roomId: string): Promise<GenericMessage> {
@@ -160,7 +211,7 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
     if (result.media?.url) {
       try {
         const res = await fetch(media!.url, { method: 'HEAD' });
-        console.warn('MatrixUserBotClient HEAD media finished:', res.status);
+        console.log('MatrixUserBotClient HEAD media finished:', res.status);
       } catch (e) {
         console.warn('MatrixUserBotClient HEAD media error, falling back to text link:', e);
         return { ...result, media: undefined, text: `${result.text} \n\n[损坏或异步的媒体文件] ${result.media.url}`.trim() };
@@ -203,7 +254,7 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
   private async fetchBotInfo() {
     try {
       this.botInfo = await this.bot.getWhoAmI();
-      console.error('[MatrixUserBotClient] fetchBotInfo finish', this.botInfo);
+      console.log('[MatrixUserBotClient] fetchBotInfo finish', this.botInfo);
     } catch (e) {
       console.error('[MatrixUserBotClient] fetchBotInfo error, retry in 5s', e);
       setTimeout(() => this.fetchBotInfo(), 5000).unref();
@@ -234,7 +285,7 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
         const res = await fetch(url, { dispatcher: new Agent({ connect: { rejectUnauthorized: false } }) });
         const contentType = res.headers.get('Content-Type') ?? res.headers.get('content-type') ?? 'application/octet-stream';
         const buffer = Buffer.from(await res.arrayBuffer());
-        console.warn('[MatrixUserBotClient] Uploading to Matrix:', mxcUri);
+        console.log('[MatrixUserBotClient] Uploading to Matrix:', mxcUri);
         await this.bot.doRequest('PUT', `/_matrix/media/v3/upload/${serverName}/${mediaId}`, { filename: contentType.replace(/\//g, '.') }, buffer, 60000, undefined, contentType);
         this.cachedMedia.set(url, mxcUri);
         mxcLog(`Uploaded to MXC URI ${mxcUri}`);

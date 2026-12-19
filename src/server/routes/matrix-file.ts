@@ -11,6 +11,6 @@ export default async (_req: IncomingMessage, res: ServerResponse) => {
     'Content-Length': fetchRes.headers['content-length'],
     'Content-Type': fetchRes.headers['content-type'],
   };
-  console.log('MatrixFileHandler fetchRes', headers, fetchRes.body);
+  console.log('MatrixFileHandler fetchRes', headers, fetchRes.body?.length ?? 0);
   res.writeHead(200, 'OK', headers).end(fetchRes.body);
 };
