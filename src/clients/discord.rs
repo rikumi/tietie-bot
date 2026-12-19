@@ -13,8 +13,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::{
-    apply_bridging_prefix, prepend_bridging_prefix, ClientEvent, GenericClient, GenericMedia,
-    GenericMessage, MediaType, MessageToEdit, MessageToSend,
+    apply_bridging_prefix, prepend_bridging_prefix, ChatMembershipAction, ClientEvent,
+    GenericChatMember, GenericChatMemberEvent, GenericClient, GenericMedia, GenericMessage,
+    MediaType, MessageToEdit, MessageToSend,
 };
 
 const DISCORD_API_V9: &str = "https://discord.com/api/v9";
@@ -419,6 +420,8 @@ impl GenericClient for DiscordUserBotClient {
                                                     }
                                                     session_id = d.get("session_id").and_then(|v| v.as_str()).map(ToOwned::to_owned);
                                                     resume_url = d.get("resume_gateway_url").and_then(|v| v.as_str()).map(ToOwned::to_owned);
+                                                    let self_uid = runner.self_user_id.lock().await.clone();
+                                                    let self_opt = if self_uid.is_empty() { None } else { Some(self_uid.as_str()) };
                                                     let mut gmap = runner.guilds.lock().await;
                                                     gmap.clear();
                                                     if let Some(guilds) = d.get("guilds").and_then(|v| v.as_array()) {
@@ -426,6 +429,12 @@ impl GenericClient for DiscordUserBotClient {
                                                             if let Some(id) = g.get("id").and_then(|v| v.as_str()) {
                                                                 gmap.insert(id.to_string(), g.clone());
                                                             }
+                                                            emit_discord_guild_members(
+                                                                "discord",
+                                                                g,
+                                                                self_opt,
+                                                                &tx,
+                                                            );
                                                         }
                                                     }
                                                     tracing::info!("[DiscordUserBotClient] Connected ({} guilds)", gmap.len());
@@ -438,10 +447,74 @@ impl GenericClient for DiscordUserBotClient {
                                                     if let Some(id) = d.get("id").and_then(|v| v.as_str()) {
                                                         runner.guilds.lock().await.insert(id.to_string(), d.clone());
                                                     }
+                                                    if t == "GUILD_CREATE" {
+                                                        let self_uid = runner.self_user_id.lock().await.clone();
+                                                        let self_opt = if self_uid.is_empty() { None } else { Some(self_uid.as_str()) };
+                                                        emit_discord_guild_members(
+                                                            "discord",
+                                                            d,
+                                                            self_opt,
+                                                            &tx,
+                                                        );
+                                                    }
                                                 }
                                                 "GUILD_DELETE" => {
                                                     if let Some(id) = d.get("id").and_then(|v| v.as_str()) {
                                                         runner.guilds.lock().await.remove(id);
+                                                    }
+                                                }
+                                                "GUILD_MEMBER_ADD" | "GUILD_MEMBER_REMOVE" => {
+                                                    if let Some(gid) = d.get("guild_id").and_then(|v| v.as_str()) {
+                                                        let action = if t == "GUILD_MEMBER_ADD" {
+                                                            ChatMembershipAction::Join
+                                                        } else {
+                                                            ChatMembershipAction::Leave
+                                                        };
+                                                        let self_uid = runner.self_user_id.lock().await.clone();
+                                                        let self_opt = if self_uid.is_empty() { None } else { Some(self_uid.as_str()) };
+                                                        let channel_ids: Vec<String> = {
+                                                            let gmap = runner.guilds.lock().await;
+                                                            gmap.get(gid)
+                                                                .map(extract_discord_text_channel_ids)
+                                                                .unwrap_or_default()
+                                                        };
+                                                        for ch_id in channel_ids {
+                                                            if let Some(member) = parse_discord_guild_member(
+                                                                "discord",
+                                                                &ch_id,
+                                                                d,
+                                                                self_opt,
+                                                            ) {
+                                                                let _ = tx.send(ClientEvent::MemberChanged(
+                                                                    GenericChatMemberEvent { member, action },
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                "CHANNEL_RECIPIENT_ADD" | "CHANNEL_RECIPIENT_REMOVE" => {
+                                                    if let (Some(ch_id), Some(user)) = (
+                                                        d.get("channel_id").and_then(|v| v.as_str()),
+                                                        d.get("user"),
+                                                    ) {
+                                                        let action = if t == "CHANNEL_RECIPIENT_ADD" {
+                                                            ChatMembershipAction::Join
+                                                        } else {
+                                                            ChatMembershipAction::Leave
+                                                        };
+                                                        let self_uid = runner.self_user_id.lock().await.clone();
+                                                        let self_opt = if self_uid.is_empty() { None } else { Some(self_uid.as_str()) };
+                                                        if let Some(member) = parse_discord_user_member(
+                                                            "discord",
+                                                            ch_id,
+                                                            user,
+                                                            None,
+                                                            self_opt,
+                                                        ) {
+                                                            let _ = tx.send(ClientEvent::MemberChanged(
+                                                                GenericChatMemberEvent { member, action },
+                                                            ));
+                                                        }
                                                     }
                                                 }
                                                 "MESSAGE_CREATE" => {
@@ -618,6 +691,77 @@ impl GenericClient for DiscordUserBotClient {
         }))
     }
 
+    async fn get_chat_members(&self, chat_id: &str) -> Result<Option<Vec<GenericChatMember>>> {
+        let self_uid = self.self_user_id.lock().await.clone();
+        let self_opt = if self_uid.is_empty() {
+            None
+        } else {
+            Some(self_uid.as_str())
+        };
+        {
+            let guilds = self.guilds.lock().await;
+            for g in guilds.values() {
+                let has_ch = g
+                    .get("channels")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|chs| {
+                        chs.iter()
+                            .any(|c| c.get("id").and_then(|v| v.as_str()) == Some(chat_id))
+                    });
+                if has_ch {
+                    if let Some(members) = g.get("members").and_then(|v| v.as_array()) {
+                        let parsed: Vec<GenericChatMember> = members
+                            .iter()
+                            .filter_map(|m| {
+                                parse_discord_guild_member("discord", chat_id, m, self_opt)
+                            })
+                            .collect();
+                        if !parsed.is_empty() {
+                            return Ok(Some(parsed));
+                        }
+                    }
+                }
+            }
+        }
+        if self.token.trim().is_empty() {
+            return Ok(None);
+        }
+        let Ok(ch) = self
+            .rest_json(reqwest::Method::GET, &format!("channels/{chat_id}"), None)
+            .await
+        else {
+            return Ok(None);
+        };
+        if let Some(recipients) = ch.get("recipients").and_then(|v| v.as_array()) {
+            let parsed: Vec<GenericChatMember> = recipients
+                .iter()
+                .filter_map(|u| {
+                    parse_discord_user_member("discord", chat_id, u, None, self_opt)
+                })
+                .collect();
+            return Ok(if parsed.is_empty() { None } else { Some(parsed) });
+        }
+        if let Some(gid) = ch.get("guild_id").and_then(|v| v.as_str()) {
+            if let Ok(Value::Array(list)) = self
+                .rest_json(
+                    reqwest::Method::GET,
+                    &format!("guilds/{gid}/members?limit=1000"),
+                    None,
+                )
+                .await
+            {
+                let parsed: Vec<GenericChatMember> = list
+                    .iter()
+                    .filter_map(|m| parse_discord_guild_member("discord", chat_id, m, self_opt))
+                    .collect();
+                if !parsed.is_empty() {
+                    return Ok(Some(parsed));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn is_possibly_kicked_error(&self, error: &anyhow::Error) -> bool {
         error.downcast_ref::<DiscordUserApiError>().is_some_and(|e| {
             (e.status == 403 && e.code == Some(50001)) || (e.status == 404 && e.code == Some(10003))
@@ -634,6 +778,102 @@ impl GenericClient for DiscordUserBotClient {
         {
             Ok(_) => false,
             Err(err) => self.is_possibly_kicked_error(&err),
+        }
+    }
+}
+
+pub(crate) fn extract_discord_text_channel_ids(guild: &Value) -> Vec<String> {
+    guild
+        .get("channels")
+        .and_then(|v| v.as_array())
+        .map(|chs| {
+            chs.iter()
+                .filter(|c| {
+                    matches!(
+                        c.get("type").and_then(|v| v.as_u64()),
+                        Some(0 | 5 | 10 | 11 | 12) | None
+                    )
+                })
+                .filter_map(|c| c.get("id").and_then(|v| v.as_str()).map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_discord_user_member(
+    client_name: &str,
+    chat_id: &str,
+    user: &Value,
+    nick: Option<&str>,
+    self_user_id: Option<&str>,
+) -> Option<GenericChatMember> {
+    let uid = user.get("id").and_then(|v| v.as_str())?;
+    if uid.is_empty() || self_user_id == Some(uid) {
+        return None;
+    }
+    let username = user
+        .get("username")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let global_name = user
+        .get("global_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned);
+    let display = nick
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .or(global_name)
+        .or_else(|| username.clone())
+        .unwrap_or_else(|| uid.to_string());
+    let avatar_url = user.get("avatar").and_then(|v| v.as_str()).map(|hash| {
+        let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+        format!("https://cdn.discordapp.com/avatars/{uid}/{hash}.{ext}")
+    });
+    Some(GenericChatMember {
+        client_name: client_name.to_string(),
+        chat_id: chat_id.to_string(),
+        user_id: uid.to_string(),
+        user_handle: username,
+        user_display_name: Some(display),
+        user_avatar_url: avatar_url,
+    })
+}
+
+pub(crate) fn parse_discord_guild_member(
+    client_name: &str,
+    chat_id: &str,
+    entry: &Value,
+    self_user_id: Option<&str>,
+) -> Option<GenericChatMember> {
+    let user = entry.get("user")?;
+    let nick = entry.get("nick").and_then(|v| v.as_str());
+    parse_discord_user_member(client_name, chat_id, user, nick, self_user_id)
+}
+
+pub(crate) fn emit_discord_guild_members(
+    client_name: &str,
+    guild: &Value,
+    self_user_id: Option<&str>,
+    tx: &mpsc::UnboundedSender<ClientEvent>,
+) {
+    let Some(raw_members) = guild.get("members").and_then(|v| v.as_array()) else {
+        return;
+    };
+    if raw_members.is_empty() {
+        return;
+    }
+    for ch_id in extract_discord_text_channel_ids(guild) {
+        let parsed: Vec<GenericChatMember> = raw_members
+            .iter()
+            .filter_map(|m| parse_discord_guild_member(client_name, &ch_id, m, self_user_id))
+            .collect();
+        if !parsed.is_empty() {
+            let _ = tx.send(ClientEvent::ChatMembers {
+                client_name: client_name.to_string(),
+                chat_id: ch_id,
+                members: parsed,
+            });
         }
     }
 }

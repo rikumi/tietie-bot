@@ -9,11 +9,15 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-use super::discord::{convert_discord_message, extract_discord_media};
+use super::discord::{
+    convert_discord_message, emit_discord_guild_members, extract_discord_media,
+    extract_discord_text_channel_ids, parse_discord_guild_member, parse_discord_user_member,
+};
 use super::{
-    apply_bridging_prefix, prepend_bridging_prefix, render_entities, BotCommandSpec, ClientEvent,
-    GenericClient, GenericMessage, GenericMessageEntity, GenericMessageReaction, MessageToEdit,
-    MessageToSend, ReactionStack,
+    apply_bridging_prefix, prepend_bridging_prefix, render_entities, BotCommandSpec,
+    ChatMembershipAction, ClientEvent, GenericChatMember, GenericChatMemberEvent, GenericClient,
+    GenericMessage, GenericMessageEntity, GenericMessageReaction, MessageToEdit, MessageToSend,
+    ReactionStack,
 };
 use crate::db::Database;
 
@@ -56,6 +60,7 @@ pub struct DiscordBotClient {
     http: reqwest::Client,
     self_user_id: Arc<Mutex<Option<String>>>,
     guild_names: Arc<Mutex<HashMap<String, String>>>,
+    guild_channels: Arc<Mutex<HashMap<String, Vec<String>>>>,
     webhooks: Arc<Mutex<HashMap<String, CachedWebhook>>>,
     webhook_message_ids: Arc<Mutex<HashSet<String>>>,
     reactions: Arc<Mutex<ReactionStack>>,
@@ -88,6 +93,7 @@ impl DiscordBotClient {
             http,
             self_user_id: Arc::new(Mutex::new(None)),
             guild_names: Arc::new(Mutex::new(HashMap::new())),
+            guild_channels: Arc::new(Mutex::new(HashMap::new())),
             webhooks: Arc::new(Mutex::new(HashMap::new())),
             webhook_message_ids: Arc::new(Mutex::new(HashSet::new())),
             reactions: Arc::new(Mutex::new(ReactionStack::default())),
@@ -105,6 +111,7 @@ impl DiscordBotClient {
             http: self.http.clone(),
             self_user_id: Arc::clone(&self.self_user_id),
             guild_names: Arc::clone(&self.guild_names),
+            guild_channels: Arc::clone(&self.guild_channels),
             webhooks: Arc::clone(&self.webhooks),
             webhook_message_ids: Arc::clone(&self.webhook_message_ids),
             reactions: Arc::clone(&self.reactions),
@@ -435,6 +442,44 @@ impl GenericClient for DiscordBotClient {
                                                 d.get("name").and_then(|v| v.as_str()),
                                             ) {
                                                 runner.guild_names.lock().await.insert(id.to_string(), name.to_string());
+                                                let chs = extract_discord_text_channel_ids(d);
+                                                runner.guild_channels.lock().await.insert(id.to_string(), chs);
+                                            }
+                                            let self_uid = runner.self_user_id.lock().await.clone();
+                                            emit_discord_guild_members(
+                                                "discord-bot",
+                                                d,
+                                                self_uid.as_deref(),
+                                                &tx,
+                                            );
+                                        }
+                                        "GUILD_MEMBER_ADD" | "GUILD_MEMBER_REMOVE" => {
+                                            if let Some(gid) = d.get("guild_id").and_then(|v| v.as_str()) {
+                                                let action = if event_name == "GUILD_MEMBER_ADD" {
+                                                    ChatMembershipAction::Join
+                                                } else {
+                                                    ChatMembershipAction::Leave
+                                                };
+                                                let self_uid = runner.self_user_id.lock().await.clone();
+                                                let chs = runner
+                                                    .guild_channels
+                                                    .lock()
+                                                    .await
+                                                    .get(gid)
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                for ch_id in chs {
+                                                    if let Some(member) = parse_discord_guild_member(
+                                                        "discord-bot",
+                                                        &ch_id,
+                                                        d,
+                                                        self_uid.as_deref(),
+                                                    ) {
+                                                        let _ = tx.send(ClientEvent::MemberChanged(
+                                                            GenericChatMemberEvent { member, action },
+                                                        ));
+                                                    }
+                                                }
                                             }
                                         }
                                         "MESSAGE_CREATE" => {
@@ -697,6 +742,49 @@ impl GenericClient for DiscordBotClient {
             }
         }
         Ok(Some(format!("#{name}")))
+    }
+
+    async fn get_chat_members(&self, chat_id: &str) -> Result<Option<Vec<GenericChatMember>>> {
+        let self_uid = self.self_user_id.lock().await.clone();
+        let Ok(ch) = self
+            .rest_json(reqwest::Method::GET, &format!("channels/{chat_id}"), None)
+            .await
+        else {
+            return Ok(None);
+        };
+        if let Some(recipients) = ch.get("recipients").and_then(|v| v.as_array()) {
+            let parsed: Vec<GenericChatMember> = recipients
+                .iter()
+                .filter_map(|u| {
+                    parse_discord_user_member("discord-bot", chat_id, u, None, self_uid.as_deref())
+                })
+                .collect();
+            return Ok(if parsed.is_empty() { None } else { Some(parsed) });
+        }
+        let Some(gid) = ch.get("guild_id").and_then(|v| v.as_str()) else {
+            return Ok(None);
+        };
+        let Ok(Value::Array(list)) = self
+            .rest_json(
+                reqwest::Method::GET,
+                &format!("guilds/{gid}/members?limit=1000"),
+                None,
+            )
+            .await
+        else {
+            return Ok(None);
+        };
+        let parsed: Vec<GenericChatMember> = list
+            .iter()
+            .filter_map(|m| {
+                parse_discord_guild_member("discord-bot", chat_id, m, self_uid.as_deref())
+            })
+            .collect();
+        if parsed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(parsed))
+        }
     }
 
     fn is_possibly_kicked_error(&self, error: &anyhow::Error) -> bool {

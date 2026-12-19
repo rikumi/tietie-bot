@@ -10,10 +10,13 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
 
+use crate::matrix_federation::{InviteCallback, MatrixFederationServer, PuppetProfileInput};
+
 use super::{
-    apply_bridging_prefix, prepend_bridging_prefix, render_entities, ClientEvent, GenericClient,
-    GenericMedia, GenericMessage, GenericMessageEntity, GenericMessageReaction, MediaType,
-    MessageToEdit, MessageToSend,
+    apply_bridging_prefix, prepend_bridging_prefix, render_entities, ChatMembershipAction,
+    ClientEvent, GenericChatMember, GenericChatMemberEvent, GenericClient, GenericMedia,
+    GenericMessage, GenericMessageEntity, GenericMessageReaction, MediaType, MessageToEdit,
+    MessageToSend,
 };
 
 #[derive(Debug, Clone)]
@@ -47,6 +50,8 @@ pub struct MatrixUserBotClient {
     recent_received_reactions: Arc<Mutex<HashMap<String, GenericMessageReaction>>>,
     recent_sent_reactions: Arc<Mutex<HashMap<String, String>>>,
     outgoing_reaction_users: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    puppet_sent_reactions: Arc<Mutex<HashMap<String, (String, String)>>>,
+    federation: Arc<Mutex<Option<Arc<MatrixFederationServer>>>>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
@@ -78,8 +83,61 @@ impl MatrixUserBotClient {
             recent_received_reactions: Arc::new(Mutex::new(HashMap::new())),
             recent_sent_reactions: Arc::new(Mutex::new(HashMap::new())),
             outgoing_reaction_users: Arc::new(Mutex::new(HashMap::new())),
+            puppet_sent_reactions: Arc::new(Mutex::new(HashMap::new())),
+            federation: Arc::new(Mutex::new(None)),
             stop_tx: Mutex::new(None),
         })
+    }
+
+    pub async fn set_federation(&self, fed: Arc<MatrixFederationServer>) {
+        *self.federation.lock().await = Some(fed);
+    }
+
+    async fn get_federation(&self) -> Option<Arc<MatrixFederationServer>> {
+        self.federation.lock().await.clone()
+    }
+
+    pub async fn invite_user(&self, room_id: &str, user_id: &str) -> Result<()> {
+        let enc_room = percent_encode_segment(room_id);
+        let path = format!("/_matrix/client/v3/rooms/{enc_room}/invite");
+        self.request_json(
+            reqwest::Method::POST,
+            &path,
+            Some(&json!({ "user_id": user_id })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn make_invite_callback(&self) -> InviteCallback<'static> {
+        let client = self.share_handle();
+        Box::new(move |room_id, user_id| {
+            Box::pin(async move { client.invite_user(&room_id, &user_id).await })
+        })
+    }
+
+    async fn via_server_name(&self) -> Option<String> {
+        if let Some(me) = self.self_user_id.lock().await.as_deref() {
+            if let Some((_, domain)) = me.rsplit_once(':') {
+                if !domain.is_empty() {
+                    return Some(domain.to_string());
+                }
+            }
+        }
+        let host = self
+            .base_url
+            .strip_prefix("https://")
+            .and_then(|s| s.split('/').next())
+            .unwrap_or("");
+        if host.is_empty()
+            || host.starts_with("127.0.0.1")
+            || host.starts_with("localhost")
+            || host.starts_with("[::1]")
+        {
+            None
+        } else {
+            Some(host.to_string())
+        }
     }
 
     fn share_handle(&self) -> Arc<Self> {
@@ -94,6 +152,8 @@ impl MatrixUserBotClient {
             recent_received_reactions: Arc::clone(&self.recent_received_reactions),
             recent_sent_reactions: Arc::clone(&self.recent_sent_reactions),
             outgoing_reaction_users: Arc::clone(&self.outgoing_reaction_users),
+            puppet_sent_reactions: Arc::clone(&self.puppet_sent_reactions),
+            federation: Arc::clone(&self.federation),
             stop_tx: Mutex::new(None),
         })
     }
@@ -322,6 +382,13 @@ impl MatrixUserBotClient {
         {
             return None;
         }
+        if self
+            .get_federation()
+            .await
+            .is_some_and(|fed| fed.is_local_user(sender))
+        {
+            return None;
+        }
         let edited = content.get("m.new_content");
         let target_content = edited.unwrap_or(content);
         let text = extract_matrix_body(target_content);
@@ -410,6 +477,38 @@ impl MatrixUserBotClient {
             platform_message: Some(ev.clone()),
             ..Default::default()
         })
+    }
+}
+
+fn puppet_profile_from_member(member: &GenericChatMember) -> PuppetProfileInput {
+    let displayname = member
+        .user_display_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| member.user_handle.as_deref().filter(|s| !s.trim().is_empty()))
+        .unwrap_or(&member.user_id)
+        .to_string();
+    PuppetProfileInput {
+        source_client: member.client_name.clone(),
+        source_user_id: member.user_id.clone(),
+        displayname,
+        avatar_url: member.user_avatar_url.clone(),
+    }
+}
+
+fn puppet_profile_from_message(msg: &GenericMessage) -> PuppetProfileInput {
+    let displayname = msg
+        .user_display_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| msg.user_handle.as_deref().filter(|s| !s.trim().is_empty()))
+        .unwrap_or(&msg.user_id)
+        .to_string();
+    PuppetProfileInput {
+        source_client: msg.client_name.clone(),
+        source_user_id: msg.user_id.clone(),
+        displayname,
+        avatar_url: msg.user_avatar_url.clone(),
     }
 }
 
@@ -590,6 +689,13 @@ impl GenericClient for MatrixUserBotClient {
                                             {
                                                 continue;
                                             }
+                                            if poller
+                                                .get_federation()
+                                                .await
+                                                .is_some_and(|fed| fed.is_local_user(sender))
+                                            {
+                                                continue;
+                                            }
                                             let target_ev = ev
                                                 .pointer("/content/m.relates_to/event_id")
                                                 .and_then(|v| v.as_str());
@@ -622,6 +728,73 @@ impl GenericClient for MatrixUserBotClient {
                                                         .insert(ev_id.to_string(), react.clone());
                                                 }
                                                 let _ = tx.send(ClientEvent::Reaction(react));
+                                            }
+                                        }
+                                        "m.room.member" => {
+                                            let target_uid = ev
+                                                .get("state_key")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            if target_uid.is_empty()
+                                                || poller
+                                                    .self_user_id
+                                                    .lock()
+                                                    .await
+                                                    .as_deref()
+                                                    .is_some_and(|me| me == target_uid)
+                                                || poller
+                                                    .get_federation()
+                                                    .await
+                                                    .is_some_and(|fed| fed.is_local_user(target_uid))
+                                            {
+                                                continue;
+                                            }
+                                            let new_mem = ev
+                                                .pointer("/content/membership")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            let prev_mem = ev
+                                                .pointer("/unsigned/prev_content/membership")
+                                                .and_then(|v| v.as_str());
+                                            let action = match (prev_mem, new_mem) {
+                                                (Some("join"), "join") => None,
+                                                (_, "join") => Some(ChatMembershipAction::Join),
+                                                (Some("join") | None, "leave" | "ban") => {
+                                                    Some(ChatMembershipAction::Leave)
+                                                }
+                                                _ => None,
+                                            };
+                                            if let Some(action) = action {
+                                                let handle = target_uid
+                                                    .trim_start_matches('@')
+                                                    .split(':')
+                                                    .next()
+                                                    .unwrap_or(target_uid)
+                                                    .to_string();
+                                                let display = ev
+                                                    .pointer("/content/displayname")
+                                                    .or_else(|| ev.pointer("/unsigned/prev_content/displayname"))
+                                                    .and_then(|v| v.as_str())
+                                                    .map(ToOwned::to_owned)
+                                                    .unwrap_or_else(|| handle.clone());
+                                                let avatar = ev
+                                                    .pointer("/content/avatar_url")
+                                                    .or_else(|| ev.pointer("/unsigned/prev_content/avatar_url"))
+                                                    .and_then(|v| v.as_str())
+                                                    .map(|u| poller.mxc_to_url(u));
+                                                let _ = tx.send(ClientEvent::MemberChanged(
+                                                    GenericChatMemberEvent {
+                                                        member: GenericChatMember {
+                                                            client_name: "matrix".to_string(),
+                                                            chat_id: room_id.clone(),
+                                                            user_id: target_uid.to_string(),
+                                                            user_handle: Some(handle),
+                                                            user_display_name: Some(display),
+                                                            user_avatar_url: avatar,
+                                                        },
+                                                        action,
+                                                    },
+                                                ));
                                             }
                                         }
                                         "m.room.redaction" => {
@@ -665,6 +838,115 @@ impl GenericClient for MatrixUserBotClient {
     }
 
     async fn send_message(&self, mut message: MessageToSend) -> Result<GenericMessage> {
+        // Prefer sending as a federated Matrix puppet when enabled for bridged messages
+        if let (Some(fed), Some(bridged)) = (self.get_federation().await, message.bridged_message.as_ref()) {
+            let puppet_input = puppet_profile_from_message(bridged);
+            let via = self.via_server_name().await;
+            let mut puppet_text = message.text.clone();
+            let mut puppet_entities = message.entities.clone();
+            let mut puppet_prefix = message.bridging_prefix.clone();
+            apply_bridging_prefix(&mut puppet_text, &mut puppet_entities, &mut puppet_prefix);
+
+            let mut puppet_media_id = None;
+            let mut puppet_ok = true;
+            if let Some(media) = &message.media {
+                let matrix_type = match media.media_type {
+                    MediaType::Sticker if !media.mime_type.starts_with("image/") => "video",
+                    MediaType::Sticker => "sticker",
+                    MediaType::Photo => "image",
+                    MediaType::Video => "video",
+                    MediaType::File => "file",
+                };
+                let mxc_res = fed
+                    .register_proxied_media(&media.url, &media.mime_type)
+                    .await;
+                if let Ok(mxc_uri) = mxc_res {
+                    let media_content = json!({
+                        "body": "",
+                        "msgtype": format!("m.{matrix_type}"),
+                        "url": mxc_uri,
+                        "info": {
+                            "w": media.width,
+                            "h": media.height,
+                            "mimetype": media.mime_type,
+                            "size": media.size,
+                        },
+                        "mx.rkm.tietie-bot.message": true,
+                    });
+                    match fed
+                        .send_puppet_message(
+                            &message.chat_id,
+                            &puppet_input,
+                            media_content,
+                            via.as_deref(),
+                            Some(self.make_invite_callback()),
+                        )
+                        .await
+                    {
+                        Ok((ev_id, _)) => puppet_media_id = Some(ev_id),
+                        Err(err) => {
+                            tracing::warn!(
+                                "[MatrixUserBotClient] Puppet media send failed in {}, falling back to bot user: {err:#}",
+                                message.chat_id
+                            );
+                            puppet_ok = false;
+                        }
+                    }
+                }
+            }
+
+            if puppet_ok {
+                let mut text_content = json!({
+                    "body": puppet_text,
+                    "msgtype": "m.text",
+                    "mx.rkm.tietie-bot.message": true,
+                });
+                if let Some(ents) = &puppet_entities {
+                    text_content["format"] = json!("org.matrix.custom.html");
+                    text_content["formatted_body"] =
+                        json!(render_entities_to_html(ents, &puppet_text));
+                }
+                if let Some(replied) = &message.message_id_replied {
+                    text_content["m.relates_to"] =
+                        json!({ "m.in_reply_to": { "event_id": replied } });
+                }
+                match fed
+                    .send_puppet_message(
+                        &message.chat_id,
+                        &puppet_input,
+                        text_content,
+                        via.as_deref(),
+                        Some(self.make_invite_callback()),
+                    )
+                    .await
+                {
+                    Ok((event_id, puppet_mxid)) => {
+                        let formatted_name = fed.format_puppet_displayname(
+                            &puppet_input.source_client,
+                            &puppet_input.displayname,
+                        );
+                        return Ok(GenericMessage {
+                            client_name: "matrix".to_string(),
+                            chat_id: message.chat_id,
+                            message_id: event_id,
+                            media_message_id: puppet_media_id,
+                            text: puppet_text,
+                            user_id: puppet_mxid.clone(),
+                            user_handle: Some(puppet_mxid),
+                            user_display_name: Some(formatted_name),
+                            ..Default::default()
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "[MatrixUserBotClient] Puppet send failed in {}, falling back to bot user: {err:#}",
+                            message.chat_id
+                        );
+                    }
+                }
+            }
+        }
+
         if let Some(name) = message
             .bridged_message
             .as_ref()
@@ -749,6 +1031,44 @@ impl GenericClient for MatrixUserBotClient {
     }
 
     async fn edit_message(&self, mut message: MessageToEdit) -> Result<()> {
+        if let (Some(fed), Some(bridged)) = (self.get_federation().await, message.bridged_message.as_ref()) {
+            let puppet_input = puppet_profile_from_message(bridged);
+            let via = self.via_server_name().await;
+            let mut puppet_text = message.text.clone();
+            let mut puppet_entities = message.entities.clone();
+            let mut puppet_prefix = message.bridging_prefix.clone();
+            apply_bridging_prefix(&mut puppet_text, &mut puppet_entities, &mut puppet_prefix);
+
+            let mut new_content = json!({
+                "body": puppet_text,
+                "msgtype": "m.text",
+                "mx.rkm.tietie-bot.message": true,
+            });
+            if let Some(ents) = &puppet_entities {
+                new_content["format"] = json!("org.matrix.custom.html");
+                new_content["formatted_body"] = json!(render_entities_to_html(ents, &puppet_text));
+            }
+            match fed
+                .edit_puppet_message(
+                    &message.chat_id,
+                    &puppet_input,
+                    &message.message_id,
+                    new_content,
+                    via.as_deref(),
+                    Some(self.make_invite_callback()),
+                )
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(err) => {
+                    tracing::warn!(
+                        "[MatrixUserBotClient] Puppet edit failed in {}, falling back to bot user: {err:#}",
+                        message.chat_id
+                    );
+                }
+            }
+        }
+
         if let Some(name) = message
             .bridged_message
             .as_ref()
@@ -783,6 +1103,65 @@ impl GenericClient for MatrixUserBotClient {
     }
 
     async fn apply_reaction(&self, reaction: GenericMessageReaction) -> Result<()> {
+        if let Some(fed) = self.get_federation().await {
+            if let Some(uid) = reaction.user_id.as_deref().filter(|s| !s.is_empty()) {
+                let pkey = format!("{}|{}|{}", reaction.message_id, reaction.reaction, uid);
+                if reaction.is_retracted.unwrap_or(false) {
+                    if let Some((mxid, ev_id)) = self.puppet_sent_reactions.lock().await.remove(&pkey)
+                    {
+                        if let Err(err) = fed
+                            .redact_puppet_event(&reaction.chat_id, &mxid, &ev_id, None)
+                            .await
+                        {
+                            tracing::warn!(
+                                "[MatrixUserBotClient] Puppet reaction redact failed: {err:#}"
+                            );
+                        } else {
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    let puppet_input = PuppetProfileInput {
+                        source_client: reaction.client_name.clone(),
+                        source_user_id: uid.to_string(),
+                        displayname: reaction
+                            .user_display_name
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| uid.to_string()),
+                        avatar_url: None,
+                    };
+                    let via = self.via_server_name().await;
+                    match fed
+                        .send_puppet_reaction(
+                            &reaction.chat_id,
+                            &puppet_input,
+                            &reaction.message_id,
+                            &reaction.reaction,
+                            via.as_deref(),
+                            Some(self.make_invite_callback()),
+                        )
+                        .await
+                    {
+                        Ok(ev_id) => {
+                            let mxid = fed.build_puppet_mxid(&reaction.client_name, uid);
+                            self.puppet_sent_reactions
+                                .lock()
+                                .await
+                                .insert(pkey, (mxid, ev_id));
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "[MatrixUserBotClient] Puppet reaction failed in {}, falling back to bot user: {err:#}",
+                                reaction.chat_id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         let key = format!("{}|{}", reaction.message_id, reaction.reaction);
         let user = reaction.user_id.unwrap_or_default();
 
@@ -884,6 +1263,152 @@ impl GenericClient for MatrixUserBotClient {
             }
         }
         Ok(None)
+    }
+
+    async fn get_chat_members(&self, chat_id: &str) -> Result<Option<Vec<GenericChatMember>>> {
+        let enc_room = percent_encode_segment(chat_id);
+        let Ok(v) = self
+            .request_json(
+                reqwest::Method::GET,
+                &format!("/_matrix/client/v3/rooms/{enc_room}/joined_members"),
+                None,
+            )
+            .await
+        else {
+            return Ok(None);
+        };
+        let Some(joined) = v.get("joined").and_then(|j| j.as_object()) else {
+            return Ok(None);
+        };
+        let self_uid = self.self_user_id.lock().await.clone();
+        let fed = self.get_federation().await;
+        let mut out = Vec::new();
+        for (uid, info) in joined {
+            if self_uid.as_deref() == Some(uid.as_str()) {
+                continue;
+            }
+            if fed.as_ref().is_some_and(|f| f.is_local_user(uid)) {
+                continue;
+            }
+            let handle = uid
+                .trim_start_matches('@')
+                .split(':')
+                .next()
+                .unwrap_or(uid)
+                .to_string();
+            let display = info
+                .get("display_name")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| handle.clone());
+            let avatar = info
+                .get("avatar_url")
+                .and_then(|x| x.as_str())
+                .map(|u| self.mxc_to_url(u));
+            out.push(GenericChatMember {
+                client_name: "matrix".to_string(),
+                chat_id: chat_id.to_string(),
+                user_id: uid.clone(),
+                user_handle: Some(handle),
+                user_display_name: Some(display),
+                user_avatar_url: avatar,
+            });
+        }
+        if out.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(out))
+        }
+    }
+
+    async fn sync_chat_members(
+        &self,
+        chat_id: &str,
+        _source_client: &str,
+        members: &[GenericChatMember],
+    ) -> Result<()> {
+        let Some(fed) = self.get_federation().await else {
+            return Ok(());
+        };
+        let via = self.via_server_name().await;
+        for member in members {
+            if member.client_name == "matrix" || member.user_id.trim().is_empty() {
+                continue;
+            }
+            let input = puppet_profile_from_member(member);
+            if let Err(err) = fed
+                .ensure_puppet_joined(
+                    chat_id,
+                    &input,
+                    via.as_deref(),
+                    Some(self.make_invite_callback()),
+                )
+                .await
+            {
+                tracing::warn!(
+                    "[MatrixUserBotClient] Pre-provision puppet for {}:{} in {} failed: {err:#}",
+                    member.client_name,
+                    member.user_id,
+                    chat_id
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_bridged_member_event(
+        &self,
+        chat_id: &str,
+        event: &GenericChatMemberEvent,
+    ) -> Result<()> {
+        let Some(fed) = self.get_federation().await else {
+            return Ok(());
+        };
+        if event.member.client_name == "matrix" || event.member.user_id.trim().is_empty() {
+            return Ok(());
+        }
+        match event.action {
+            ChatMembershipAction::Join => {
+                let input = puppet_profile_from_member(&event.member);
+                let via = self.via_server_name().await;
+                if let Err(err) = fed
+                    .ensure_puppet_joined(
+                        chat_id,
+                        &input,
+                        via.as_deref(),
+                        Some(self.make_invite_callback()),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        "[MatrixUserBotClient] Pre-join puppet for {}:{} in {} failed: {err:#}",
+                        event.member.client_name,
+                        event.member.user_id,
+                        chat_id
+                    );
+                }
+            }
+            ChatMembershipAction::Leave => {
+                let mxid =
+                    fed.build_puppet_mxid(&event.member.client_name, &event.member.user_id);
+                let is_joined = fed
+                    .store
+                    .get_puppet_membership(&mxid, chat_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| m.membership == "join");
+                if is_joined {
+                    if let Err(err) = fed.leave_room(chat_id, &mxid).await {
+                        tracing::warn!(
+                            "[MatrixUserBotClient] Remove puppet {mxid} from {chat_id} failed: {err:#}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn is_possibly_kicked_error(&self, error: &anyhow::Error) -> bool {

@@ -128,5 +128,15 @@ pub async fn handle_slash_command(
             ..Default::default()
         })
         .await;
+
+    let clients_sync = std::sync::Arc::clone(&ctx.clients);
+    let members_to_sync = result.members;
+    tokio::spawn(async move {
+        for m in members_to_sync {
+            clients_sync
+                .sync_bridged_members_for_chat(&m.client_name, &m.chat_id)
+                .await;
+        }
+    });
     None
 }

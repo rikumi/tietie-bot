@@ -307,6 +307,22 @@ impl Database {
         Ok(Some(BridgeGroup { group_id, members }))
     }
 
+    pub async fn list_all_bridged_chats(&self) -> Result<Vec<BridgedChat>> {
+        let conn = self.lock_conn().await;
+        let mut stmt = conn.prepare(
+            "SELECT client_name, chat_id FROM bridge_v2 ORDER BY group_id, client_name, chat_id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(BridgedChat {
+                    client_name: row.get(0)?,
+                    chat_id: row.get(1)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub async fn register_bridge(
         &self,
         a_client: &str,

@@ -169,11 +169,39 @@ pub struct BotCommandSpec {
     pub description: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GenericChatMember {
+    pub client_name: String,
+    pub chat_id: String,
+    pub user_id: String,
+    pub user_handle: Option<String>,
+    pub user_display_name: Option<String>,
+    pub user_avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatMembershipAction {
+    Join,
+    Leave,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GenericChatMemberEvent {
+    pub member: GenericChatMember,
+    pub action: ChatMembershipAction,
+}
+
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
     Message(GenericMessage),
     EditMessage(GenericMessage),
     Reaction(GenericMessageReaction),
+    ChatMembers {
+        client_name: String,
+        chat_id: String,
+        members: Vec<GenericChatMember>,
+    },
+    MemberChanged(GenericChatMemberEvent),
     BotMessage(MessageToSend),
     SentMessage(GenericMessage),
 }
@@ -318,6 +346,24 @@ pub trait GenericClient: Send + Sync {
     }
     async fn get_chat_title(&self, _chat_id: &str) -> Result<Option<String>> {
         Ok(None)
+    }
+    async fn get_chat_members(&self, _chat_id: &str) -> Result<Option<Vec<GenericChatMember>>> {
+        Ok(None)
+    }
+    async fn sync_chat_members(
+        &self,
+        _chat_id: &str,
+        _source_client: &str,
+        _members: &[GenericChatMember],
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn handle_bridged_member_event(
+        &self,
+        _chat_id: &str,
+        _event: &GenericChatMemberEvent,
+    ) -> Result<()> {
+        Ok(())
     }
     fn is_possibly_kicked_error(&self, _error: &anyhow::Error) -> bool {
         false
@@ -1035,6 +1081,100 @@ impl ClientSet {
                     msg.chat_id
                 );
             }
+        }
+    }
+
+    pub async fn get_chat_members(
+        &self,
+        client_name: &str,
+        chat_id: &str,
+    ) -> Option<Vec<GenericChatMember>> {
+        let client = self.get_client(client_name).await?;
+        match client.get_chat_members(chat_id).await {
+            Ok(res) => res,
+            Err(err) => {
+                tracing::debug!(
+                    "[ClientSet] get_chat_members failed for {client_name}:{chat_id}: {err:#}"
+                );
+                None
+            }
+        }
+    }
+
+    pub async fn handle_chat_members(
+        &self,
+        client_name: &str,
+        chat_id: &str,
+        members: Vec<GenericChatMember>,
+    ) {
+        let Ok(peers) = self.db.get_bridged_chats(client_name, chat_id).await else {
+            return;
+        };
+        for peer in peers {
+            if peer.client_name == client_name && peer.chat_id == chat_id {
+                continue;
+            }
+            let Some(target) = self.get_client(&peer.client_name).await else {
+                continue;
+            };
+            if let Err(err) = target
+                .sync_chat_members(&peer.chat_id, client_name, &members)
+                .await
+            {
+                tracing::warn!(
+                    "[ClientSet] sync_chat_members failed for {}:{} <- {}:{}: {err:#}",
+                    peer.client_name,
+                    peer.chat_id,
+                    client_name,
+                    chat_id
+                );
+            }
+        }
+    }
+
+    pub async fn handle_member_changed(&self, event: GenericChatMemberEvent) {
+        let Ok(peers) = self
+            .db
+            .get_bridged_chats(&event.member.client_name, &event.member.chat_id)
+            .await
+        else {
+            return;
+        };
+        for peer in peers {
+            if peer.client_name == event.member.client_name && peer.chat_id == event.member.chat_id
+            {
+                continue;
+            }
+            let Some(target) = self.get_client(&peer.client_name).await else {
+                continue;
+            };
+            if let Err(err) = target
+                .handle_bridged_member_event(&peer.chat_id, &event)
+                .await
+            {
+                tracing::warn!(
+                    "[ClientSet] handle_bridged_member_event failed for {}:{}: {err:#}",
+                    peer.client_name,
+                    peer.chat_id
+                );
+            }
+        }
+    }
+
+    pub async fn sync_bridged_members_for_chat(&self, client_name: &str, chat_id: &str) {
+        if let Some(members) = self.get_chat_members(client_name, chat_id).await {
+            self.handle_chat_members(client_name, chat_id, members)
+                .await;
+        }
+    }
+
+    pub async fn sync_all_bridged_members(&self) {
+        let Ok(chats) = self.db.list_all_bridged_chats().await else {
+            return;
+        };
+        for chat in chats {
+            self.sync_bridged_members_for_chat(&chat.client_name, &chat.chat_id)
+                .await;
         }
     }
 

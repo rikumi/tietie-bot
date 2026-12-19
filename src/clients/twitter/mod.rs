@@ -17,8 +17,9 @@ use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
 
 use crate::clients::{
-    apply_bridging_prefix, prepend_bridging_prefix, ClientEvent, GenericClient, GenericMedia,
-    GenericMessage, GenericMessageReaction, MediaType, MessageToEdit, MessageToSend,
+    apply_bridging_prefix, prepend_bridging_prefix, ChatMembershipAction, ClientEvent,
+    GenericChatMember, GenericChatMemberEvent, GenericClient, GenericMedia, GenericMessage,
+    GenericMessageReaction, MediaType, MessageToEdit, MessageToSend,
 };
 use crate::config::TwitterConfig;
 use crate::utils::ffmpeg::{probe_ffmpeg, transcode_to_gif, FfmpegInfo, GifProfile};
@@ -409,8 +410,12 @@ impl TwitterGroupClient {
         let Some(items) = page.get("items").and_then(|v| v.as_array()) else {
             return;
         };
+        let mut pending_member_snapshots: Vec<(String, Vec<GenericChatMember>)> = Vec::new();
+        let mut pending_member_events: Vec<GenericChatMemberEvent> = Vec::new();
         {
             let mut guard = self.inner.lock().await;
+            let mut prev_members_by_conv: HashMap<String, Vec<String>> = HashMap::new();
+            let mut updated_convs: Vec<String> = Vec::new();
             for item in items {
                 let Some(d) = item.get("conversation_detail") else {
                     continue;
@@ -451,11 +456,69 @@ impl TwitterGroupClient {
                     conv.name = Some(name.to_string());
                 }
                 if !members.is_empty() {
+                    prev_members_by_conv
+                        .entry(conv_id.to_string())
+                        .or_insert_with(|| conv.participant_ids.clone());
                     conv.participant_ids = members;
+                    if !updated_convs.iter().any(|c| c == conv_id) {
+                        updated_convs.push(conv_id.to_string());
+                    }
                 }
             }
             if guard.self_user_id.is_empty() {
                 infer_self_user_id(&mut guard);
+            }
+            let self_uid = guard.self_user_id.clone();
+            for conv_id in updated_convs {
+                let Some(conv) = guard.conversations.get(&conv_id) else {
+                    continue;
+                };
+                let prev = prev_members_by_conv
+                    .get(&conv_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let current_ids = conv.participant_ids.clone();
+                if prev.is_empty() {
+                    let list: Vec<GenericChatMember> = current_ids
+                        .iter()
+                        .filter(|id| *id != &self_uid)
+                        .map(|id| xchat_member_from_cache(&conv_id, id, guard.users.get(id)))
+                        .collect();
+                    if !list.is_empty() {
+                        pending_member_snapshots.push((conv_id, list));
+                    }
+                } else if emit_events {
+                    let prev_set: HashSet<&str> = prev.iter().map(String::as_str).collect();
+                    let cur_set: HashSet<&str> = current_ids.iter().map(String::as_str).collect();
+                    for id in &current_ids {
+                        if id != &self_uid && !prev_set.contains(id.as_str()) {
+                            pending_member_events.push(GenericChatMemberEvent {
+                                member: xchat_member_from_cache(&conv_id, id, guard.users.get(id)),
+                                action: ChatMembershipAction::Join,
+                            });
+                        }
+                    }
+                    for id in &prev {
+                        if id != &self_uid && !cur_set.contains(id.as_str()) {
+                            pending_member_events.push(GenericChatMemberEvent {
+                                member: xchat_member_from_cache(&conv_id, id, guard.users.get(id)),
+                                action: ChatMembershipAction::Leave,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(sender) = tx {
+            for (conv_id, members) in pending_member_snapshots {
+                let _ = sender.send(ClientEvent::ChatMembers {
+                    client_name: "twitter".to_string(),
+                    chat_id: conv_id,
+                    members,
+                });
+            }
+            for ev in pending_member_events {
+                let _ = sender.send(ClientEvent::MemberChanged(ev));
             }
         }
 
@@ -1854,6 +1917,44 @@ impl GenericClient for TwitterGroupClient {
             .and_then(|id| guard.users.get(id))
             .and_then(|u| u.name.clone().or_else(|| u.screen_name.clone()));
         Ok(other)
+    }
+
+    async fn get_chat_members(&self, chat_id: &str) -> Result<Option<Vec<GenericChatMember>>> {
+        let guard = self.inner.lock().await;
+        let Some(conv) = guard.conversations.get(chat_id) else {
+            return Ok(None);
+        };
+        let list: Vec<GenericChatMember> = conv
+            .participant_ids
+            .iter()
+            .filter(|id| *id != &guard.self_user_id)
+            .map(|id| xchat_member_from_cache(chat_id, id, guard.users.get(id)))
+            .collect();
+        if list.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(list))
+        }
+    }
+}
+
+fn xchat_member_from_cache(
+    chat_id: &str,
+    user_id: &str,
+    user: Option<&XChatUser>,
+) -> GenericChatMember {
+    let handle = user.and_then(|u| u.screen_name.clone());
+    let display = user
+        .and_then(|u| u.name.clone())
+        .or_else(|| handle.clone())
+        .unwrap_or_else(|| user_id.to_string());
+    GenericChatMember {
+        client_name: "twitter".to_string(),
+        chat_id: chat_id.to_string(),
+        user_id: user_id.to_string(),
+        user_handle: handle,
+        user_display_name: Some(display),
+        user_avatar_url: user.and_then(|u| u.avatar_url.clone()),
     }
 }
 

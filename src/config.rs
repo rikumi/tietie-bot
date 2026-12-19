@@ -55,7 +55,91 @@ pub struct DiscordBotConfig {
     pub client_id: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+pub struct MatrixFederationConfig {
+    pub server_name: String,
+    pub delegate_target: Option<String>,
+    pub signing_key_path: String,
+    pub key_version: String,
+    pub user_prefix: String,
+    pub displayname_suffix: String,
+    pub notary_servers: Vec<String>,
+}
+
+impl MatrixFederationConfig {
+    pub fn from_app_config(config: &AppConfig, root: &Path) -> Self {
+        let host = config
+            .server
+            .host
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let server_name = if host.is_empty() {
+            "localhost".to_string()
+        } else {
+            host.to_string()
+        };
+        let delegate_target = if server_name.contains(':') {
+            Some(server_name.clone())
+        } else {
+            Some(format!("{server_name}:443"))
+        };
+        let displayname_suffix = config
+            .matrix
+            .as_ref()
+            .map(|m| m.puppet_displayname_suffix.clone())
+            .unwrap_or_else(default_displayname_suffix);
+        Self {
+            server_name,
+            delegate_target,
+            signing_key_path: root
+                .join(default_federation_key_path())
+                .to_string_lossy()
+                .to_string(),
+            key_version: default_federation_key_version(),
+            user_prefix: default_puppet_prefix(),
+            displayname_suffix,
+            notary_servers: vec!["matrix.org".to_string()],
+        }
+    }
+}
+
+impl Default for MatrixFederationConfig {
+    fn default() -> Self {
+        Self {
+            server_name: "localhost".to_string(),
+            delegate_target: None,
+            signing_key_path: default_federation_key_path(),
+            key_version: default_federation_key_version(),
+            user_prefix: default_puppet_prefix(),
+            displayname_suffix: default_displayname_suffix(),
+            notary_servers: vec!["matrix.org".to_string()],
+        }
+    }
+}
+
+fn default_federation_key_path() -> String {
+    "matrix-federation.key".to_string()
+}
+
+fn default_federation_key_version() -> String {
+    "a_tietie".to_string()
+}
+
+fn default_puppet_prefix() -> String {
+    "_tietie_".to_string()
+}
+
+fn default_displayname_suffix() -> String {
+    " ({platform})".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MatrixConfig {
     #[serde(default)]
     pub username: String,
@@ -63,6 +147,19 @@ pub struct MatrixConfig {
     pub server: String,
     #[serde(default)]
     pub token: String,
+    #[serde(default = "default_displayname_suffix")]
+    pub puppet_displayname_suffix: String,
+}
+
+impl Default for MatrixConfig {
+    fn default() -> Self {
+        Self {
+            username: String::new(),
+            server: default_matrix_server(),
+            token: String::new(),
+            puppet_displayname_suffix: default_displayname_suffix(),
+        }
+    }
 }
 
 fn default_matrix_server() -> String {

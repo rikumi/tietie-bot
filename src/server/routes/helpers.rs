@@ -1,9 +1,13 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Value};
 
+use crate::matrix_federation::MatrixFederationServer;
 use crate::server::ServerState;
 
 pub fn build_binary_response(
@@ -96,4 +100,85 @@ pub async fn render_tgs_page(state: &ServerState, id: &str, is_unique: bool) -> 
         r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>贴贴 Bot TGS Player</title><script src="https://unpkg.com/@dotlottie/player-component@latest/dist/dotlottie-player.mjs" type="module"></script></head><body><dotlottie-player src="{url}" background="transparent" speed="1" style="width: 300px; height: 300px" direction="1" playMode="normal" loop controls autoplay></dotlottie-player></body></html>"#
     ))
     .into_response()
+}
+
+pub fn matrix_error(status: StatusCode, errcode: &str, error: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({
+            "errcode": errcode,
+            "error": error.into(),
+        })),
+    )
+        .into_response()
+}
+
+pub fn require_federation(state: &ServerState) -> Result<Arc<MatrixFederationServer>, Response> {
+    state.matrix_federation.clone().ok_or_else(|| {
+        matrix_error(
+            StatusCode::NOT_FOUND,
+            "M_UNRECOGNIZED",
+            "Matrix federation server is not enabled",
+        )
+    })
+}
+
+pub async fn verify_federation_request(
+    state: &ServerState,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    body: Option<&Value>,
+) -> Result<(Arc<MatrixFederationServer>, String), Response> {
+    let fed = require_federation(state)?;
+    let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Err(matrix_error(
+            StatusCode::UNAUTHORIZED,
+            "M_UNAUTHORIZED",
+            "Missing Authorization X-Matrix header",
+        ));
+    };
+    let path_and_query = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
+    match fed
+        .keys
+        .verify_x_matrix_request(auth, method.as_str(), path_and_query, body)
+        .await
+    {
+        Ok(origin) => Ok((fed, origin)),
+        Err(err) => Err(matrix_error(
+            StatusCode::UNAUTHORIZED,
+            "M_UNAUTHORIZED",
+            format!("X-Matrix verification failed: {err}"),
+        )),
+    }
+}
+
+pub async fn serve_federation_media_response(
+    state: &ServerState,
+    headers: &HeaderMap,
+    uri: &Uri,
+    media_id: &str,
+) -> Response {
+    let (fed, _origin) = match verify_federation_request(state, headers, &Method::GET, uri, None).await
+    {
+        Ok(ok) => ok,
+        Err(resp) => return resp,
+    };
+    match fed.serve_federation_media(media_id).await {
+        Ok((boundary, body)) => {
+            let mut resp_headers = HeaderMap::new();
+            let ct = format!("multipart/mixed; boundary={boundary}");
+            if let Ok(val) = HeaderValue::from_str(&ct) {
+                resp_headers.insert(header::CONTENT_TYPE, val);
+            }
+            (StatusCode::OK, resp_headers, body).into_response()
+        }
+        Err(err) => matrix_error(StatusCode::NOT_FOUND, "M_NOT_FOUND", err.to_string()),
+    }
 }

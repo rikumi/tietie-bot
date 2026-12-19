@@ -534,6 +534,7 @@ async fn stores_commands_entities_log_sink_and_http_routes() -> Result<()> {
         db,
         telegram: None,
         matrix: None,
+        matrix_federation: None,
         clients: None,
         log_sink: None,
         xchat_cache_dir: cache_dir,
@@ -1077,6 +1078,7 @@ async fn matrix_client_reactions_429_kicked_and_mxc_proxy() -> Result<()> {
         db,
         telegram: None,
         matrix: Some(mx),
+        matrix_federation: None,
         clients: None,
         log_sink: None,
         xchat_cache_dir: dir.path().join("xmedia"),
@@ -1585,6 +1587,7 @@ async fn remaining_five_commands_and_github_webhook() -> Result<()> {
         db,
         telegram: None,
         matrix: None,
+        matrix_federation: None,
         clients: Some(clients),
         log_sink: None,
         xchat_cache_dir: dir.path().join("xmedia"),
@@ -1955,5 +1958,958 @@ async fn discord_bot_shared_webhook_prevents_self_echo_and_edits_service_msg() -
     );
 
     srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn matrix_federation_end_to_end_protocol_and_puppet_flow() -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use tietie_bot::config::MatrixFederationConfig;
+    use tietie_bot::matrix_federation::signing::{now_millis, pct_encode, SigningKeyManager};
+    use tietie_bot::matrix_federation::store::FederationStore;
+    use tietie_bot::matrix_federation::{MatrixFederationServer, PuppetProfileInput};
+
+    let dir = tempdir()?;
+    let http = reqwest::Client::new();
+
+    // 1. Initialize our MatrixFederationServer ("puppets.local")
+    let db = Database::open(dir.path().join("fed_local.db"))?;
+    db.init_all().await?;
+    let fed_cfg = MatrixFederationConfig {
+        server_name: "puppets.local".to_string(),
+        delegate_target: Some("puppets.local:8448".to_string()),
+        signing_key_path: dir.path().join("puppets.key").to_string_lossy().to_string(),
+        key_version: "k1".to_string(),
+        user_prefix: "_tietie_".to_string(),
+        ..Default::default()
+    };
+    let fed = MatrixFederationServer::new(fed_cfg, db.clone(), http.clone()).await?;
+
+    // Verify displayname suffix formatting (defaults to " (Telegram)" for telegram)
+    assert_eq!(
+        fed.format_puppet_displayname("telegram", "Alice"),
+        "Alice (Telegram)"
+    );
+    assert_eq!(
+        fed.format_puppet_displayname("telegram", "Alice (Telegram)"),
+        "Alice (Telegram)"
+    );
+    assert_eq!(
+        fed.format_puppet_displayname("discord", "Bob"),
+        "Bob (Discord)"
+    );
+
+    // Verify auto-derived federation config from AppConfig (only user-visible puppetDisplaynameSuffix in config.json)
+    let parsed_app: AppConfig = serde_json::from_value(json!({
+        "server": { "host": "https://bot.example.com" },
+        "matrix": {
+            "username": "bot",
+            "server": "matrix.org",
+            "token": "tok",
+            "puppetDisplaynameSuffix": " [TG]"
+        }
+    }))?;
+    let derived = MatrixFederationConfig::from_app_config(&parsed_app, dir.path());
+    assert_eq!(derived.server_name, "bot.example.com");
+    assert_eq!(derived.delegate_target.as_deref(), Some("bot.example.com:443"));
+    assert_eq!(derived.displayname_suffix, " [TG]");
+    assert_eq!(derived.user_prefix, "_tietie_");
+    assert_eq!(derived.key_version, "a_tietie");
+
+    let default_app: AppConfig = serde_json::from_value(json!({
+        "server": { "host": "bot.example.com" },
+        "matrix": { "username": "bot" }
+    }))?;
+    let derived_default = MatrixFederationConfig::from_app_config(&default_app, dir.path());
+    assert_eq!(derived_default.displayname_suffix, " ({platform})");
+
+    // Mount our Axum router on an ephemeral local port
+    let local_router = build_router(ServerState {
+        config: Arc::new(AppConfig::default()),
+        db: db.clone(),
+        telegram: None,
+        matrix: None,
+        matrix_federation: Some(Arc::clone(&fed)),
+        clients: None,
+        log_sink: None,
+        xchat_cache_dir: dir.path().join("xmedia"),
+        http: http.clone(),
+        update_options: None,
+    });
+    let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let local_port = local_listener.local_addr()?.port();
+    let local_base = format!("http://127.0.0.1:{local_port}");
+    let local_srv = tokio::spawn(async move {
+        let _ = axum::serve(local_listener, local_router).await;
+    });
+
+    // 2. Build a simulated remote Matrix homeserver ("remote.local")
+    let remote_db = Database::open(dir.path().join("fed_remote.db"))?;
+    remote_db.init_all().await?;
+    let remote_store = FederationStore::new(remote_db);
+    remote_store.init().await?;
+    let remote_keys = SigningKeyManager::load_or_generate(
+        "remote.local".to_string(),
+        &dir.path().join("remote.key"),
+        "r1".to_string(),
+        remote_store,
+        http.clone(),
+        vec![],
+    )?;
+    remote_keys
+        .set_endpoint_override("puppets.local", &local_base)
+        .await;
+
+    let room_id = "!room1:remote.local";
+    let creator = "@admin:remote.local";
+
+    // Create signed room v10 genesis events on remote.local
+    let mut create_ev = json!({
+        "room_id": room_id,
+        "sender": creator,
+        "origin": "remote.local",
+        "origin_server_ts": now_millis() - 5000,
+        "type": "m.room.create",
+        "state_key": "",
+        "content": { "creator": creator, "room_version": "10" },
+        "prev_events": [],
+        "auth_events": [],
+        "depth": 1
+    });
+    let create_id = remote_keys.hash_and_sign_pdu(&mut create_ev, "10")?;
+
+    let mut admin_join_ev = json!({
+        "room_id": room_id,
+        "sender": creator,
+        "origin": "remote.local",
+        "origin_server_ts": now_millis() - 4000,
+        "type": "m.room.member",
+        "state_key": creator,
+        "content": { "membership": "join" },
+        "prev_events": [create_id],
+        "auth_events": [create_id],
+        "depth": 2
+    });
+    let admin_join_id = remote_keys.hash_and_sign_pdu(&mut admin_join_ev, "10")?;
+
+    let mut pl_ev = json!({
+        "room_id": room_id,
+        "sender": creator,
+        "origin": "remote.local",
+        "origin_server_ts": now_millis() - 3000,
+        "type": "m.room.power_levels",
+        "state_key": "",
+        "content": {
+            "users": { creator: 100 },
+            "users_default": 0,
+            "events_default": 0,
+            "state_default": 50
+        },
+        "prev_events": [admin_join_id],
+        "auth_events": [create_id, admin_join_id],
+        "depth": 3
+    });
+    let pl_id = remote_keys.hash_and_sign_pdu(&mut pl_ev, "10")?;
+
+    let mut jr_ev = json!({
+        "room_id": room_id,
+        "sender": creator,
+        "origin": "remote.local",
+        "origin_server_ts": now_millis() - 2000,
+        "type": "m.room.join_rules",
+        "state_key": "",
+        "content": { "join_rule": "invite" },
+        "prev_events": [pl_id],
+        "auth_events": [create_id, admin_join_id, pl_id],
+        "depth": 4
+    });
+    let jr_id = remote_keys.hash_and_sign_pdu(&mut jr_ev, "10")?;
+
+    let invited_flag = Arc::new(AtomicBool::new(false));
+    let fail_send_once = Arc::new(AtomicBool::new(false));
+    let remote_received_pdus: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let rk_keys = Arc::clone(&remote_keys);
+    let rk_send = Arc::clone(&remote_keys);
+    let inv_make = Arc::clone(&invited_flag);
+    let fail_flag = Arc::clone(&fail_send_once);
+    let recv_pdus = Arc::clone(&remote_received_pdus);
+
+    let init_state = Arc::new(vec![
+        create_ev.clone(),
+        admin_join_ev.clone(),
+        pl_ev.clone(),
+        jr_ev.clone(),
+    ]);
+    let init_state_send = Arc::clone(&init_state);
+    let create_id_c = create_id.clone();
+    let pl_id_c = pl_id.clone();
+    let jr_id_c = jr_id.clone();
+    let create_id_l = create_id.clone();
+    let pl_id_l = pl_id.clone();
+
+    let remote_router = axum::Router::new()
+        .route(
+            "/_matrix/key/v2/server",
+            axum::routing::get({
+                let rk = Arc::clone(&rk_keys);
+                move || {
+                    let rk = Arc::clone(&rk);
+                    async move { axum::Json(rk.build_server_keys_response().unwrap()) }
+                }
+            }),
+        )
+        .route(
+            "/_matrix/federation/v1/make_join/{room_id}/{user_id}",
+            axum::routing::get({
+                move |axum::extract::Path((rid, uid)): axum::extract::Path<(String, String)>| {
+                    let inv = Arc::clone(&inv_make);
+                    let cid = create_id_c.clone();
+                    let pid = pl_id_c.clone();
+                    let jid = jr_id_c.clone();
+                    async move {
+                        if !inv.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                axum::Json(json!({ "errcode": "M_FORBIDDEN", "error": "You are not invited" })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "room_version": "10",
+                                "event": {
+                                    "room_id": rid,
+                                    "sender": uid,
+                                    "type": "m.room.member",
+                                    "state_key": uid,
+                                    "content": { "membership": "join" },
+                                    "prev_events": [jid],
+                                    "auth_events": [cid, pid, jid],
+                                    "depth": 5
+                                }
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/_matrix/federation/v2/send_join/{room_id}/{event_id}",
+            axum::routing::put({
+                move |axum::Json(ev): axum::Json<Value>| {
+                    let st = Arc::clone(&init_state_send);
+                    async move {
+                        axum::Json(json!({
+                            "origin": "remote.local",
+                            "state": *st,
+                            "auth_chain": *st,
+                            "event": ev
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/_matrix/federation/v1/make_leave/{room_id}/{user_id}",
+            axum::routing::get({
+                move |axum::extract::Path((rid, uid)): axum::extract::Path<(String, String)>| {
+                    let cid = create_id_l.clone();
+                    let pid = pl_id_l.clone();
+                    async move {
+                        axum::Json(json!({
+                            "room_version": "10",
+                            "event": {
+                                "room_id": rid,
+                                "sender": uid,
+                                "type": "m.room.member",
+                                "state_key": uid,
+                                "content": { "membership": "leave" },
+                                "prev_events": [],
+                                "auth_events": [cid, pid],
+                                "depth": 20
+                            }
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/_matrix/federation/v2/send_leave/{room_id}/{event_id}",
+            axum::routing::put(|| async { axum::Json(json!({})) }),
+        )
+        .route(
+            "/_matrix/federation/v1/send/{txn_id}",
+            axum::routing::put({
+                move |axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+                      headers: axum::http::HeaderMap,
+                      axum::Json(body): axum::Json<Value>| {
+                    let rk = Arc::clone(&rk_send);
+                    let ff = Arc::clone(&fail_flag);
+                    let rp = Arc::clone(&recv_pdus);
+                    async move {
+                        if ff.swap(false, Ordering::SeqCst) {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(json!({ "errcode": "M_UNKNOWN", "error": "temporary outage" })),
+                            );
+                        }
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path());
+                        if let Err(e) = rk.verify_x_matrix_request(auth, "PUT", pq, Some(&body)).await {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                axum::Json(json!({ "errcode": "M_UNAUTHORIZED", "error": e.to_string() })),
+                            );
+                        }
+                        if let Some(pdus) = body.get("pdus").and_then(|v| v.as_array()) {
+                            for p in pdus {
+                                rk.verify_remote_pdu(p, "10").await.expect("remote must verify puppet PDU");
+                                rp.lock().await.push(p.clone());
+                            }
+                        }
+                        (StatusCode::OK, axum::Json(json!({ "pdus": {} })))
+                    }
+                }
+            }),
+        );
+
+    let remote_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let remote_port = remote_listener.local_addr()?.port();
+    let remote_base = format!("http://127.0.0.1:{remote_port}");
+    let remote_srv = tokio::spawn(async move {
+        let _ = axum::serve(remote_listener, remote_router).await;
+    });
+    fed.keys
+        .set_endpoint_override("remote.local", &remote_base)
+        .await;
+
+    // 3. Test .well-known, /_matrix/key/v2/server, /version, and X-Matrix auth enforcement
+    let wk: Value = http
+        .get(format!("{local_base}/.well-known/matrix/server"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(wk["m.server"], "puppets.local:8448");
+
+    let ver: Value = http
+        .get(format!("{local_base}/_matrix/federation/v1/version"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(ver["server"]["name"], "tietie-bot-matrix-federation");
+
+    // Unsigned request to protected endpoint must return 401
+    let unauth = http
+        .post(format!("{local_base}/_matrix/federation/v1/user/keys/query"))
+        .json(&json!({ "device_keys": { "@_tietie_telegram_42:puppets.local": [] } }))
+        .send()
+        .await?;
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Signed user/keys/query from remote.local succeeds
+    let uk_body = json!({ "device_keys": { "@_tietie_telegram_42:puppets.local": [] } });
+    let uk_uri = "/_matrix/federation/v1/user/keys/query";
+    let uk_auth = remote_keys.sign_x_matrix_header("POST", uk_uri, "puppets.local", Some(&uk_body))?;
+    let uk_resp: Value = http
+        .post(format!("{local_base}{uk_uri}"))
+        .header(reqwest::header::AUTHORIZATION, uk_auth)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(tietie_bot::matrix_federation::signing::canonical_json_bytes(&uk_body)?)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        uk_resp["device_keys"]["@_tietie_telegram_42:puppets.local"],
+        json!({})
+    );
+
+    // 4. Puppet join (invite-only room triggers invite_cb -> retry make_join -> send_join) + send/edit/react/redact
+    let avatar_data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let puppet_in = PuppetProfileInput {
+        source_client: "telegram".to_string(),
+        source_user_id: "42".to_string(),
+        displayname: "Alice".to_string(),
+        avatar_url: Some(avatar_data_url.to_string()),
+    };
+    let inv_cb_flag = Arc::clone(&invited_flag);
+    let invite_cb: tietie_bot::matrix_federation::InviteCallback<'static> = Box::new(move |_rid, _uid| {
+        let f = Arc::clone(&inv_cb_flag);
+        Box::pin(async move {
+            f.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+    });
+    let (msg_event_id, puppet_mxid) = fed
+        .send_puppet_message(
+            room_id,
+            &puppet_in,
+            json!({ "msgtype": "m.text", "body": "hello from puppet" }),
+            Some("remote.local"),
+            Some(invite_cb),
+        )
+        .await?;
+    assert!(invited_flag.load(Ordering::SeqCst));
+    assert_eq!(puppet_mxid, "@_tietie_telegram_42:puppets.local");
+    assert!(msg_event_id.starts_with('$'));
+
+    // Edit & React
+    let edit_id = fed
+        .edit_puppet_message(
+            room_id,
+            &puppet_in,
+            &msg_event_id,
+            json!({ "msgtype": "m.text", "body": "edited from puppet" }),
+            Some("remote.local"),
+            None,
+        )
+        .await?;
+    let react_id = fed
+        .send_puppet_reaction(room_id, &puppet_in, &msg_event_id, "🎉", Some("remote.local"), None)
+        .await?;
+    assert!(edit_id.starts_with('$'));
+    assert!(react_id.starts_with('$'));
+    assert_eq!(remote_received_pdus.lock().await.len(), 3);
+
+    // 5. Query profile + Authenticated Federation Media (Matrix v1.11+ multipart/mixed)
+    let prof_uri = format!(
+        "/_matrix/federation/v1/query/profile?user_id={}",
+        pct_encode(&puppet_mxid)
+    );
+    let prof_auth = remote_keys.sign_x_matrix_header("GET", &prof_uri, "puppets.local", None)?;
+    let prof: Value = http
+        .get(format!("{local_base}{prof_uri}"))
+        .header(reqwest::header::AUTHORIZATION, prof_auth)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(prof["displayname"], "Alice (Telegram)");
+    let avatar_mxc = prof["avatar_url"].as_str().expect("avatar_url mxc");
+    let media_id = avatar_mxc
+        .strip_prefix("mxc://puppets.local/")
+        .expect("mxc prefix");
+
+    // Unauthenticated media download must be rejected with 401
+    let media_uri = format!("/_matrix/federation/v1/media/download/{media_id}");
+    let unauth_media = http.get(format!("{local_base}{media_uri}")).send().await?;
+    assert_eq!(unauth_media.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Authenticated media download returns multipart/mixed with image/png payload
+    let media_auth = remote_keys.sign_x_matrix_header("GET", &media_uri, "puppets.local", None)?;
+    let media_resp = http
+        .get(format!("{local_base}{media_uri}"))
+        .header(reqwest::header::AUTHORIZATION, media_auth)
+        .send()
+        .await?;
+    assert_eq!(media_resp.status(), reqwest::StatusCode::OK);
+    let ct = media_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()?;
+    assert!(ct.starts_with("multipart/mixed; boundary="));
+    let media_bytes = media_resp.bytes().await?;
+    let media_str = String::from_utf8_lossy(&media_bytes);
+    assert!(media_str.contains("Content-Type: application/json\r\n\r\n{}"));
+    assert!(media_str.contains("Content-Type: image/png"));
+
+    // 6. Test passive backfill & state inspection endpoints
+    for uri in [
+        format!("/_matrix/federation/v1/event/{}", pct_encode(&msg_event_id)),
+        format!(
+            "/_matrix/federation/v1/event_auth/{}/{}",
+            pct_encode(room_id),
+            pct_encode(&msg_event_id)
+        ),
+        format!("/_matrix/federation/v1/state/{}", pct_encode(room_id)),
+        format!("/_matrix/federation/v1/state_ids/{}", pct_encode(room_id)),
+        format!(
+            "/_matrix/federation/v1/backfill/{}?v={}&limit=5",
+            pct_encode(room_id),
+            pct_encode(&react_id)
+        ),
+    ] {
+        let auth = remote_keys.sign_x_matrix_header("GET", &uri, "puppets.local", None)?;
+        let resp = http
+            .get(format!("{local_base}{uri}"))
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "GET {uri} failed");
+    }
+
+    let me_uri = format!(
+        "/_matrix/federation/v1/get_missing_events/{}",
+        pct_encode(room_id)
+    );
+    let me_body = json!({
+        "limit": 10,
+        "earliest_events": [msg_event_id],
+        "latest_events": [react_id]
+    });
+    let me_auth = remote_keys.sign_x_matrix_header("POST", &me_uri, "puppets.local", Some(&me_body))?;
+    let me_resp: Value = http
+        .post(format!("{local_base}{me_uri}"))
+        .header(reqwest::header::AUTHORIZATION, me_auth)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(tietie_bot::matrix_federation::signing::canonical_json_bytes(&me_body)?)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(!me_resp["events"].as_array().unwrap().is_empty());
+
+    // 7. Inbound transaction: State Resolution v2 + Tombstone + Deduplication
+    let mut tomb_ev = json!({
+        "room_id": room_id,
+        "sender": creator,
+        "origin": "remote.local",
+        "origin_server_ts": now_millis(),
+        "type": "m.room.tombstone",
+        "state_key": "",
+        "content": { "body": "Room upgraded", "replacement_room": "!room2:remote.local" },
+        "prev_events": [react_id],
+        "auth_events": [create_id, admin_join_id, pl_id],
+        "depth": 9
+    });
+    let _tomb_id = remote_keys.hash_and_sign_pdu(&mut tomb_ev, "10")?;
+
+    let send_uri = "/_matrix/federation/v1/send/remote_txn_1";
+    let txn_body = json!({
+        "origin": "remote.local",
+        "origin_server_ts": now_millis(),
+        "pdus": [tomb_ev]
+    });
+    let send_auth = remote_keys.sign_x_matrix_header("PUT", send_uri, "puppets.local", Some(&txn_body))?;
+    let send_res = http
+        .put(format!("{local_base}{send_uri}"))
+        .header(reqwest::header::AUTHORIZATION, send_auth.clone())
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(tietie_bot::matrix_federation::signing::canonical_json_bytes(&txn_body)?)
+        .send()
+        .await?;
+    assert_eq!(send_res.status(), reqwest::StatusCode::OK);
+    let room_meta = fed.store.get_room(room_id).await?.unwrap();
+    assert_eq!(
+        room_meta.tombstone_replacement.as_deref(),
+        Some("!room2:remote.local")
+    );
+
+    // Duplicate txn_id is deduplicated cleanly
+    let dup_res: Value = http
+        .put(format!("{local_base}{send_uri}"))
+        .header(reqwest::header::AUTHORIZATION, send_auth)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(tietie_bot::matrix_federation::signing::canonical_json_bytes(&txn_body)?)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(dup_res["pdus"], json!({}));
+
+    // 8. Inbound invite co-signing
+    let mut inv_ev = json!({
+        "room_id": "!newroom:remote.local",
+        "sender": creator,
+        "origin": "remote.local",
+        "origin_server_ts": now_millis(),
+        "type": "m.room.member",
+        "state_key": puppet_mxid,
+        "content": { "membership": "invite" },
+        "prev_events": [],
+        "auth_events": [create_id, admin_join_id],
+        "depth": 2
+    });
+    let inv_ev_id = remote_keys.hash_and_sign_pdu(&mut inv_ev, "10")?;
+    let inv_uri = format!(
+        "/_matrix/federation/v2/invite/{}/{}",
+        pct_encode("!newroom:remote.local"),
+        pct_encode(&inv_ev_id)
+    );
+    let inv_body = json!({ "room_version": "10", "event": inv_ev });
+    let inv_auth = remote_keys.sign_x_matrix_header("PUT", &inv_uri, "puppets.local", Some(&inv_body))?;
+    let inv_resp: Value = http
+        .put(format!("{local_base}{inv_uri}"))
+        .header(reqwest::header::AUTHORIZATION, inv_auth)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(tietie_bot::matrix_federation::signing::canonical_json_bytes(&inv_body)?)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(inv_resp["event"]["signatures"]["puppets.local"].is_object());
+
+    // 9. Outbound queue retry on transient remote failure
+    fail_send_once.store(true, Ordering::SeqCst);
+    let _redact_id = fed
+        .redact_puppet_event(room_id, &puppet_mxid, &react_id, Some("cleanup"))
+        .await?;
+    // Initially failed -> enqueued with 5s delay; mark due now to test immediate worker retry
+    fed.store.mark_all_outbound_due_now().await?;
+    let delivered = fed.process_outbound_queue_once().await?;
+    assert_eq!(delivered, 1);
+    assert_eq!(remote_received_pdus.lock().await.len(), 4);
+
+    // 10. Leave room
+    let leave_id = fed.leave_room(room_id, &puppet_mxid).await?;
+    assert!(leave_id.starts_with('$'));
+    let mem = fed.store.get_puppet_membership(&puppet_mxid, room_id).await?.unwrap();
+    assert_eq!(mem.membership, "leave");
+
+    local_srv.abort();
+    remote_srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> Result<()> {
+    use tietie_bot::clients::telegram::{
+        emit_telegram_chat_member_membership_change, emit_telegram_message_member_changes,
+    };
+    use tietie_bot::clients::{ChatMembershipAction, GenericChatMember, GenericChatMemberEvent};
+    use tietie_bot::config::MatrixFederationConfig;
+    use tietie_bot::matrix_federation::signing::{now_millis, SigningKeyManager};
+    use tietie_bot::matrix_federation::store::FederationStore;
+    use tietie_bot::matrix_federation::MatrixFederationServer;
+
+    let dir = tempdir()?;
+    let http = reqwest::Client::new();
+    let db = Database::open(dir.path().join("members_sync.db"))?;
+    db.init_all().await?;
+
+    // 1. Mock Telegram Bot API (getChatAdministrators)
+    let tg_router = axum::Router::new().route(
+        "/botTEST/getChatAdministrators",
+        axum::routing::post(|| async {
+            axum::Json(json!({
+                "ok": true,
+                "result": [
+                    {
+                        "status": "administrator",
+                        "user": { "id": 101, "first_name": "Alice", "username": "alice_tg" }
+                    }
+                ]
+            }))
+        }),
+    );
+    let tg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let tg_port = tg_listener.local_addr()?.port();
+    let tg_srv = tokio::spawn(async move {
+        let _ = axum::serve(tg_listener, tg_router).await;
+    });
+    let tg = TelegramBotClient::with_api_root(
+        "TEST".to_string(),
+        format!("http://127.0.0.1:{tg_port}"),
+        "https://bot.local".to_string(),
+        db.clone(),
+    );
+    let tg_members = tg.get_chat_members("-1001").await?.unwrap();
+    assert_eq!(tg_members.len(), 1);
+    assert_eq!(tg_members[0].user_id, "101");
+    assert_eq!(tg_members[0].user_display_name.as_deref(), Some("Alice"));
+
+    // Verify Telegram chat_member & message member join/leave event emission
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    emit_telegram_chat_member_membership_change(
+        &json!({
+            "chat": { "id": -1001 },
+            "old_chat_member": { "status": "left", "user": { "id": 202, "first_name": "Bob" } },
+            "new_chat_member": { "status": "member", "user": { "id": 202, "first_name": "Bob", "username": "bob_tg" } }
+        }),
+        "https://bot.local",
+        None,
+        &ev_tx,
+    );
+    emit_telegram_message_member_changes(
+        &json!({
+            "chat": { "id": -1001 },
+            "left_chat_member": { "id": 202, "first_name": "Bob" }
+        }),
+        "https://bot.local",
+        None,
+        &ev_tx,
+    );
+    let first_ev = ev_rx.recv().await.unwrap();
+    match first_ev {
+        ClientEvent::MemberChanged(me) => {
+            assert_eq!(me.action, ChatMembershipAction::Join);
+            assert_eq!(me.member.user_id, "202");
+        }
+        other => panic!("expected MemberChanged(Join), got {other:?}"),
+    }
+    let second_ev = ev_rx.recv().await.unwrap();
+    match second_ev {
+        ClientEvent::MemberChanged(me) => {
+            assert_eq!(me.action, ChatMembershipAction::Leave);
+            assert_eq!(me.member.user_id, "202");
+        }
+        other => panic!("expected MemberChanged(Leave), got {other:?}"),
+    }
+
+    // 2. Mock Discord Bot REST (channels/{id} + guilds/{gid}/members)
+    let dc_router = axum::Router::new()
+        .route(
+            "/channels/ch-9",
+            axum::routing::get(|| async {
+                axum::Json(json!({ "id": "ch-9", "name": "general", "guild_id": "g-9" }))
+            }),
+        )
+        .route(
+            "/guilds/g-9/members",
+            axum::routing::get(|| async {
+                axum::Json(json!([
+                    {
+                        "nick": "CarolNick",
+                        "user": { "id": "dc-303", "username": "carol", "avatar": "abc123" }
+                    }
+                ]))
+            }),
+        );
+    let dc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let dc_port = dc_listener.local_addr()?.port();
+    let dc_srv = tokio::spawn(async move {
+        let _ = axum::serve(dc_listener, dc_router).await;
+    });
+    let dcb = DiscordBotClient::with_api_base(
+        "dc-tok".to_string(),
+        "cid".to_string(),
+        "贴贴 Bot".to_string(),
+        format!("http://127.0.0.1:{dc_port}"),
+        db.clone(),
+    );
+    let dc_members = dcb.get_chat_members("ch-9").await?.unwrap();
+    assert_eq!(dc_members.len(), 1);
+    assert_eq!(dc_members[0].user_id, "dc-303");
+    assert_eq!(dc_members[0].user_display_name.as_deref(), Some("CarolNick"));
+    assert_eq!(
+        dc_members[0].user_avatar_url.as_deref(),
+        Some("https://cdn.discordapp.com/avatars/dc-303/abc123.png")
+    );
+
+    // 3. Matrix federation server + remote mock HS (CS + Federation APIs)
+    let fed_cfg = MatrixFederationConfig {
+        server_name: "puppets.local".to_string(),
+        signing_key_path: dir.path().join("p2.key").to_string_lossy().to_string(),
+        ..Default::default()
+    };
+    let fed = MatrixFederationServer::new(fed_cfg, db.clone(), http.clone()).await?;
+
+    let remote_db = Database::open(dir.path().join("rem2.db"))?;
+    remote_db.init_all().await?;
+    let remote_store = FederationStore::new(remote_db);
+    remote_store.init().await?;
+    let remote_keys = SigningKeyManager::load_or_generate(
+        "remote.local".to_string(),
+        &dir.path().join("r2.key"),
+        "r2".to_string(),
+        remote_store,
+        http.clone(),
+        vec![],
+    )?;
+
+    let room_id = "!syncroom:remote.local";
+    let creator = "@admin:remote.local";
+    let mut create_ev = json!({
+        "room_id": room_id, "sender": creator, "origin": "remote.local",
+        "origin_server_ts": now_millis() - 5000, "type": "m.room.create", "state_key": "",
+        "content": { "creator": creator, "room_version": "10" },
+        "prev_events": [], "auth_events": [], "depth": 1
+    });
+    let create_id = remote_keys.hash_and_sign_pdu(&mut create_ev, "10")?;
+    let mut pl_ev = json!({
+        "room_id": room_id, "sender": creator, "origin": "remote.local",
+        "origin_server_ts": now_millis() - 4000, "type": "m.room.power_levels", "state_key": "",
+        "content": { "users": { creator: 100 }, "users_default": 0, "events_default": 0, "state_default": 50 },
+        "prev_events": [create_id], "auth_events": [create_id], "depth": 2
+    });
+    let pl_id = remote_keys.hash_and_sign_pdu(&mut pl_ev, "10")?;
+    let init_state = Arc::new(vec![create_ev, pl_ev]);
+
+    let joined_puppets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let left_puppets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let jp_c = Arc::clone(&joined_puppets);
+    let lp_c = Arc::clone(&left_puppets);
+    let st_c = Arc::clone(&init_state);
+    let cid_j = create_id.clone();
+    let pid_j = pl_id.clone();
+    let cid_l = create_id.clone();
+    let pid_l = pl_id.clone();
+
+    let mx_remote_router = axum::Router::new()
+        .route(
+            "/_matrix/client/v3/rooms/{room_id}/joined_members",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "joined": {
+                        "@realuser:remote.local": { "display_name": "Real Matrix User" },
+                        "@_tietie_telegram_101:puppets.local": { "display_name": "Alice (Telegram)" }
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/_matrix/federation/v1/make_join/{room_id}/{user_id}",
+            axum::routing::get(move |axum::extract::Path((rid, uid)): axum::extract::Path<(String, String)>| {
+                let cid = cid_j.clone();
+                let pid = pid_j.clone();
+                async move {
+                    axum::Json(json!({
+                        "room_version": "10",
+                        "event": {
+                            "room_id": rid, "sender": uid, "type": "m.room.member", "state_key": uid,
+                            "content": { "membership": "join" },
+                            "prev_events": [pid], "auth_events": [cid, pid], "depth": 3
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/_matrix/federation/v2/send_join/{room_id}/{event_id}",
+            axum::routing::put(move |axum::Json(ev): axum::Json<Value>| {
+                let jp = Arc::clone(&jp_c);
+                let st = Arc::clone(&st_c);
+                async move {
+                    if let Some(u) = ev.get("state_key").and_then(|v| v.as_str()) {
+                        jp.lock().await.push(u.to_string());
+                    }
+                    axum::Json(json!({
+                        "origin": "remote.local",
+                        "state": *st,
+                        "auth_chain": *st,
+                        "event": ev
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/_matrix/federation/v1/make_leave/{room_id}/{user_id}",
+            axum::routing::get(move |axum::extract::Path((rid, uid)): axum::extract::Path<(String, String)>| {
+                let cid = cid_l.clone();
+                let pid = pid_l.clone();
+                async move {
+                    axum::Json(json!({
+                        "room_version": "10",
+                        "event": {
+                            "room_id": rid, "sender": uid, "type": "m.room.member", "state_key": uid,
+                            "content": { "membership": "leave" },
+                            "prev_events": [pid], "auth_events": [cid, pid], "depth": 10
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/_matrix/federation/v2/send_leave/{room_id}/{event_id}",
+            axum::routing::put(move |axum::Json(ev): axum::Json<Value>| {
+                let lp = Arc::clone(&lp_c);
+                async move {
+                    if let Some(u) = ev.get("state_key").and_then(|v| v.as_str()) {
+                        lp.lock().await.push(u.to_string());
+                    }
+                    axum::Json(json!({}))
+                }
+            }),
+        );
+    let mx_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mx_port = mx_listener.local_addr()?.port();
+    let mx_base = format!("http://127.0.0.1:{mx_port}");
+    let mx_srv = tokio::spawn(async move {
+        let _ = axum::serve(mx_listener, mx_remote_router).await;
+    });
+
+    fed.keys
+        .set_endpoint_override("remote.local", &mx_base)
+        .await;
+    let mx = MatrixUserBotClient::new(
+        mx_base.clone(),
+        "mx-tok".to_string(),
+        "https://bot.local".to_string(),
+        dir.path().join("mx_state.json"),
+    );
+    mx.set_federation(Arc::clone(&fed)).await;
+
+    // Matrix get_chat_members excludes local puppets
+    let mx_members = mx.get_chat_members(room_id).await?.unwrap();
+    assert_eq!(mx_members.len(), 1);
+    assert_eq!(mx_members[0].user_id, "@realuser:remote.local");
+
+    // Wire ClientSet with bridge between telegram:-1001 and matrix:!syncroom:remote.local
+    db.register_bridge("telegram", "-1001", "matrix", room_id)
+        .await?;
+    let clients = ClientSet::new(db.clone(), None);
+    clients.register_client(tg as _).await;
+    clients.register_client(mx as _).await;
+
+    // sync_all_bridged_members queries Telegram members and pre-provisions Alice puppet in Matrix
+    clients.sync_all_bridged_members().await;
+    assert_eq!(
+        joined_puppets.lock().await.as_slice(),
+        &["@_tietie_telegram_101:puppets.local".to_string()]
+    );
+    let alice_rec = fed
+        .store
+        .get_puppet_by_source("telegram", "101")
+        .await?
+        .unwrap();
+    assert_eq!(alice_rec.displayname.as_deref(), Some("Alice (Telegram)"));
+
+    // Member Join event -> pre-provisions Bob puppet in Matrix
+    clients
+        .handle_member_changed(GenericChatMemberEvent {
+            member: GenericChatMember {
+                client_name: "telegram".to_string(),
+                chat_id: "-1001".to_string(),
+                user_id: "202".to_string(),
+                user_handle: Some("bob_tg".to_string()),
+                user_display_name: Some("Bob".to_string()),
+                user_avatar_url: None,
+            },
+            action: ChatMembershipAction::Join,
+        })
+        .await;
+    assert_eq!(
+        joined_puppets.lock().await.as_slice(),
+        &[
+            "@_tietie_telegram_101:puppets.local".to_string(),
+            "@_tietie_telegram_202:puppets.local".to_string()
+        ]
+    );
+
+    // Member Leave event -> removes Bob puppet from Matrix room
+    clients
+        .handle_member_changed(GenericChatMemberEvent {
+            member: GenericChatMember {
+                client_name: "telegram".to_string(),
+                chat_id: "-1001".to_string(),
+                user_id: "202".to_string(),
+                user_handle: Some("bob_tg".to_string()),
+                user_display_name: Some("Bob".to_string()),
+                user_avatar_url: None,
+            },
+            action: ChatMembershipAction::Leave,
+        })
+        .await;
+    assert_eq!(
+        left_puppets.lock().await.as_slice(),
+        &["@_tietie_telegram_202:puppets.local".to_string()]
+    );
+    let bob_mem = fed
+        .store
+        .get_puppet_membership("@_tietie_telegram_202:puppets.local", room_id)
+        .await?
+        .unwrap();
+    assert_eq!(bob_mem.membership, "leave");
+
+    tg_srv.abort();
+    dc_srv.abort();
+    mx_srv.abort();
     Ok(())
 }

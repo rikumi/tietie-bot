@@ -15,7 +15,8 @@
   "matrix": {
     "username": "rikumi_tietie_bot",
     "server": "matrix.org",
-    "token": ""
+    "token": "",
+    "puppetDisplaynameSuffix": " ({platform})"
   },
   "twitter": {
     "username": "",

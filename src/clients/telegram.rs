@@ -8,9 +8,10 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
 
 use super::{
-    apply_bridging_prefix, prepend_bridging_prefix, BotCommandSpec, ClientEvent, GenericClient,
-    GenericMedia, GenericMediaThumbnail, GenericMessage, GenericMessageEntity,
-    GenericMessageReaction, MediaType, MessageToEdit, MessageToSend, ReactionStack,
+    apply_bridging_prefix, prepend_bridging_prefix, BotCommandSpec, ChatMembershipAction,
+    ClientEvent, GenericChatMember, GenericChatMemberEvent, GenericClient, GenericMedia,
+    GenericMediaThumbnail, GenericMessage, GenericMessageEntity, GenericMessageReaction, MediaType,
+    MessageToEdit, MessageToSend, ReactionStack,
 };
 use crate::db::Database;
 
@@ -702,6 +703,13 @@ impl GenericClient for TelegramBotClient {
                                 if msg_date < now_sec - 10 {
                                     continue;
                                 }
+                                let self_id = *poller_client.self_user_id.lock().await;
+                                emit_telegram_message_member_changes(
+                                    msg,
+                                    &poller_client.server_root,
+                                    self_id,
+                                    &tx,
+                                );
                                 let gm = poller_client.transform_message(msg).await;
                                 let _ = tx.send(ClientEvent::Message(gm));
                             } else if let Some(edited) = u.get("edited_message") {
@@ -710,6 +718,13 @@ impl GenericClient for TelegramBotClient {
                             } else if let Some(react) = u.get("message_reaction") {
                                 emit_telegram_reactions(react, &poller_client.server_root, &tx);
                             } else if let Some(cm) = u.get("chat_member") {
+                                let self_id = *poller_client.self_user_id.lock().await;
+                                emit_telegram_chat_member_membership_change(
+                                    cm,
+                                    &poller_client.server_root,
+                                    self_id,
+                                    &tx,
+                                );
                                 emit_telegram_chat_member_tag_change(cm, &tx);
                             }
                         }
@@ -1009,6 +1024,28 @@ impl GenericClient for TelegramBotClient {
         Ok(title.filter(|s| !s.trim().is_empty()))
     }
 
+    async fn get_chat_members(&self, chat_id: &str) -> Result<Option<Vec<GenericChatMember>>> {
+        let Ok(admins) = self.get_chat_administrators(chat_id).await else {
+            return Ok(None);
+        };
+        let self_id = *self.self_user_id.lock().await;
+        let mut out = Vec::new();
+        for item in admins {
+            if let Some(user) = item.get("user") {
+                if let Some(member) =
+                    telegram_member_from_user(chat_id, user, &self.server_root, self_id)
+                {
+                    out.push(member);
+                }
+            }
+        }
+        if out.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(out))
+        }
+    }
+
     fn is_possibly_kicked_error(&self, error: &anyhow::Error) -> bool {
         let Some(tg_err) = error.downcast_ref::<TelegramApiError>() else {
             return false;
@@ -1178,4 +1215,115 @@ fn emit_telegram_chat_member_tag_change(
         text,
         ..Default::default()
     }));
+}
+
+fn telegram_member_from_user(
+    chat_id: &str,
+    user: &Value,
+    server_root: &str,
+    self_user_id: Option<i64>,
+) -> Option<GenericChatMember> {
+    let uid = user.get("id").and_then(|v| v.as_i64())?;
+    if self_user_id == Some(uid) {
+        return None;
+    }
+    let display = get_user_display_name(Some(user));
+    let handle = user
+        .get("username")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    Some(GenericChatMember {
+        client_name: "telegram".to_string(),
+        chat_id: chat_id.to_string(),
+        user_id: uid.to_string(),
+        user_handle: handle.clone(),
+        user_display_name: if display.is_empty() {
+            handle.or_else(|| Some(uid.to_string()))
+        } else {
+            Some(display)
+        },
+        user_avatar_url: Some(format!("{server_root}/tavatar/{uid}")),
+    })
+}
+
+fn is_telegram_present_member(member_obj: Option<&Value>) -> bool {
+    let Some(obj) = member_obj else {
+        return false;
+    };
+    match obj.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+        "creator" | "administrator" | "member" => true,
+        "restricted" => obj
+            .get("is_member")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        _ => false,
+    }
+}
+
+pub fn emit_telegram_chat_member_membership_change(
+    cm: &Value,
+    server_root: &str,
+    self_user_id: Option<i64>,
+    tx: &mpsc::UnboundedSender<ClientEvent>,
+) {
+    let Some(chat_id) = cm
+        .pointer("/chat/id")
+        .and_then(|v| v.as_i64())
+        .map(|i| i.to_string())
+    else {
+        return;
+    };
+    let was_in = is_telegram_present_member(cm.get("old_chat_member"));
+    let is_in = is_telegram_present_member(cm.get("new_chat_member"));
+    let action = match (was_in, is_in) {
+        (false, true) => ChatMembershipAction::Join,
+        (true, false) => ChatMembershipAction::Leave,
+        _ => return,
+    };
+    let Some(user) = cm.pointer("/new_chat_member/user") else {
+        return;
+    };
+    if let Some(member) = telegram_member_from_user(&chat_id, user, server_root, self_user_id) {
+        let _ = tx.send(ClientEvent::MemberChanged(GenericChatMemberEvent {
+            member,
+            action,
+        }));
+    }
+}
+
+pub fn emit_telegram_message_member_changes(
+    msg: &Value,
+    server_root: &str,
+    self_user_id: Option<i64>,
+    tx: &mpsc::UnboundedSender<ClientEvent>,
+) {
+    let Some(chat_id) = msg
+        .pointer("/chat/id")
+        .and_then(|v| v.as_i64())
+        .map(|i| i.to_string())
+    else {
+        return;
+    };
+    if let Some(new_members) = msg.get("new_chat_members").and_then(|v| v.as_array()) {
+        for user in new_members {
+            if let Some(member) =
+                telegram_member_from_user(&chat_id, user, server_root, self_user_id)
+            {
+                let _ = tx.send(ClientEvent::MemberChanged(GenericChatMemberEvent {
+                    member,
+                    action: ChatMembershipAction::Join,
+                }));
+            }
+        }
+    }
+    if let Some(left_user) = msg.get("left_chat_member") {
+        if let Some(member) =
+            telegram_member_from_user(&chat_id, left_user, server_root, self_user_id)
+        {
+            let _ = tx.send(ClientEvent::MemberChanged(GenericChatMemberEvent {
+                member,
+                action: ChatMembershipAction::Leave,
+            }));
+        }
+    }
 }

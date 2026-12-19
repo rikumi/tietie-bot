@@ -15,10 +15,11 @@ use tietie_bot::clients::{ClientEvent, ClientSet};
 use tietie_bot::commands::{
     command_specs, dispatch_all_message_handlers, handle_incoming_message, CommandContext,
 };
-use tietie_bot::config::AppConfig;
+use tietie_bot::config::{AppConfig, MatrixFederationConfig};
 use tietie_bot::db::bridge::format_bridge_migration_report;
 use tietie_bot::db::Database;
 use tietie_bot::log_sink::{LogLevel, LogSink, LogSinkOptions};
+use tietie_bot::matrix_federation::MatrixFederationServer;
 use tietie_bot::server::{build_router, ServerState};
 
 fn resolve_repo_root() -> PathBuf {
@@ -113,6 +114,28 @@ async fn main() -> Result<()> {
         }
     }
 
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+
+    let fed_cfg = MatrixFederationConfig::from_app_config(&config, &root);
+    let matrix_federation = match MatrixFederationServer::new(fed_cfg, db.clone(), http.clone()).await
+    {
+        Ok(fed) => {
+            tracing::info!(
+                "[MatrixFed] Federation puppet homeserver enabled as {} (key={})",
+                fed.server_name(),
+                fed.keys.key_id
+            );
+            Arc::clone(&fed).start_outbound_worker();
+            Some(fed)
+        }
+        Err(err) => {
+            tracing::error!("[MatrixFed] Failed to initialize federation server: {err:#}");
+            None
+        }
+    };
+
     let mut matrix_client: Option<Arc<MatrixUserBotClient>> = None;
     if let Some(mx_cfg) = &config.matrix {
         if !mx_cfg.token.trim().is_empty() {
@@ -122,6 +145,9 @@ async fn main() -> Result<()> {
                 server_root.clone(),
                 root.join("matrix-bot-storage.json"),
             );
+            if let Some(fed) = &matrix_federation {
+                mx.set_federation(Arc::clone(fed)).await;
+            }
             clients.register_client(Arc::clone(&mx) as _).await;
             matrix_client = Some(mx);
         }
@@ -142,6 +168,14 @@ async fn main() -> Result<()> {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<ClientEvent>();
     clients.start_all(event_tx).await;
 
+    {
+        let clients_sync = Arc::clone(&clients);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            clients_sync.sync_all_bridged_members().await;
+        });
+    }
+
     if let Some(report) = db.consume_bridge_migration_report().await {
         let clients_for_titles = Arc::clone(&clients);
         let chunks = format_bridge_migration_report(
@@ -161,14 +195,12 @@ async fn main() -> Result<()> {
     let specs = command_specs();
     clients.set_command_list(&specs).await;
 
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()?;
     let server_state = ServerState {
         config: Arc::clone(&config),
         db: db.clone(),
         telegram: telegram_client.clone(),
         matrix: matrix_client,
+        matrix_federation,
         clients: Some(Arc::clone(&clients)),
         log_sink: log_sink.clone(),
         xchat_cache_dir,
@@ -205,6 +237,18 @@ async fn main() -> Result<()> {
                 ClientEvent::Message(msg) => handle_incoming_message(&ctx, msg).await,
                 ClientEvent::EditMessage(msg) => ctx.clients.bridge_edited_message(msg).await,
                 ClientEvent::Reaction(react) => ctx.clients.bridge_reaction(react).await,
+                ClientEvent::ChatMembers {
+                    client_name,
+                    chat_id,
+                    members,
+                } => {
+                    ctx.clients
+                        .handle_chat_members(&client_name, &chat_id, members)
+                        .await;
+                }
+                ClientEvent::MemberChanged(member_ev) => {
+                    ctx.clients.handle_member_changed(member_ev).await;
+                }
                 ClientEvent::BotMessage(msg) => {
                     let _ = ctx.clients.send_bot_message(msg).await;
                 }

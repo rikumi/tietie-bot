@@ -17,6 +17,7 @@ use crate::clients::ClientSet;
 use crate::config::AppConfig;
 use crate::db::Database;
 use crate::log_sink::{LogLevel, LogSink};
+use crate::matrix_federation::MatrixFederationServer;
 use crate::utils::update::UpdateOptions;
 
 #[derive(Clone)]
@@ -25,6 +26,7 @@ pub struct ServerState {
     pub db: Database,
     pub telegram: Option<Arc<TelegramBotClient>>,
     pub matrix: Option<Arc<MatrixUserBotClient>>,
+    pub matrix_federation: Option<Arc<MatrixFederationServer>>,
     pub clients: Option<Arc<ClientSet>>,
     pub log_sink: Option<Arc<LogSink>>,
     pub xchat_cache_dir: PathBuf,
@@ -69,6 +71,18 @@ pub fn sanitize_server_path(pathname: &str) -> String {
         .get_or_init(|| Regex::new(r"^/(tgs|tgsuniq|s|tavatar|tgmoji)/(.+)$").expect("valid regex"));
     if let Some(cap) = re_id.captures(pathname) {
         return format!("/{}/{}", &cap[1], mask_identifier(&cap[2]));
+    }
+
+    static RE_FED_MEDIA: OnceLock<Regex> = OnceLock::new();
+    let re_fed_media = RE_FED_MEDIA.get_or_init(|| {
+        Regex::new(r"^/_matrix/federation/v1/media/(download|thumbnail)/(.+)$").expect("valid regex")
+    });
+    if let Some(cap) = re_fed_media.captures(pathname) {
+        return format!(
+            "/_matrix/federation/v1/media/{}/{}",
+            &cap[1],
+            mask_identifier(&cap[2])
+        );
     }
 
     pathname.to_string()
