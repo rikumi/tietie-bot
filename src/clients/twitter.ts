@@ -39,6 +39,7 @@ import {
   XCHAT_MEDIA_TYPE_GIF,
   XCHAT_MEDIA_TYPE_IMAGE,
   XCHAT_MEDIA_TYPE_NAMES,
+  XChatReplyTarget,
   type XChatMediaAttachment,
   type XChatOutgoingMediaAttachment,
 } from './twitter-xchat-crypto';
@@ -87,6 +88,7 @@ const MAX_BACKOFF_MS = 60000;
 const MAX_RATE_LIMIT_WAIT_MS = 16 * 60 * 1000;
 const MAX_PROCESSED_EVENTS = 5000;
 const MAX_TRACKED_MESSAGES = 5000;
+const MAX_REPLY_QUOTE_CHARS = 500;
 const DEFAULT_MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const DEFAULT_MEDIA_CACHE_TTL_HOURS = 72;
 const MEDIA_CACHE_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
@@ -258,6 +260,8 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
   // Reactions name their target by sequence id, the bridge knows messages by message id
   private sequenceIdByMessageId = new Map<string, string>();
   private messageIdBySequenceId = new Map<string, string>();
+  // Who wrote each recent message and what it said: the quote a reply to it carries
+  private quoteByMessageId = new Map<string, { senderId: string; text: string }>();
   // Who asked for each reaction this account has put on a message, keyed by `${sequenceId}|${emoji}`
   private outgoingReactionUsers = new Map<string, Set<string>>();
   private warnedMissingKeyConversations = new Set<string>();
@@ -400,7 +404,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       throw new Error('Cannot send empty Twitter XChat message');
     }
 
-    const plaintextBuf = encodePlaintextMessageContents(text, attachments);
+    const plaintextBuf = encodePlaintextMessageContents(text, attachments, this.resolveReplyTarget(message.messageIdReplied));
     // The franking tag covers messages without media only; messages with media go out
     // without franking data, as the reference clients (chat-xdk, mautrix-twitter) send theirs.
     const { decodedReturned, resData } = await this.sendEncryptedContents({
@@ -413,6 +417,7 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       extraVariables: message.platformMessageExtra,
     });
     const returnedId = decodedReturned?.messageId || messageId;
+    this.rememberQuote(returnedId, this.selfUserId, text);
 
     return {
       ...message,
@@ -554,6 +559,38 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
     }
     this.markEventProcessed(returnedId);
     return { decodedReturned, resData };
+  }
+
+  /**
+   * What a reply has to say about its target. Without the target's sequence id (a message from
+   * before this process started, or one of ours whose echo has not arrived yet) there is no way
+   * to point at it, and the message goes out as an ordinary one.
+   */
+  private resolveReplyTarget(messageIdReplied: string | undefined): XChatReplyTarget | undefined {
+    // A message with several images was bridged as `${id}#1`, `${id}#2`, ... of one X message
+    const messageId = messageIdReplied?.replace(/#\d+$/, '');
+    const sequenceId = messageId && this.sequenceIdByMessageId.get(messageId);
+    if (!messageId || !sequenceId) return undefined;
+    const quote = this.quoteByMessageId.get(messageId);
+    const sender = quote && this.usersCache.get(quote.senderId);
+    return {
+      messageId,
+      sequenceId,
+      senderId: quote?.senderId,
+      senderDisplayName:
+        quote?.senderId === this.selfUserId
+          ? this.selfDisplayName || this.selfScreenName || undefined
+          : sender?.name || sender?.screenName || undefined,
+      text: quote?.text.slice(0, MAX_REPLY_QUOTE_CHARS),
+    };
+  }
+
+  private rememberQuote(messageId: string, senderId: string, text: string): void {
+    if (!messageId || !senderId) return;
+    this.quoteByMessageId.set(messageId, { senderId, text });
+    if (this.quoteByMessageId.size > MAX_TRACKED_MESSAGES) {
+      this.quoteByMessageId.delete(this.quoteByMessageId.keys().next().value!);
+    }
   }
 
   private trackMessageSequence(messageId: string, sequenceId: string): void {
@@ -854,7 +891,8 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       return;
     }
 
-    const { text, forwardedText, links, mediaAttachments } = decodePlaintextMessageContents(decrypted);
+    const { text, forwardedText, links, mediaAttachments, replyMessageId, replySequenceId, replySenderId } =
+      decodePlaintextMessageContents(decrypted);
     // X shows a forwarded message above the sender's own comment. A shared post or link may
     // travel as an attachment only, so every link the text lacks is added on its own line.
     let trimmedText = [forwardedText?.trim(), text.trim()].filter(Boolean).join('\n\n');
@@ -898,6 +936,18 @@ export class TwitterGroupClient extends EventEmitter implements GenericClient {
       unixDate: Math.floor(ev.timestampMs / 1000),
       platformMessage: ev,
     };
+    // The bridge knows X messages by message id; a reply may name its target by sequence id only
+    const messageIdReplied =
+      replyMessageId || (replySequenceId ? this.messageIdBySequenceId.get(replySequenceId) : undefined);
+    if (messageIdReplied) {
+      const repliedSenderId = replySenderId || this.quoteByMessageId.get(messageIdReplied)?.senderId;
+      const repliedUser = repliedSenderId ? this.usersCache.get(repliedSenderId) : undefined;
+      baseMessage.messageIdReplied = messageIdReplied;
+      baseMessage.userIdReplied = repliedSenderId;
+      baseMessage.userNameReplied = repliedUser?.name || repliedUser?.screenName || undefined;
+      baseMessage.userLinkReplied = repliedUser?.screenName ? `https://x.com/${repliedUser.screenName}` : undefined;
+    }
+    this.rememberQuote(ev.messageId, ev.senderId, trimmedText);
 
     // A generic message carries one media item: the first one travels with the text,
     // every further one becomes a follow-up message of its own.

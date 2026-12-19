@@ -565,9 +565,19 @@ export interface XChatOutgoingMediaAttachment {
 }
 
 /** Serialize plaintext MessageContents Thrift struct for a message with text and, optionally, media */
+/** What a reply says about the message it answers (ReplyingToPreview in thrift/product.thrift) */
+export interface XChatReplyTarget {
+  messageId: string;
+  sequenceId: string;
+  senderId?: string;
+  senderDisplayName?: string;
+  text?: string;
+}
+
 export const encodePlaintextMessageContents = (
   text: string,
   attachments: XChatOutgoingMediaAttachment[] = [],
+  replyTo?: XChatReplyTarget,
 ): Buffer => {
   const w = new ThriftWriter();
   w.writeStructField(1, (outer) => {
@@ -592,6 +602,16 @@ export const encodePlaintextMessageContents = (
           media.writeBinaryField(11, attachment.plaintextSha256);
         });
         contents.writeStop();
+      }
+      if (replyTo) {
+        // MessageContents field 4 = ReplyingToPreview: the ids place the reply, the rest is the quote shown above it
+        contents.writeStructField(4, (preview) => {
+          if (replyTo.senderId && /^\d+$/.test(replyTo.senderId)) preview.writeI64Field(1, BigInt(replyTo.senderId));
+          if (replyTo.text) preview.writeStringField(2, replyTo.text);
+          if (replyTo.senderDisplayName) preview.writeStringField(5, replyTo.senderDisplayName);
+          preview.writeStringField(6, replyTo.sequenceId);
+          preview.writeStringField(7, replyTo.messageId);
+        });
       }
       contents.writeI32Field(7, 1);
     });
@@ -644,6 +664,9 @@ export const decodePlaintextMessageContents = (
   links: string[];
   replySenderId?: string;
   replyText?: string;
+  /** Sequence id and message id of the message this one replies to; either may be missing */
+  replySequenceId?: string;
+  replyMessageId?: string;
   mediaAttachments: XChatMediaAttachment[];
 } => {
   const { fields } = decodeThriftStruct(buf);
@@ -705,8 +728,14 @@ export const decodePlaintextMessageContents = (
     text,
     forwardedText,
     links,
-    replySenderId: replyPreview ? thriftStr(replyPreview[1]) : undefined,
+    // sender_id is an i64 on the wire
+    replySenderId:
+      replyPreview && ['bigint', 'number'].includes(typeof replyPreview[1])
+        ? String(replyPreview[1])
+        : replyPreview ? thriftStr(replyPreview[1]) : undefined,
     replyText: replyPreview ? thriftStr(replyPreview[2]) : undefined,
+    replySequenceId: (replyPreview && thriftStr(replyPreview[6])) || undefined,
+    replyMessageId: (replyPreview && thriftStr(replyPreview[7])) || undefined,
     mediaAttachments,
   };
 };
