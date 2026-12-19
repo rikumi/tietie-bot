@@ -36,8 +36,13 @@ use tietie_bot::clients::{
     GenericClient, GenericMedia, GenericMessage, GenericMessageEntity, GenericMessageReaction,
     MediaType, MessageToEdit, MessageToSend, ReactionStack,
 };
-use tietie_bot::commands::builtin::{eval_mc_count, expand_braces, handle_jieba, handle_pk};
-use tietie_bot::commands::{bridge as bridge_cmd, handle_incoming_message, CommandContext};
+use tietie_bot::commands::count::eval_mc_count;
+use tietie_bot::commands::expand::expand_braces;
+use tietie_bot::commands::jieba::run_jieba;
+use tietie_bot::commands::pk::run_pk;
+use tietie_bot::commands::{
+    bridge as bridge_cmd, command_specs, handle_incoming_message, CommandContext,
+};
 use tietie_bot::config::{AppConfig, TwitterConfig, TwitterConversationKey};
 use tietie_bot::db::bridge::format_bridge_migration_report;
 use tietie_bot::db::Database;
@@ -341,17 +346,15 @@ async fn client_set_transitive_group_and_kicked_chat_handling() -> Result<()> {
         telegram: None,
         http: reqwest::Client::new(),
     };
-    let list_reply = bridge_cmd::handle(
-        &ctx,
-        &GenericMessage {
-            client_name: "mockA".to_string(),
-            chat_id: "1".to_string(),
-            text: "/bridge list".to_string(),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    let mut list_msg = GenericMessage {
+        client_name: "mockA".to_string(),
+        chat_id: "1".to_string(),
+        text: "/bridge list".to_string(),
+        ..Default::default()
+    };
+    let list_reply = bridge_cmd::handle_slash_command(&ctx, &mut list_msg)
+        .await
+        .unwrap();
     assert!(list_reply.contains("当前桥接组共有 3 个会话"));
     assert!(list_reply.contains("mockB-title-2"));
     Ok(())
@@ -422,15 +425,21 @@ async fn stores_commands_entities_log_sink_and_http_routes() -> Result<()> {
     assert_eq!(stack.remove("k", "🔥").as_deref(), Some("👍"));
     assert_eq!(stack.remove("k", "👍"), None);
 
-    // Built-in commands
+    // Built-in commands + compile-time auto-discovery registry check
+    let specs = command_specs();
+    assert!(specs.iter().any(|s| s.command == "bridge"));
+    assert!(specs.iter().any(|s| s.command == "isrust"));
+    assert!(specs.iter().any(|s| s.command == "set_video"));
+    assert!(!specs.iter().any(|s| s.command == "privacy"));
+    assert!(!specs.iter().any(|s| s.command == "nbnhhsh"));
     assert_eq!(expand_braces("a{b,c{d,e}}f"), vec!["abf", "acdf", "acef"]);
     assert_eq!(eval_mc_count("/count 64*27+1").as_deref(), Some("1盒 零1个"));
-    assert!(handle_pk(&GenericMessage {
+    assert!(run_pk(&GenericMessage {
         text: "/pk a b".to_string(),
         ..Default::default()
     })
     .is_some());
-    assert!(handle_jieba(&GenericMessage {
+    assert!(run_jieba(&GenericMessage {
         text: "/jieba 我爱北京天安门".to_string(),
         ..Default::default()
     })
@@ -644,6 +653,48 @@ async fn xchat_crypto_full_roundtrip_and_libsodium_vectors() -> Result<()> {
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
         assert!(decrypt_secret_stream(&tampered, &key).is_none());
+    }
+
+    // 2b. Reverse cross-verification: decrypt Rust encrypt_secret_stream output with real Node.js libsodium-wrappers
+    if std::path::Path::new("node_modules/libsodium-wrappers").exists() {
+        let plain: Vec<u8> = (0..3500).map(|i| (i % 251) as u8).collect();
+        let enc = encrypt_secret_stream(&plain, &key);
+        let enc_b64 = b64.encode(&enc);
+        let key_hex = hex::encode(key);
+        let script = r#"
+const sodium = require('libsodium-wrappers');
+(async () => {
+  await sodium.ready;
+  const key = Buffer.from(process.argv[1], 'hex');
+  const payload = Buffer.from(process.argv[2], 'base64');
+  const hdr = sodium.crypto_secretstream_xchacha20poly1305_HEADERBYTES;
+  const ovh = sodium.crypto_secretstream_xchacha20poly1305_ABYTES;
+  const state = sodium.crypto_secretstream_xchacha20poly1305_init_pull(payload.subarray(0, hdr), key);
+  const chunkSize = 1024 + ovh;
+  const out = [];
+  for (let off = hdr; off < payload.length; off += chunkSize) {
+    const chunk = payload.subarray(off, Math.min(off + chunkSize, payload.length));
+    const res = sodium.crypto_secretstream_xchacha20poly1305_pull(state, chunk, null);
+    if (!res) {
+      console.error('pull failed at off=' + off + ' len=' + chunk.length + ' total=' + payload.length);
+      process.exit(2);
+    }
+    out.push(Buffer.from(res.message));
+  }
+  process.stdout.write(Buffer.concat(out).toString('base64'));
+})();
+"#;
+        let out = tokio::process::Command::new("node")
+            .args(["-e", script, &key_hex, &enc_b64])
+            .output()
+            .await?;
+        assert!(
+            out.status.success(),
+            "libsodium failed to decrypt Rust encrypt_secret_stream: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let decrypted = b64.decode(String::from_utf8_lossy(&out.stdout).trim())?;
+        assert_eq!(decrypted, plain);
     }
 
     // 3. Rust secretbox roundtrip + tamper rejection

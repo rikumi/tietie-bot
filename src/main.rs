@@ -13,7 +13,7 @@ use tietie_bot::clients::telegram::TelegramBotClient;
 use tietie_bot::clients::twitter::TwitterGroupClient;
 use tietie_bot::clients::{ClientEvent, ClientSet};
 use tietie_bot::commands::{
-    command_specs, handle_autoreact_message, handle_incoming_message, CommandContext,
+    command_specs, dispatch_all_message_handlers, handle_incoming_message, CommandContext,
 };
 use tietie_bot::config::AppConfig;
 use tietie_bot::db::bridge::format_bridge_migration_report;
@@ -208,7 +208,7 @@ async fn main() -> Result<()> {
                 ClientEvent::BotMessage(msg) => {
                     let _ = ctx.clients.send_bot_message(msg).await;
                 }
-                ClientEvent::SentMessage(msg) => handle_autoreact_message(&ctx, &msg).await,
+                ClientEvent::SentMessage(msg) => dispatch_all_message_handlers(&ctx, &msg).await,
             }
         });
     }

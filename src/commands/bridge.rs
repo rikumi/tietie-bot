@@ -17,7 +17,10 @@ async fn format_chat_label(
     format!("{client_name}: {chat_id}{title_part}{cur_part}")
 }
 
-pub async fn handle(ctx: &CommandContext, message: &GenericMessage) -> Option<String> {
+pub async fn handle_slash_command(
+    ctx: &CommandContext,
+    message: &mut GenericMessage,
+) -> Option<String> {
     let args: Vec<&str> = message.text.split_whitespace().skip(1).collect();
     let first = args.first().copied();
     let second = args.get(1).copied();
