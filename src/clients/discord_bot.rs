@@ -1,0 +1,658 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, Mutex};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+use super::discord::{convert_discord_message, extract_discord_media};
+use super::{
+    apply_bridging_prefix, prepend_bridging_prefix, render_entities, BotCommandSpec, ClientEvent,
+    GenericClient, GenericMessage, GenericMessageEntity, GenericMessageReaction, MessageToEdit,
+    MessageToSend, ReactionStack,
+};
+use crate::db::Database;
+
+const DISCORD_API_V10: &str = "https://discord.com/api/v10";
+const DISCORD_GATEWAY_V10: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
+// GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | GUILD_MESSAGE_REACTIONS (1<<10) | MESSAGE_CONTENT (1<<15)
+const BOT_INTENTS: u64 = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 15);
+
+#[derive(Debug, Clone)]
+pub struct DiscordBotApiError {
+    pub status: u16,
+    pub code: Option<i64>,
+    pub message: String,
+}
+
+impl std::fmt::Display for DiscordBotApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "DiscordBotAPIError (HTTP {}, code {:?}): {}",
+            self.status, self.code, self.message
+        )
+    }
+}
+
+impl std::error::Error for DiscordBotApiError {}
+
+#[derive(Clone)]
+struct CachedWebhook {
+    id: String,
+    token: String,
+}
+
+pub struct DiscordBotClient {
+    token: String,
+    client_id: String,
+    general_name: String,
+    db: Database,
+    http: reqwest::Client,
+    self_user_id: Mutex<Option<String>>,
+    guild_names: Mutex<HashMap<String, String>>,
+    webhooks: Mutex<HashMap<String, CachedWebhook>>,
+    reactions: Mutex<ReactionStack>,
+    stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+}
+
+impl DiscordBotClient {
+    pub fn new(token: String, client_id: String, general_name: String, db: Database) -> Arc<Self> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("reqwest client");
+        Arc::new(Self {
+            token,
+            client_id,
+            general_name,
+            db,
+            http,
+            self_user_id: Mutex::new(None),
+            guild_names: Mutex::new(HashMap::new()),
+            webhooks: Mutex::new(HashMap::new()),
+            reactions: Mutex::new(ReactionStack::default()),
+            stop_tx: Mutex::new(None),
+        })
+    }
+
+    async fn rest_json(
+        &self,
+        method: reqwest::Method,
+        endpoint: &str,
+        body: Option<&Value>,
+    ) -> Result<Value> {
+        let url = format!("{DISCORD_API_V10}/{}", endpoint.trim_start_matches('/'));
+        let mut req = self
+            .http
+            .request(method, &url)
+            .header("Authorization", format!("Bot {}", self.token));
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req.send().await?;
+        let status = resp.status().as_u16();
+        if status == 204 {
+            return Ok(Value::Null);
+        }
+        let text = resp.text().await.unwrap_or_default();
+        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+        if (200..300).contains(&status) {
+            return Ok(parsed);
+        }
+        Err(DiscordBotApiError {
+            status,
+            code: parsed.get("code").and_then(|v| v.as_i64()),
+            message: parsed
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&text)
+                .to_string(),
+        }
+        .into())
+    }
+
+    async fn get_webhook_for_channel(&self, channel_id: &str) -> Option<CachedWebhook> {
+        if !self
+            .db
+            .is_discord_webhook_enabled(channel_id)
+            .await
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        if let Some(wh) = self.webhooks.lock().await.get(channel_id).cloned() {
+            return Some(wh);
+        }
+        if let Ok(Value::Array(list)) = self
+            .rest_json(
+                reqwest::Method::GET,
+                &format!("channels/{channel_id}/webhooks"),
+                None,
+            )
+            .await
+        {
+            for item in list {
+                let app_id = item.get("application_id").and_then(|v| v.as_str());
+                let id = item.get("id").and_then(|v| v.as_str());
+                let tok = item.get("token").and_then(|v| v.as_str());
+                if app_id == Some(self.client_id.as_str()) {
+                    if let (Some(id), Some(tok)) = (id, tok) {
+                        let wh = CachedWebhook {
+                            id: id.to_string(),
+                            token: tok.to_string(),
+                        };
+                        self.webhooks
+                            .lock()
+                            .await
+                            .insert(channel_id.to_string(), wh.clone());
+                        return Some(wh);
+                    }
+                }
+            }
+        }
+        let created = self
+            .rest_json(
+                reqwest::Method::POST,
+                &format!("channels/{channel_id}/webhooks"),
+                Some(&json!({ "name": self.general_name })),
+            )
+            .await
+            .ok()?;
+        let wh = CachedWebhook {
+            id: created.get("id")?.as_str()?.to_string(),
+            token: created.get("token")?.as_str()?.to_string(),
+        };
+        self.webhooks
+            .lock()
+            .await
+            .insert(channel_id.to_string(), wh.clone());
+        Some(wh)
+    }
+
+    fn render_dfm(entities: &[GenericMessageEntity], text: &str) -> String {
+        render_entities(
+            entities,
+            text,
+            escape_discord_markdown,
+            |e, is_open| {
+                let tag = match e.entity_type.as_str() {
+                    "bold" => "**",
+                    "italic" => "_",
+                    "strikethrough" => "~~",
+                    "underline" => "__",
+                    "mention" => "[@",
+                    "link" => "[",
+                    other => other,
+                };
+                if tag.starts_with('[') && !is_open {
+                    format!("]({})", e.url.as_deref().unwrap_or(""))
+                } else if is_open {
+                    format!("\u{200D}{tag}")
+                } else {
+                    format!("{tag}\u{200D}")
+                }
+            },
+            false,
+        )
+    }
+
+    fn transform_message(&self, msg: &Value) -> GenericMessage {
+        let attachments = msg
+            .get("attachments")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let author = msg.get("author");
+        let name = author
+            .and_then(|a| a.get("global_name").or_else(|| a.get("username")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let user_id = author
+            .and_then(|a| a.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut text = convert_discord_message(
+            msg.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+        );
+        if attachments.len() > 1 {
+            let urls = attachments
+                .iter()
+                .filter_map(|a| a.get("url").and_then(|v| v.as_str()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            text = format!("{text} {urls}").trim().to_string();
+        }
+        let referenced = msg.get("referenced_message");
+        GenericMessage {
+            client_name: "discord-bot".to_string(),
+            text,
+            user_id: user_id.clone(),
+            user_handle: Some(name.clone()),
+            user_display_name: Some(name),
+            user_link: if user_id.is_empty() {
+                None
+            } else {
+                Some(format!("https://discord.com/channels/@me/{user_id}"))
+            },
+            chat_id: msg
+                .get("channel_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            message_id: msg
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            media: extract_discord_media(&attachments),
+            message_id_replied: referenced
+                .and_then(|r| r.get("id"))
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned),
+            user_id_replied: referenced
+                .and_then(|r| r.pointer("/author/id"))
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned),
+            is_service_message: Some(
+                author
+                    .and_then(|a| a.get("bot"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            ),
+            platform_message: Some(msg.clone()),
+            ..Default::default()
+        }
+    }
+}
+
+fn escape_discord_markdown(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '*' | '_' | '~' | '`' | '|' | '>') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[async_trait]
+impl GenericClient for DiscordBotClient {
+    fn name(&self) -> &'static str {
+        "discord-bot"
+    }
+
+    async fn start(&self, tx: mpsc::UnboundedSender<ClientEvent>) -> Result<()> {
+        if self.token.trim().is_empty() {
+            return Ok(());
+        }
+        // Validate token upfront via /users/@me so invalid token fails fast without hanging
+        let me = self
+            .rest_json(reqwest::Method::GET, "users/@me", None)
+            .await?;
+        let self_id = me
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Discord Bot /users/@me returned no id"))?
+            .to_string();
+        *self.self_user_id.lock().await = Some(self_id.clone());
+
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        *self.stop_tx.lock().await = Some(stop_tx);
+
+        let token = self.token.clone();
+        let client_id = self.client_id.clone();
+        let general_name = self.general_name.clone();
+        let db = self.db.clone();
+        let runner = DiscordBotClient::new(token.clone(), client_id, general_name, db);
+        *runner.self_user_id.lock().await = Some(self_id);
+
+        tokio::spawn(async move {
+            let mut backoff_ms = 2000u64;
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                let Ok((ws_stream, _)) = tokio_tungstenite::connect_async(DISCORD_GATEWAY_V10).await
+                else {
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms * 2).min(60_000);
+                    continue;
+                };
+                backoff_ms = 2000;
+                let (mut sink, mut stream) = ws_stream.split();
+                let mut seq: Option<u64> = None;
+                let mut hb_interval = tokio::time::interval(Duration::from_secs(41));
+                hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            let _ = sink.close().await;
+                            return;
+                        }
+                        _ = hb_interval.tick() => {
+                            let hb = json!({ "op": 1, "d": seq });
+                            if sink.send(WsMessage::Text(hb.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        frame = stream.next() => {
+                            let Some(Ok(msg)) = frame else { break };
+                            let WsMessage::Text(txt) = msg else { continue };
+                            let Ok(payload) = serde_json::from_str::<Value>(&txt) else { continue };
+                            if let Some(s) = payload.get("s").and_then(|v| v.as_u64()) {
+                                seq = Some(s);
+                            }
+                            let op = payload.get("op").and_then(|v| v.as_u64()).unwrap_or(99);
+                            match op {
+                                10 => {
+                                    if let Some(ms) = payload.pointer("/d/heartbeat_interval").and_then(|v| v.as_u64()) {
+                                        hb_interval = tokio::time::interval(Duration::from_millis(ms));
+                                    }
+                                    let identify = json!({
+                                        "op": 2,
+                                        "d": {
+                                            "token": token,
+                                            "intents": BOT_INTENTS,
+                                            "properties": { "os": "linux", "browser": "tietie-bot", "device": "tietie-bot" }
+                                        }
+                                    });
+                                    let _ = sink.send(WsMessage::Text(identify.to_string().into())).await;
+                                }
+                                1 => {
+                                    let _ = sink.send(WsMessage::Text(json!({ "op": 1, "d": seq }).to_string().into())).await;
+                                }
+                                7 | 9 => break,
+                                0 => {
+                                    let event_name = payload.get("t").and_then(|v| v.as_str()).unwrap_or("");
+                                    let d = &payload["d"];
+                                    match event_name {
+                                        "GUILD_CREATE" => {
+                                            if let (Some(id), Some(name)) = (
+                                                d.get("id").and_then(|v| v.as_str()),
+                                                d.get("name").and_then(|v| v.as_str()),
+                                            ) {
+                                                runner.guild_names.lock().await.insert(id.to_string(), name.to_string());
+                                            }
+                                        }
+                                        "MESSAGE_CREATE" => {
+                                            let author_id = d.pointer("/author/id").and_then(|v| v.as_str()).unwrap_or("");
+                                            if runner.self_user_id.lock().await.as_deref() == Some(author_id) {
+                                                continue;
+                                            }
+                                            if let Some(wh_id) = d.get("webhook_id").and_then(|v| v.as_str()) {
+                                                if runner.webhooks.lock().await.values().any(|w| w.id == wh_id) {
+                                                    continue;
+                                                }
+                                            }
+                                            let content = d.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                                            let has_att = d.get("attachments").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty());
+                                            if content.is_empty() && !has_att {
+                                                continue;
+                                            }
+                                            let _ = tx.send(ClientEvent::Message(runner.transform_message(d)));
+                                        }
+                                        "MESSAGE_UPDATE" => {
+                                            let author_id = d.pointer("/author/id").and_then(|v| v.as_str()).unwrap_or("");
+                                            if author_id.is_empty() || runner.self_user_id.lock().await.as_deref() == Some(author_id) {
+                                                continue;
+                                            }
+                                            let _ = tx.send(ClientEvent::EditMessage(runner.transform_message(d)));
+                                        }
+                                        "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" => {
+                                            let user_id = d.get("user_id").and_then(|v| v.as_str()).unwrap_or("");
+                                            if runner.self_user_id.lock().await.as_deref() == Some(user_id) {
+                                                continue;
+                                            }
+                                            if let (Some(ch), Some(mid), Some(emoji)) = (
+                                                d.get("channel_id").and_then(|v| v.as_str()),
+                                                d.get("message_id").and_then(|v| v.as_str()),
+                                                d.pointer("/emoji/name").and_then(|v| v.as_str()),
+                                            ) {
+                                                let _ = tx.send(ClientEvent::Reaction(GenericMessageReaction {
+                                                    client_name: "discord-bot".to_string(),
+                                                    chat_id: ch.to_string(),
+                                                    message_id: mid.to_string(),
+                                                    user_id: Some(user_id.to_string()),
+                                                    reaction: emoji.to_string(),
+                                                    is_retracted: if event_name == "MESSAGE_REACTION_REMOVE" { Some(true) } else { None },
+                                                    ..Default::default()
+                                                }));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+
+        tracing::info!("[DiscordBotClient] Started");
+        Ok(())
+    }
+
+    async fn stop(&self) -> Result<()> {
+        if let Some(tx) = self.stop_tx.lock().await.take() {
+            let _ = tx.send(true);
+        }
+        Ok(())
+    }
+
+    async fn send_message(&self, mut message: MessageToSend) -> Result<GenericMessage> {
+        let wants_spoof = message
+            .bridged_message
+            .as_ref()
+            .and_then(|b| b.user_display_name.as_deref())
+            .is_some_and(|s| !s.is_empty());
+        let webhook = if wants_spoof {
+            self.get_webhook_for_channel(&message.chat_id).await
+        } else {
+            None
+        };
+
+        if webhook.is_none() {
+            if let Some(handle) = message
+                .bridged_message
+                .as_ref()
+                .and_then(|b| b.user_handle.as_deref().or(b.user_display_name.as_deref()))
+                .filter(|s| !s.is_empty())
+            {
+                prepend_bridging_prefix(&mut message.bridging_prefix, &format!("{handle}: "));
+                apply_bridging_prefix(
+                    &mut message.text,
+                    &mut message.entities,
+                    &mut message.bridging_prefix,
+                );
+            }
+        }
+
+        let rendered = Self::render_dfm(message.entities.as_deref().unwrap_or(&[]), &message.text);
+        let media_url = message.media.as_ref().map(|m| m.url.as_str()).unwrap_or("");
+        let mut content = format!("{rendered} {media_url}").trim().to_string();
+        if content.is_empty() {
+            content = "[空消息]".to_string();
+        }
+
+        let sent = if let Some(wh) = webhook {
+            let mut body = json!({ "content": content });
+            if let Some(bm) = &message.bridged_message {
+                if let Some(name) = &bm.user_display_name {
+                    body["username"] = json!(name);
+                }
+                if let Some(avatar) = &bm.user_avatar_url {
+                    body["avatar_url"] = json!(avatar);
+                }
+            }
+            self.rest_json(
+                reqwest::Method::POST,
+                &format!("webhooks/{}/{}?wait=true", wh.id, wh.token),
+                Some(&body),
+            )
+            .await?
+        } else {
+            let mut body = json!({ "content": content });
+            if let Some(replied) = &message.message_id_replied {
+                body["message_reference"] = json!({
+                    "message_id": replied,
+                    "fail_if_not_exists": false
+                });
+            }
+            self.rest_json(
+                reqwest::Method::POST,
+                &format!("channels/{}/messages", message.chat_id),
+                Some(&body),
+            )
+            .await?
+        };
+        Ok(self.transform_message(&sent))
+    }
+
+    async fn edit_message(&self, message: MessageToEdit) -> Result<()> {
+        let rendered = Self::render_dfm(message.entities.as_deref().unwrap_or(&[]), &message.text);
+        let media_url = message.media.as_ref().map(|m| m.url.as_str()).unwrap_or("");
+        let content = format!("{rendered} {media_url}").trim().to_string();
+        if content.is_empty() {
+            return Ok(());
+        }
+        if let Some(wh) = self.webhooks.lock().await.get(&message.chat_id).cloned() {
+            let _ = self
+                .rest_json(
+                    reqwest::Method::PATCH,
+                    &format!("webhooks/{}/{}/messages/{}", wh.id, wh.token, message.message_id),
+                    Some(&json!({ "content": content })),
+                )
+                .await;
+            return Ok(());
+        }
+        self.rest_json(
+            reqwest::Method::PATCH,
+            &format!("channels/{}/messages/{}", message.chat_id, message.message_id),
+            Some(&json!({ "content": content })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn apply_reaction(&self, reaction: GenericMessageReaction) -> Result<()> {
+        let key = format!("{}|{}", reaction.chat_id, reaction.message_id);
+        if reaction.is_retracted.unwrap_or(false) {
+            let last = self.reactions.lock().await.remove(&key, &reaction.reaction);
+            if let Some(emoji) = last {
+                let enc = percent_encode_emoji(&emoji);
+                let _ = self
+                    .rest_json(
+                        reqwest::Method::PUT,
+                        &format!(
+                            "channels/{}/messages/{}/reactions/{enc}/@me",
+                            reaction.chat_id, reaction.message_id
+                        ),
+                        None,
+                    )
+                    .await;
+            } else {
+                let _ = self
+                    .rest_json(
+                        reqwest::Method::DELETE,
+                        &format!(
+                            "channels/{}/messages/{}/reactions",
+                            reaction.chat_id, reaction.message_id
+                        ),
+                        None,
+                    )
+                    .await;
+            }
+        } else {
+            self.reactions
+                .lock()
+                .await
+                .push(&key, &reaction.reaction, Duration::from_secs(3600));
+            let enc = percent_encode_emoji(&reaction.reaction);
+            self.rest_json(
+                reqwest::Method::PUT,
+                &format!(
+                    "channels/{}/messages/{}/reactions/{enc}/@me",
+                    reaction.chat_id, reaction.message_id
+                ),
+                None,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn set_command_list(&self, _commands: &[BotCommandSpec]) -> Result<()> {
+        if self.client_id.is_empty() {
+            return Ok(());
+        }
+        let _ = self
+            .rest_json(
+                reqwest::Method::PUT,
+                &format!("applications/{}/commands", self.client_id),
+                Some(&json!([])),
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn get_chat_title(&self, chat_id: &str) -> Result<Option<String>> {
+        let ch = self
+            .rest_json(reqwest::Method::GET, &format!("channels/{chat_id}"), None)
+            .await?;
+        let name = ch.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if name.is_empty() {
+            return Ok(None);
+        }
+        if let Some(gid) = ch.get("guild_id").and_then(|v| v.as_str()) {
+            let gname = match self.guild_names.lock().await.get(gid).cloned() {
+                Some(n) => Some(n),
+                None => self
+                    .rest_json(reqwest::Method::GET, &format!("guilds/{gid}"), None)
+                    .await
+                    .ok()
+                    .and_then(|g| g.get("name").and_then(|v| v.as_str()).map(ToOwned::to_owned)),
+            };
+            if let Some(g) = gname {
+                return Ok(Some(format!("{g} / #{name}")));
+            }
+        }
+        Ok(Some(format!("#{name}")))
+    }
+
+    fn is_possibly_kicked_error(&self, error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<DiscordBotApiError>()
+            .is_some_and(|e| matches!(e.code, Some(50001 | 10003)))
+    }
+
+    async fn verify_removed_from_chat(&self, chat_id: &str, _error: &anyhow::Error) -> bool {
+        match self
+            .rest_json(reqwest::Method::GET, &format!("channels/{chat_id}"), None)
+            .await
+        {
+            Ok(_) => false,
+            Err(err) => self.is_possibly_kicked_error(&err),
+        }
+    }
+}
+
+fn percent_encode_emoji(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        out.push_str(&format!("%{b:02X}"));
+    }
+    out
+}

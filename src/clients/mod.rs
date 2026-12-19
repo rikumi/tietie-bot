@@ -1,0 +1,998 @@
+pub mod discord;
+pub mod discord_bot;
+pub mod matrix;
+pub mod telegram;
+pub mod twitter;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, Mutex, RwLock};
+
+use crate::db::Database;
+use crate::log_sink::{LogLevel, LogSink};
+
+pub const CLIENT_NAMES: &[&str] = &["telegram", "discord", "discord-bot", "matrix", "twitter"];
+const MESSAGE_GROUP_TTL: Duration = Duration::from_secs(60 * 60 * 10);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaType {
+    Sticker,
+    Photo,
+    Video,
+    File,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenericMediaThumbnail {
+    pub url: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub size: Option<u64>,
+    pub mime_type: String,
+    #[serde(skip)]
+    pub raw_data: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenericMedia {
+    #[serde(rename = "type")]
+    pub media_type: MediaType,
+    pub url: String,
+    pub thumbnail: Option<GenericMediaThumbnail>,
+    pub mime_type: String,
+    pub size: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub telegram_file_id: Option<String>,
+    pub is_animation: Option<bool>,
+    #[serde(skip)]
+    pub raw_data: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GenericMessageEntity {
+    #[serde(rename = "type")]
+    pub entity_type: String,
+    pub offset: usize,
+    pub length: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_language: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenericMessage {
+    pub client_name: String,
+    pub text: String,
+    pub user_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_handle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_link: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_avatar_url: Option<String>,
+    pub chat_id: String,
+    pub message_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unix_date: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<GenericMedia>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entities: Option<Vec<GenericMessageEntity>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_replied: Option<Box<GenericMessage>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bridging_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sticker_preview: Option<GenericMediaThumbnail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_service_message: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id_replied: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id_replied: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_name_replied: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_link_replied: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_bridging: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform_message: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bridged_message: Option<Box<GenericMessage>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenericMessageReaction {
+    pub client_name: String,
+    pub chat_id: String,
+    pub message_id: String,
+    pub reaction: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_retracted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_reaction_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MessageToSend {
+    pub client_name: String,
+    pub text: String,
+    pub chat_id: String,
+    pub media: Option<GenericMedia>,
+    pub message_id_replied: Option<String>,
+    pub platform_message_extra: Option<serde_json::Value>,
+    pub bridged_message: Option<Box<GenericMessage>>,
+    pub entities: Option<Vec<GenericMessageEntity>>,
+    pub bridging_prefix: Option<String>,
+    pub disable_bridging: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MessageToEdit {
+    pub client_name: String,
+    pub chat_id: String,
+    pub message_id: String,
+    pub media_message_id: Option<String>,
+    pub text: String,
+    pub media: Option<GenericMedia>,
+    pub entities: Option<Vec<GenericMessageEntity>>,
+    pub bridging_prefix: Option<String>,
+    pub bridged_message: Option<Box<GenericMessage>>,
+    pub is_service_message: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BotCommandSpec {
+    pub command: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ClientEvent {
+    Message(GenericMessage),
+    EditMessage(GenericMessage),
+    Reaction(GenericMessageReaction),
+    BotMessage(MessageToSend),
+    SentMessage(GenericMessage),
+}
+
+pub fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+pub fn prepend_bridging_prefix(prefix_slot: &mut Option<String>, prefix: &str) {
+    let existing = prefix_slot.take().unwrap_or_default();
+    *prefix_slot = Some(format!("{prefix}{existing}"));
+}
+
+pub fn apply_bridging_prefix(
+    text: &mut String,
+    entities: &mut Option<Vec<GenericMessageEntity>>,
+    prefix_slot: &mut Option<String>,
+) {
+    let Some(prefix) = prefix_slot.take() else {
+        return;
+    };
+    if prefix.is_empty() {
+        return;
+    }
+    let delta = utf16_len(&prefix);
+    *text = format!("{prefix}{text}");
+    if let Some(list) = entities.as_mut() {
+        for e in list.iter_mut() {
+            e.offset += delta;
+        }
+    }
+}
+
+pub fn render_entities<FEscape, FTag>(
+    entities: &[GenericMessageEntity],
+    text: &str,
+    escape_text: FEscape,
+    format_tag: FTag,
+    include_newlines: bool,
+) -> String
+where
+    FEscape: Fn(&str) -> String,
+    FTag: Fn(&GenericMessageEntity, bool) -> String,
+{
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let mut list = entities.to_vec();
+    if include_newlines {
+        for (idx, &code) in utf16.iter().enumerate() {
+            if code == b'\n' as u16 {
+                list.push(GenericMessageEntity {
+                    entity_type: "newline".to_string(),
+                    offset: idx + 1,
+                    length: 0,
+                    url: None,
+                    code_language: None,
+                });
+            }
+        }
+    }
+
+    let mut tags: Vec<(usize, bool, String)> = Vec::new();
+    for e in &list {
+        if e.entity_type == "newline" {
+            tags.push((e.offset, false, format_tag(e, true)));
+        } else {
+            tags.push((e.offset, false, format_tag(e, true)));
+            tags.push((e.offset + e.length, true, format_tag(e, false)));
+        }
+    }
+    tags.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut stack: Vec<String> = Vec::new();
+    let mut last = utf16.len();
+    for (pos, _, tag) in tags {
+        let clamped = pos.min(last);
+        let chunk = String::from_utf16_lossy(&utf16[clamped..last]);
+        stack.push(escape_text(&chunk));
+        stack.push(tag);
+        last = clamped;
+    }
+    let head = String::from_utf16_lossy(&utf16[..last]);
+    stack.push(escape_text(&head));
+    stack.reverse();
+    stack.concat()
+}
+
+#[derive(Default)]
+pub struct ReactionStack {
+    entries: HashMap<String, (Vec<String>, Instant)>,
+}
+
+impl ReactionStack {
+    pub fn push(&mut self, key: &str, emoji: &str, ttl: Duration) {
+        self.prune_expired();
+        let entry = self
+            .entries
+            .entry(key.to_string())
+            .or_insert_with(|| (Vec::new(), Instant::now() + ttl));
+        entry.0.push(emoji.to_string());
+        entry.1 = Instant::now() + ttl;
+    }
+
+    pub fn remove(&mut self, key: &str, emoji: &str) -> Option<String> {
+        self.prune_expired();
+        let last = if let Some((list, _)) = self.entries.get_mut(key) {
+            list.retain(|e| e != emoji);
+            list.last().cloned()
+        } else {
+            None
+        };
+        if last.is_none() {
+            self.entries.remove(key);
+        }
+        last
+    }
+
+    fn prune_expired(&mut self) {
+        let now = Instant::now();
+        self.entries.retain(|_, (_, exp)| *exp > now);
+    }
+}
+
+#[async_trait]
+pub trait GenericClient: Send + Sync {
+    fn name(&self) -> &'static str;
+    async fn start(&self, tx: mpsc::UnboundedSender<ClientEvent>) -> Result<()>;
+    async fn stop(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn send_message(&self, message: MessageToSend) -> Result<GenericMessage>;
+    async fn edit_message(&self, _message: MessageToEdit) -> Result<()> {
+        Ok(())
+    }
+    async fn delete_message(&self, _chat_id: &str, _message_id: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn apply_reaction(&self, _reaction: GenericMessageReaction) -> Result<()> {
+        Ok(())
+    }
+    async fn set_command_list(&self, _commands: &[BotCommandSpec]) -> Result<()> {
+        Ok(())
+    }
+    async fn get_chat_title(&self, _chat_id: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn is_possibly_kicked_error(&self, _error: &anyhow::Error) -> bool {
+        false
+    }
+    async fn verify_removed_from_chat(&self, _chat_id: &str, _error: &anyhow::Error) -> bool {
+        false
+    }
+}
+
+struct BridgedMessageGroup {
+    messages: HashMap<(String, String), (String, Option<String>)>,
+    reactions: Vec<GenericMessageReaction>,
+    expires_at: Instant,
+}
+
+type MessageRef = (String, String, String);
+type SharedMessageGroup = Arc<Mutex<BridgedMessageGroup>>;
+
+pub struct ClientSet {
+    db: Database,
+    log_sink: Option<Arc<LogSink>>,
+    clients: RwLock<HashMap<String, Arc<dyn GenericClient>>>,
+    message_groups: Mutex<HashMap<MessageRef, SharedMessageGroup>>,
+    handling_removed: Mutex<HashSet<(String, String)>>,
+}
+
+impl ClientSet {
+    pub fn new(db: Database, log_sink: Option<Arc<LogSink>>) -> Arc<Self> {
+        Arc::new(Self {
+            db,
+            log_sink,
+            clients: RwLock::new(HashMap::new()),
+            message_groups: Mutex::new(HashMap::new()),
+            handling_removed: Mutex::new(HashSet::new()),
+        })
+    }
+
+    pub async fn register_client(&self, client: Arc<dyn GenericClient>) {
+        self.clients
+            .write()
+            .await
+            .insert(client.name().to_string(), client);
+    }
+
+    pub async fn get_client(&self, name: &str) -> Option<Arc<dyn GenericClient>> {
+        self.clients.read().await.get(name).cloned()
+    }
+
+    pub async fn start_all(&self, tx: mpsc::UnboundedSender<ClientEvent>) {
+        let entries: Vec<(String, Arc<dyn GenericClient>)> = {
+            let map = self.clients.read().await;
+            map.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+        };
+        for (name, client) in entries {
+            if let Err(err) = client.start(tx.clone()).await {
+                self.clients.write().await.remove(&name);
+                self.emit_log(
+                    LogLevel::Warn,
+                    format!("[DefaultClientSet] Failed to initialize bot {name}: {err:#}"),
+                )
+                .await;
+            }
+        }
+    }
+
+    pub async fn set_command_list(&self, commands: &[BotCommandSpec]) {
+        let clients: Vec<Arc<dyn GenericClient>> =
+            self.clients.read().await.values().cloned().collect();
+        for c in clients {
+            let _ = c.set_command_list(commands).await;
+        }
+    }
+
+    pub async fn get_chat_title(&self, client_name: &str, chat_id: &str) -> Option<String> {
+        let client = self.get_client(client_name).await?;
+        let fut = client.get_chat_title(chat_id);
+        match tokio::time::timeout(Duration::from_secs(5), fut).await {
+            Ok(Ok(Some(t))) if !t.trim().is_empty() => Some(t.trim().to_string()),
+            _ => None,
+        }
+    }
+
+    pub async fn send_bot_message(&self, message: MessageToSend) -> Result<Vec<GenericMessage>> {
+        let Some(client) = self.get_client(&message.client_name).await else {
+            return Ok(Vec::new());
+        };
+        let disable_bridging = message.disable_bridging;
+        let sent = match client.send_message(message.clone()).await {
+            Ok(msg) => msg,
+            Err(err) => {
+                self.handle_possible_removed_chat(
+                    &message.client_name,
+                    &message.chat_id,
+                    Arc::clone(&client),
+                    &err,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+        let mut bridged_source = sent.clone();
+        bridged_source.is_service_message = Some(true);
+        bridged_source.disable_bridging = Some(disable_bridging);
+        let mut out = vec![sent];
+        out.extend(self.bridge_message(bridged_source).await);
+        Ok(out)
+    }
+
+    pub async fn bridge_message(&self, mut from_message: GenericMessage) -> Vec<GenericMessage> {
+        if from_message.disable_bridging.unwrap_or(false) {
+            return Vec::new();
+        }
+        apply_bridging_prefix(
+            &mut from_message.text,
+            &mut from_message.entities,
+            &mut from_message.bridging_prefix,
+        );
+
+        let peers = match self
+            .db
+            .get_bridged_chats(&from_message.client_name, &from_message.chat_id)
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                self.emit_log(
+                    LogLevel::Error,
+                    format!("[DefaultClientSet] Failed to query bridge_v2: {err:#}"),
+                )
+                .await;
+                return Vec::new();
+            }
+        };
+        if peers.is_empty() {
+            return Vec::new();
+        }
+
+        let mut results = Vec::new();
+        let mut group_arc: Option<Arc<Mutex<BridgedMessageGroup>>> = None;
+
+        for peer in peers {
+            let Some(to_client) = self.get_client(&peer.client_name).await else {
+                continue;
+            };
+            let to_reply = match from_message.message_id_replied.as_deref() {
+                Some(replied_id) => {
+                    self.convert_recent_message_id(
+                        &from_message.client_name,
+                        &from_message.chat_id,
+                        replied_id,
+                        &peer.client_name,
+                        &peer.chat_id,
+                    )
+                    .await
+                    .map(|(id, _)| id)
+                }
+                None => None,
+            };
+
+            let mut bridged_meta = from_message.clone();
+            if bridged_meta.is_service_message.unwrap_or(false) {
+                bridged_meta.user_handle = Some(String::new());
+                bridged_meta.user_display_name = Some(String::new());
+            }
+
+            let to_send = MessageToSend {
+                client_name: peer.client_name.clone(),
+                chat_id: peer.chat_id.clone(),
+                text: from_message.text.clone(),
+                media: from_message.media.clone(),
+                message_id_replied: to_reply,
+                entities: from_message.entities.clone(),
+                bridged_message: Some(Box::new(bridged_meta)),
+                ..Default::default()
+            };
+
+            match to_client.send_message(to_send).await {
+                Ok(to_msg) => {
+                    let group = match group_arc.as_ref() {
+                        Some(g) => Arc::clone(g),
+                        None => {
+                            let g = self
+                                .get_or_create_message_group(
+                                    &from_message.client_name,
+                                    &from_message.chat_id,
+                                    &from_message.message_id,
+                                    from_message.media_message_id.clone(),
+                                )
+                                .await;
+                            group_arc = Some(Arc::clone(&g));
+                            g
+                        }
+                    };
+                    self.register_message_in_group(
+                        &group,
+                        &peer.client_name,
+                        &peer.chat_id,
+                        &to_msg.message_id,
+                        to_msg.media_message_id.clone(),
+                    )
+                    .await;
+                    results.push(to_msg);
+                }
+                Err(err) => {
+                    self.emit_log(
+                        LogLevel::Error,
+                        format!(
+                            "[DefaultClientSet] Failed to bridge message to {}:{}: {err:#}",
+                            peer.client_name, peer.chat_id
+                        ),
+                    )
+                    .await;
+                    self.handle_possible_removed_chat(
+                        &peer.client_name,
+                        &peer.chat_id,
+                        to_client,
+                        &err,
+                    )
+                    .await;
+                }
+            }
+        }
+        results
+    }
+
+    pub async fn bridge_edited_message(&self, from_message: GenericMessage) {
+        let Ok(peers) = self
+            .db
+            .get_bridged_chats(&from_message.client_name, &from_message.chat_id)
+            .await
+        else {
+            return;
+        };
+        for peer in peers {
+            let Some(to_client) = self.get_client(&peer.client_name).await else {
+                continue;
+            };
+            let Some((to_id, to_media_id)) = self
+                .convert_recent_message_id(
+                    &from_message.client_name,
+                    &from_message.chat_id,
+                    &from_message.message_id,
+                    &peer.client_name,
+                    &peer.chat_id,
+                )
+                .await
+            else {
+                continue;
+            };
+            let mut bridged_meta = from_message.clone();
+            if bridged_meta.is_service_message.unwrap_or(false) {
+                bridged_meta.user_handle = None;
+                bridged_meta.user_display_name = None;
+            }
+            let edit = MessageToEdit {
+                client_name: peer.client_name.clone(),
+                chat_id: peer.chat_id.clone(),
+                message_id: to_id,
+                media_message_id: to_media_id,
+                text: from_message.text.clone(),
+                media: from_message.media.clone(),
+                entities: from_message.entities.clone(),
+                bridged_message: Some(Box::new(bridged_meta)),
+                is_service_message: from_message.is_service_message.unwrap_or(false),
+                ..Default::default()
+            };
+            if let Err(err) = to_client.edit_message(edit).await {
+                self.emit_log(
+                    LogLevel::Error,
+                    format!(
+                        "[DefaultClientSet] Failed to bridge edit to {}:{}: {err:#}",
+                        peer.client_name, peer.chat_id
+                    ),
+                )
+                .await;
+                self.handle_possible_removed_chat(
+                    &peer.client_name,
+                    &peer.chat_id,
+                    to_client,
+                    &err,
+                )
+                .await;
+            }
+        }
+    }
+
+    pub async fn bridge_reaction(&self, from_reaction: GenericMessageReaction) {
+        let group = {
+            let map = self.message_groups.lock().await;
+            map.get(&(
+                from_reaction.client_name.clone(),
+                from_reaction.chat_id.clone(),
+                from_reaction.message_id.clone(),
+            ))
+            .cloned()
+        };
+        if let Some(ref g) = group {
+            let mut guard = g.lock().await;
+            let key = (
+                from_reaction.client_name.clone(),
+                from_reaction.chat_id.clone(),
+                from_reaction.user_id.clone(),
+                from_reaction.reaction.clone(),
+            );
+            guard.reactions.retain(|r| {
+                (
+                    r.client_name.clone(),
+                    r.chat_id.clone(),
+                    r.user_id.clone(),
+                    r.reaction.clone(),
+                ) != key
+            });
+            if !from_reaction.is_retracted.unwrap_or(false) {
+                guard.reactions.push(from_reaction.clone());
+            }
+        }
+
+        let Ok(peers) = self
+            .db
+            .get_bridged_chats(&from_reaction.client_name, &from_reaction.chat_id)
+            .await
+        else {
+            return;
+        };
+        for peer in peers {
+            let Some(to_client) = self.get_client(&peer.client_name).await else {
+                continue;
+            };
+            let to_message_id = match group.as_ref() {
+                Some(g) => g
+                    .lock()
+                    .await
+                    .messages
+                    .get(&(peer.client_name.clone(), peer.chat_id.clone()))
+                    .map(|(id, _)| id.clone()),
+                None => None,
+            };
+            let Some(to_message_id) = to_message_id else {
+                continue;
+            };
+            let mut target_reaction = from_reaction.clone();
+            target_reaction.chat_id = peer.chat_id.clone();
+            target_reaction.message_id = to_message_id;
+            if let Err(err) = to_client.apply_reaction(target_reaction).await {
+                self.emit_log(
+                    LogLevel::Error,
+                    format!(
+                        "[DefaultClientSet] Failed to bridge reaction to {}:{}: {err:#}",
+                        peer.client_name, peer.chat_id
+                    ),
+                )
+                .await;
+                self.handle_possible_removed_chat(
+                    &peer.client_name,
+                    &peer.chat_id,
+                    to_client,
+                    &err,
+                )
+                .await;
+            }
+        }
+    }
+
+    pub async fn react_to_message(&self, message: &GenericMessage, emoji: &str) {
+        if let Some(client) = self.get_client(&message.client_name).await {
+            let _ = client
+                .apply_reaction(GenericMessageReaction {
+                    client_name: message.client_name.clone(),
+                    chat_id: message.chat_id.clone(),
+                    message_id: message.message_id.clone(),
+                    reaction: emoji.to_string(),
+                    ..Default::default()
+                })
+                .await;
+        }
+        let Ok(peers) = self
+            .db
+            .get_bridged_chats(&message.client_name, &message.chat_id)
+            .await
+        else {
+            return;
+        };
+        for peer in peers {
+            let Some(to_client) = self.get_client(&peer.client_name).await else {
+                continue;
+            };
+            let Some((target_id, _)) = self
+                .convert_recent_message_id(
+                    &message.client_name,
+                    &message.chat_id,
+                    &message.message_id,
+                    &peer.client_name,
+                    &peer.chat_id,
+                )
+                .await
+            else {
+                continue;
+            };
+            if let Err(err) = to_client
+                .apply_reaction(GenericMessageReaction {
+                    client_name: peer.client_name.clone(),
+                    chat_id: peer.chat_id.clone(),
+                    message_id: target_id,
+                    reaction: emoji.to_string(),
+                    ..Default::default()
+                })
+                .await
+            {
+                self.handle_possible_removed_chat(
+                    &peer.client_name,
+                    &peer.chat_id,
+                    to_client,
+                    &err,
+                )
+                .await;
+            }
+        }
+    }
+
+    pub async fn get_all_reactions_for_message(
+        &self,
+        message: &GenericMessage,
+    ) -> Vec<GenericMessageReaction> {
+        let group = {
+            let map = self.message_groups.lock().await;
+            map.get(&(
+                message.client_name.clone(),
+                message.chat_id.clone(),
+                message.message_id.clone(),
+            ))
+            .cloned()
+        };
+        match group {
+            Some(g) => g.lock().await.reactions.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    pub async fn convert_recent_message_id(
+        &self,
+        from_client: &str,
+        from_chat: &str,
+        from_msg: &str,
+        to_client: &str,
+        to_chat: &str,
+    ) -> Option<(String, Option<String>)> {
+        let group = {
+            let map = self.message_groups.lock().await;
+            map.get(&(
+                from_client.to_string(),
+                from_chat.to_string(),
+                from_msg.to_string(),
+            ))
+            .cloned()
+        }?;
+        let guard = group.lock().await;
+        if guard.expires_at < Instant::now() {
+            return None;
+        }
+        guard
+            .messages
+            .get(&(to_client.to_string(), to_chat.to_string()))
+            .cloned()
+    }
+
+    async fn get_or_create_message_group(
+        &self,
+        client_name: &str,
+        chat_id: &str,
+        message_id: &str,
+        media_message_id: Option<String>,
+    ) -> Arc<Mutex<BridgedMessageGroup>> {
+        let key = (
+            client_name.to_string(),
+            chat_id.to_string(),
+            message_id.to_string(),
+        );
+        let existing = {
+            let map = self.message_groups.lock().await;
+            map.get(&key).cloned()
+        };
+        let group = existing.unwrap_or_else(|| {
+            Arc::new(Mutex::new(BridgedMessageGroup {
+                messages: HashMap::new(),
+                reactions: Vec::new(),
+                expires_at: Instant::now() + MESSAGE_GROUP_TTL,
+            }))
+        });
+        self.register_message_in_group(&group, client_name, chat_id, message_id, media_message_id)
+            .await;
+        group
+    }
+
+    async fn register_message_in_group(
+        &self,
+        group: &Arc<Mutex<BridgedMessageGroup>>,
+        client_name: &str,
+        chat_id: &str,
+        message_id: &str,
+        media_message_id: Option<String>,
+    ) {
+        {
+            let mut guard = group.lock().await;
+            guard.messages.insert(
+                (client_name.to_string(), chat_id.to_string()),
+                (message_id.to_string(), media_message_id.clone()),
+            );
+            guard.expires_at = Instant::now() + MESSAGE_GROUP_TTL;
+        }
+        let mut map = self.message_groups.lock().await;
+        let now = Instant::now();
+        if map.len() > 2000 {
+            let mut expired_keys = Vec::new();
+            for (k, g) in map.iter() {
+                if let Ok(guard) = g.try_lock() {
+                    if guard.expires_at < now {
+                        expired_keys.push(k.clone());
+                    }
+                }
+            }
+            for k in expired_keys {
+                map.remove(&k);
+            }
+        }
+        map.insert(
+            (
+                client_name.to_string(),
+                chat_id.to_string(),
+                message_id.to_string(),
+            ),
+            Arc::clone(group),
+        );
+        if let Some(media_id) = media_message_id {
+            if media_id != message_id {
+                map.insert(
+                    (client_name.to_string(), chat_id.to_string(), media_id),
+                    Arc::clone(group),
+                );
+            }
+        }
+    }
+
+    async fn handle_possible_removed_chat(
+        &self,
+        client_name: &str,
+        chat_id: &str,
+        client: Arc<dyn GenericClient>,
+        error: &anyhow::Error,
+    ) {
+        if !client.is_possibly_kicked_error(error) {
+            return;
+        }
+        let key = (client_name.to_string(), chat_id.to_string());
+        {
+            let mut active = self.handling_removed.lock().await;
+            if active.contains(&key) {
+                return;
+            }
+            active.insert(key.clone());
+        }
+
+        let confirmed = client.verify_removed_from_chat(chat_id, error).await;
+        if !confirmed {
+            self.emit_log(
+                LogLevel::Warn,
+                format!(
+                    "[BridgeV2] 收到疑似被移出报错但经核验仍在会话或状态不确定，保留桥接: {client_name}:{chat_id}"
+                ),
+            )
+            .await;
+            self.handling_removed.lock().await.remove(&key);
+            return;
+        }
+
+        let peers = self
+            .db
+            .get_bridged_chats(client_name, chat_id)
+            .await
+            .unwrap_or_default();
+        let title = self.get_chat_title(client_name, chat_id).await;
+        let remove_res = self.db.remove_bridge(client_name, chat_id).await;
+        self.handling_removed.lock().await.remove(&key);
+
+        let Ok(remove_res) = remove_res else {
+            return;
+        };
+        if !remove_res.removed {
+            return;
+        }
+
+        let label = match title {
+            Some(t) => format!("{client_name}: {chat_id}「{t}」"),
+            None => format!("{client_name}: {chat_id}"),
+        };
+        self.emit_log(
+            LogLevel::Warn,
+            format!(
+                "[BridgeV2] 已确认机器人不在会话 {label} 中，已自动将其从桥接组移除{}",
+                if remove_res.dissolved {
+                    "（原桥接组已自动解散）"
+                } else {
+                    ""
+                }
+            ),
+        )
+        .await;
+
+        let mut notice =
+            format!("检测到机器人已不在会话 {label} 中，已自动将该会话移出当前桥接组。");
+        if remove_res.dissolved {
+            notice.push_str("\n原桥接组剩余会话不足 2 个，已自动解散。");
+        }
+
+        for peer in peers {
+            if let Some(peer_client) = self.get_client(&peer.client_name).await {
+                if let Err(err) = peer_client
+                    .send_message(MessageToSend {
+                        client_name: peer.client_name.clone(),
+                        chat_id: peer.chat_id.clone(),
+                        text: notice.clone(),
+                        disable_bridging: true,
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    self.emit_log(
+                        LogLevel::Warn,
+                        format!(
+                            "[BridgeV2] 通知同组会话 {}:{} 失败: {err:#}",
+                            peer.client_name, peer.chat_id
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    pub async fn notify_all_update_receivers(&self, title: &str, content: Option<&str>) {
+        let Ok(receivers) = self.db.get_update_receivers().await else {
+            return;
+        };
+        let text = match content.filter(|c| !c.is_empty()) {
+            Some(c) => format!("{title}\n\n{c}"),
+            None => title.to_string(),
+        };
+        let entities = vec![GenericMessageEntity {
+            entity_type: "bold".to_string(),
+            offset: 0,
+            length: utf16_len(title),
+            url: None,
+            code_language: None,
+        }];
+        for r in receivers {
+            let _ = self
+                .send_bot_message(MessageToSend {
+                    client_name: r.client_name,
+                    chat_id: r.chat_id,
+                    text: text.clone(),
+                    entities: Some(entities.clone()),
+                    ..Default::default()
+                })
+                .await;
+        }
+    }
+
+    pub async fn emit_log(&self, level: LogLevel, message: impl AsRef<str>) {
+        if let Some(sink) = &self.log_sink {
+            sink.log(level, message).await;
+        } else {
+            match level {
+                LogLevel::Info => tracing::info!("{}", message.as_ref()),
+                LogLevel::Warn => tracing::warn!("{}", message.as_ref()),
+                LogLevel::Error => tracing::error!("{}", message.as_ref()),
+            }
+        }
+    }
+}

@@ -4,6 +4,10 @@ config.json
 config.test.json
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
 package-lock.json
 matrix-bot-storage.json
 cache
+target
+.scriptc

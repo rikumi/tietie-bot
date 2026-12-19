@@ -1,0 +1,1160 @@
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, Context, Result};
+use async_trait::async_trait;
+use reqwest::multipart::{Form, Part};
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, Mutex};
+
+use super::{
+    apply_bridging_prefix, prepend_bridging_prefix, BotCommandSpec, ClientEvent, GenericClient,
+    GenericMedia, GenericMediaThumbnail, GenericMessage, GenericMessageEntity,
+    GenericMessageReaction, MediaType, MessageToEdit, MessageToSend, ReactionStack,
+};
+use crate::db::Database;
+
+pub const TELEGRAM_EMOJI: &[&str] = &[
+    "👍", "👎", "❤", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "😱", "🤬", "😢", "🎉", "🤩", "🤮", "💩",
+    "🙏", "👌", "🕊", "🤡", "🥱", "🥴", "😍", "🐳", "❤‍🔥", "🌚", "🌭", "💯", "🤣", "⚡", "🍌", "🏆",
+    "💔", "🤨", "😐", "🍓", "🍾", "💋", "🖕", "😈", "😴", "😭", "🤓", "👻", "👨‍💻", "👀", "🎃",
+    "🙈", "😇", "😨", "🤝", "✍", "🤗", "🫡", "🎅", "🎄", "☃", "💅", "🤪", "🗿", "🆒", "💘", "🙉",
+    "🦄", "😘", "💊", "🙊", "😎", "👾", "🤷‍♂", "🤷", "🤷‍♀", "😡",
+];
+
+#[derive(Debug, Clone)]
+pub struct TelegramApiError {
+    pub error_code: i64,
+    pub description: String,
+    pub retry_after: Option<u64>,
+}
+
+impl std::fmt::Display for TelegramApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TelegramError {}: {}", self.error_code, self.description)
+    }
+}
+
+impl std::error::Error for TelegramApiError {}
+
+pub fn to_telegram_reaction_emoji(emoji: &str) -> String {
+    let stripped = emoji.replace('\u{FE0F}', "");
+    for cand in [emoji, stripped.as_str()] {
+        if TELEGRAM_EMOJI.contains(&cand) {
+            return cand.to_string();
+        }
+    }
+    "👀".to_string()
+}
+
+pub struct TelegramBotClient {
+    token: String,
+    api_root: String,
+    server_root: String,
+    db: Database,
+    http: reqwest::Client,
+    reactions: Mutex<ReactionStack>,
+    self_user_id: Mutex<Option<i64>>,
+    stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+}
+
+impl TelegramBotClient {
+    pub fn new(token: String, server_root: String, db: Database) -> Arc<Self> {
+        Self::with_api_root(token, "https://api.telegram.org".to_string(), server_root, db)
+    }
+
+    pub fn with_api_root(
+        token: String,
+        api_root: String,
+        server_root: String,
+        db: Database,
+    ) -> Arc<Self> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(45))
+            .build()
+            .expect("reqwest client");
+        Arc::new(Self {
+            token,
+            api_root: api_root.trim_end_matches('/').to_string(),
+            server_root: server_root.trim_end_matches('/').to_string(),
+            db,
+            http,
+            reactions: Mutex::new(ReactionStack::default()),
+            self_user_id: Mutex::new(None),
+            stop_tx: Mutex::new(None),
+        })
+    }
+
+    fn endpoint(&self, method: &str) -> String {
+        format!("{}/bot{}/{}", self.api_root, self.token, method)
+    }
+
+    pub async fn call_api(&self, method: &str, payload: &Value) -> Result<Value> {
+        for attempt in 0..=2u8 {
+            let resp = self
+                .http
+                .post(self.endpoint(method))
+                .json(payload)
+                .send()
+                .await
+                .with_context(|| format!("Telegram HTTP request failed on {method}"))?;
+            let body: Value = resp
+                .json()
+                .await
+                .with_context(|| format!("Telegram invalid JSON response on {method}"))?;
+            if body.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                return Ok(body.get("result").cloned().unwrap_or(Value::Null));
+            }
+            let error_code = body.get("error_code").and_then(|v| v.as_i64()).unwrap_or(0);
+            let description = body
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown Telegram error")
+                .to_string();
+            let retry_after = body.pointer("/parameters/retry_after").and_then(|v| v.as_u64());
+            if error_code == 429 && attempt < 2 {
+                if let Some(secs) = retry_after.filter(|&s| s <= 15) {
+                    tokio::time::sleep(Duration::from_millis(secs.max(1) * 1000 + 500)).await;
+                    continue;
+                }
+            }
+            return Err(TelegramApiError {
+                error_code,
+                description,
+                retry_after,
+            }
+            .into());
+        }
+        unreachable!()
+    }
+
+    pub async fn get_file_download_url(&self, file_id: &str) -> Result<String> {
+        let res = self.call_api("getFile", &json!({ "file_id": file_id })).await?;
+        let file_path = res
+            .get("file_path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Telegram getFile returned no file_path"))?;
+        Ok(format!(
+            "{}/file/bot{}/{}",
+            self.api_root, self.token, file_path
+        ))
+    }
+
+    pub async fn get_user_avatar_file_id(&self, user_id: i64) -> Result<Option<String>> {
+        let res = self
+            .call_api(
+                "getUserProfilePhotos",
+                &json!({ "user_id": user_id, "limit": 1 }),
+            )
+            .await?;
+        let file_id = res
+            .pointer("/photos/0/0/file_id")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        Ok(file_id)
+    }
+
+    pub async fn get_custom_emoji_sticker(&self, custom_emoji_id: &str) -> Result<Option<Value>> {
+        let res = self
+            .call_api(
+                "getCustomEmojiStickers",
+                &json!({ "custom_emoji_ids": [custom_emoji_id] }),
+            )
+            .await?;
+        Ok(res.as_array().and_then(|arr| arr.first()).cloned())
+    }
+
+    pub async fn send_media_group(
+        &self,
+        chat_id: &str,
+        media: &[Value],
+        reply_to_message_id: Option<i64>,
+    ) -> Result<Value> {
+        let mut payload = json!({
+            "chat_id": chat_id,
+            "media": media,
+        });
+        if let Some(reply_id) = reply_to_message_id {
+            payload["reply_parameters"] = json!({
+                "chat_id": chat_id,
+                "message_id": reply_id,
+            });
+        }
+        self.call_api("sendMediaGroup", &payload).await
+    }
+
+    pub async fn get_chat_administrators(&self, chat_id: &str) -> Result<Vec<Value>> {
+        let res = self
+            .call_api("getChatAdministrators", &json!({ "chat_id": chat_id }))
+            .await?;
+        Ok(res.as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn get_chat_member(&self, chat_id: &str, user_id: i64) -> Result<Value> {
+        self.call_api(
+            "getChatMember",
+            &json!({ "chat_id": chat_id, "user_id": user_id }),
+        )
+        .await
+    }
+
+    pub async fn set_chat_member_tag(
+        &self,
+        chat_id: &str,
+        user_id: i64,
+        tag: &str,
+    ) -> Result<Value> {
+        self.call_api(
+            "setChatMemberTag",
+            &json!({ "chat_id": chat_id, "user_id": user_id, "tag": tag }),
+        )
+        .await
+    }
+
+    pub async fn file_id_to_url(
+        &self,
+        file_id: &str,
+        file_unique_id: Option<&str>,
+        mime_type: &str,
+        gzipped: bool,
+    ) -> String {
+        let id = if let Some(uniq) = file_unique_id {
+            if self.db.set_telegram_file_id(uniq, file_id).await.is_ok() {
+                uniq.to_string()
+            } else {
+                file_id.to_string()
+            }
+        } else {
+            file_id.to_string()
+        };
+        let ext = mime_guess::get_mime_extensions_str(mime_type)
+            .and_then(|exts| exts.first().copied())
+            .unwrap_or("bin");
+        format!(
+            "{}/f/{}.{}{}",
+            self.server_root,
+            id,
+            ext,
+            if gzipped { ".gz" } else { "" }
+        )
+    }
+
+    fn is_remote_url_fetch_error(err: &anyhow::Error) -> bool {
+        if let Some(tg_err) = err.downcast_ref::<TelegramApiError>() {
+            let lower = tg_err.description.to_ascii_lowercase();
+            return tg_err.error_code == 400
+                && (lower.contains("failed to get http url content")
+                    || lower.contains("wrong file identifier/http url specified"));
+        }
+        false
+    }
+
+    async fn upload_media_multipart(&self, upload: MultipartUpload<'_>) -> Result<Value> {
+        let mut form = Form::new()
+            .text("chat_id", upload.chat_id.to_string())
+            .text("disable_notification", "true")
+            .part(
+                upload.field_name.to_string(),
+                Part::bytes(upload.data).file_name(upload.filename),
+            );
+        if let Some(cap) = upload.caption {
+            form = form.text("caption", cap.to_string());
+        }
+        if let Some(r) = upload.reply_to {
+            form = form.text("reply_to_message_id", r.to_string());
+        }
+        let resp = self
+            .http
+            .post(self.endpoint(upload.method))
+            .multipart(form)
+            .send()
+            .await?;
+        let body: Value = resp.json().await?;
+        if body.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(body.get("result").cloned().unwrap_or(Value::Null));
+        }
+        Err(TelegramApiError {
+            error_code: body.get("error_code").and_then(|v| v.as_i64()).unwrap_or(0),
+            description: body
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("multipart upload failed")
+                .to_string(),
+            retry_after: body.pointer("/parameters/retry_after").and_then(|v| v.as_u64()),
+        }
+        .into())
+    }
+
+    pub async fn transform_message(&self, msg: &Value) -> GenericMessage {
+        let text = msg
+            .get("text")
+            .and_then(|v| v.as_str())
+            .or_else(|| msg.get("caption").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+
+        let from = msg.get("from");
+        let user_id = from
+            .and_then(|u| u.get("id"))
+            .and_then(|v| v.as_i64())
+            .map(|i| i.to_string())
+            .unwrap_or_default();
+        let display_name = get_user_display_name(from);
+        let handle = from
+            .and_then(|u| u.get("username"))
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| display_name.clone());
+        let user_link = get_user_link(from);
+        let user_avatar_url = from
+            .and_then(|u| u.get("id"))
+            .and_then(|v| v.as_i64())
+            .map(|id| format!("{}/tavatar/{id}", self.server_root));
+
+        let chat_id = msg
+            .pointer("/chat/id")
+            .and_then(|v| v.as_i64())
+            .map(|i| i.to_string())
+            .unwrap_or_default();
+        let message_id = msg
+            .get("message_id")
+            .and_then(|v| v.as_i64())
+            .map(|i| i.to_string())
+            .unwrap_or_default();
+        let unix_date = msg.get("date").and_then(|v| v.as_i64());
+
+        let reply = msg.get("reply_to_message");
+        let message_replied = match reply {
+            Some(r) => Some(Box::new(Box::pin(self.transform_message(r)).await)),
+            None => None,
+        };
+        let message_id_replied = reply
+            .and_then(|r| r.get("message_id"))
+            .and_then(|v| v.as_i64())
+            .map(|i| i.to_string());
+        let user_id_replied = reply
+            .and_then(|r| r.pointer("/from/id"))
+            .and_then(|v| v.as_i64())
+            .map(|i| i.to_string());
+        let user_name_replied = reply.map(|r| get_user_display_name(r.get("from")));
+        let user_link_replied = reply.and_then(|r| get_user_link(r.get("from")));
+
+        let entities = msg
+            .get("entities")
+            .or_else(|| msg.get("caption_entities"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| transform_entity(e, &text, &self.server_root))
+                    .collect::<Vec<_>>()
+            });
+
+        let mut result = GenericMessage {
+            client_name: "telegram".to_string(),
+            text,
+            user_id,
+            user_handle: Some(handle),
+            user_display_name: Some(display_name),
+            user_link,
+            user_avatar_url,
+            chat_id,
+            message_id,
+            unix_date,
+            entities,
+            message_id_replied,
+            message_replied,
+            user_id_replied,
+            user_name_replied,
+            user_link_replied,
+            platform_message: Some(msg.clone()),
+            ..Default::default()
+        };
+
+        // Attach photo/video/document/sticker if present
+        let photo = msg
+            .get("photo")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.last());
+        let video = msg.get("video").or_else(|| msg.get("animation"));
+        let sticker = msg.get("sticker");
+        let document = msg.get("document").or_else(|| msg.get("audio"));
+
+        if let Some(st) = sticker {
+            if let Some(fid) = st.get("file_id").and_then(|v| v.as_str()) {
+                let uniq = st.get("file_unique_id").and_then(|v| v.as_str());
+                let emoji = st.get("emoji").and_then(|v| v.as_str()).unwrap_or("🖼️");
+                let is_animated = st
+                    .get("is_animated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if is_animated {
+                    let preview_url = if let Some(u) = uniq {
+                        let _ = self.db.set_telegram_file_id(u, fid).await;
+                        format!("{}/tgsuniq/{u}", self.server_root)
+                    } else {
+                        format!("{}/tgs/{fid}", self.server_root)
+                    };
+                    prepend_bridging_prefix(
+                        &mut result.bridging_prefix,
+                        &format!("[{emoji} TGS 贴纸] {preview_url} "),
+                    );
+                } else {
+                    let is_video = st.get("is_video").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let mime = if is_video { "video/webm" } else { "image/jpeg" };
+                    let url = self.file_id_to_url(fid, uniq, mime, false).await;
+                    prepend_bridging_prefix(&mut result.bridging_prefix, &format!("[{emoji} 贴纸] "));
+                    result.media = Some(GenericMedia {
+                        media_type: MediaType::Sticker,
+                        url,
+                        thumbnail: extract_thumbnail(st, self).await,
+                        mime_type: mime.to_string(),
+                        size: st.get("file_size").and_then(|v| v.as_u64()).unwrap_or(0),
+                        width: st.get("width").and_then(|v| v.as_u64()).map(|w| w as u32),
+                        height: st.get("height").and_then(|v| v.as_u64()).map(|h| h as u32),
+                        telegram_file_id: Some(fid.to_string()),
+                        is_animation: None,
+                        raw_data: None,
+                    });
+                }
+            }
+        } else if let Some(v) = video {
+            if let Some(fid) = v.get("file_id").and_then(|x| x.as_str()) {
+                let uniq = v.get("file_unique_id").and_then(|x| x.as_str());
+                let mime = v
+                    .get("mime_type")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("video/mp4");
+                let url = self.file_id_to_url(fid, uniq, mime, false).await;
+                prepend_bridging_prefix(&mut result.bridging_prefix, "[视频] ");
+                result.media = Some(GenericMedia {
+                    media_type: MediaType::Video,
+                    url,
+                    thumbnail: extract_thumbnail(v, self).await,
+                    mime_type: mime.to_string(),
+                    size: v.get("file_size").and_then(|x| x.as_u64()).unwrap_or(0),
+                    width: v.get("width").and_then(|x| x.as_u64()).map(|w| w as u32),
+                    height: v.get("height").and_then(|x| x.as_u64()).map(|h| h as u32),
+                    telegram_file_id: None,
+                    is_animation: if msg.get("animation").is_some() {
+                        Some(true)
+                    } else {
+                        None
+                    },
+                    raw_data: None,
+                });
+            }
+        } else if let Some(p) = photo {
+            if let Some(fid) = p.get("file_id").and_then(|x| x.as_str()) {
+                let uniq = p.get("file_unique_id").and_then(|x| x.as_str());
+                let url = self.file_id_to_url(fid, uniq, "image/jpeg", false).await;
+                prepend_bridging_prefix(&mut result.bridging_prefix, "[图片] ");
+                result.media = Some(GenericMedia {
+                    media_type: MediaType::Photo,
+                    url,
+                    thumbnail: None,
+                    mime_type: "image/jpeg".to_string(),
+                    size: p.get("file_size").and_then(|x| x.as_u64()).unwrap_or(0),
+                    width: p.get("width").and_then(|x| x.as_u64()).map(|w| w as u32),
+                    height: p.get("height").and_then(|x| x.as_u64()).map(|h| h as u32),
+                    telegram_file_id: None,
+                    is_animation: None,
+                    raw_data: None,
+                });
+            }
+        } else if let Some(d) = document {
+            if let Some(fid) = d.get("file_id").and_then(|x| x.as_str()) {
+                let uniq = d.get("file_unique_id").and_then(|x| x.as_str());
+                let mime = d
+                    .get("mime_type")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("application/octet-stream");
+                let url = self.file_id_to_url(fid, uniq, mime, false).await;
+                prepend_bridging_prefix(&mut result.bridging_prefix, "[文件] ");
+                result.media = Some(GenericMedia {
+                    media_type: MediaType::File,
+                    url,
+                    thumbnail: extract_thumbnail(d, self).await,
+                    mime_type: mime.to_string(),
+                    size: d.get("file_size").and_then(|x| x.as_u64()).unwrap_or(0),
+                    width: None,
+                    height: None,
+                    telegram_file_id: None,
+                    is_animation: None,
+                    raw_data: None,
+                });
+            }
+        }
+
+        result
+    }
+}
+
+struct MultipartUpload<'a> {
+    method: &'a str,
+    field_name: &'a str,
+    chat_id: &'a str,
+    data: Vec<u8>,
+    filename: String,
+    caption: Option<&'a str>,
+    reply_to: Option<i64>,
+}
+
+async fn extract_thumbnail(att: &Value, client: &TelegramBotClient) -> Option<GenericMediaThumbnail> {
+    let thumb = att.get("thumbnail")?;
+    let fid = thumb.get("file_id")?.as_str()?;
+    let uniq = thumb.get("file_unique_id").and_then(|v| v.as_str());
+    let url = client.file_id_to_url(fid, uniq, "image/jpeg", false).await;
+    Some(GenericMediaThumbnail {
+        url,
+        width: thumb.get("width").and_then(|v| v.as_u64()).map(|w| w as u32),
+        height: thumb
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .map(|h| h as u32),
+        size: thumb.get("file_size").and_then(|v| v.as_u64()),
+        mime_type: "image/jpeg".to_string(),
+        raw_data: None,
+    })
+}
+
+fn get_user_display_name(user: Option<&Value>) -> String {
+    let Some(u) = user else {
+        return String::new();
+    };
+    let first = u.get("first_name").and_then(|v| v.as_str()).unwrap_or("");
+    let last = u.get("last_name").and_then(|v| v.as_str()).unwrap_or("");
+    format!("{first} {last}").trim().to_string()
+}
+
+fn get_user_link(user: Option<&Value>) -> Option<String> {
+    let u = user?;
+    if let Some(username) = u.get("username").and_then(|v| v.as_str()) {
+        return Some(format!("https://t.me/{username}"));
+    }
+    u.get("id")
+        .and_then(|v| v.as_i64())
+        .map(|id| format!("tg://user?id={id}"))
+}
+
+fn transform_entity(
+    e: &Value,
+    text: &str,
+    server_root: &str,
+) -> Option<GenericMessageEntity> {
+    let etype = e.get("type")?.as_str()?;
+    let offset = e.get("offset")?.as_u64()? as usize;
+    let length = e.get("length")?.as_u64()? as usize;
+    match etype {
+        "bold" | "italic" | "underline" | "strikethrough" | "blockquote" | "code" | "pre" => {
+            Some(GenericMessageEntity {
+                entity_type: etype.to_string(),
+                offset,
+                length,
+                url: None,
+                code_language: e
+                    .get("language")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
+            })
+        }
+        "expandable_blockquote" => Some(GenericMessageEntity {
+            entity_type: "blockquote".to_string(),
+            offset,
+            length,
+            url: None,
+            code_language: None,
+        }),
+        "text_link" => Some(GenericMessageEntity {
+            entity_type: "link".to_string(),
+            offset,
+            length,
+            url: e.get("url").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+            code_language: None,
+        }),
+        "text_mention" => Some(GenericMessageEntity {
+            entity_type: "mention".to_string(),
+            offset,
+            length,
+            url: get_user_link(e.get("user")),
+            code_language: None,
+        }),
+        "custom_emoji" => Some(GenericMessageEntity {
+            entity_type: "link".to_string(),
+            offset,
+            length,
+            url: e
+                .get("custom_emoji_id")
+                .and_then(|v| v.as_str())
+                .map(|id| format!("{server_root}/tgmoji/{id}")),
+            code_language: None,
+        }),
+        "url" | "mention" => {
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let end = (offset + length).min(utf16.len());
+            let sub = if offset < end {
+                String::from_utf16_lossy(&utf16[offset..end])
+            } else {
+                String::new()
+            };
+            let url = if etype == "url" {
+                sub
+            } else {
+                format!("https://t.me/{}", sub.trim_start_matches('@'))
+            };
+            Some(GenericMessageEntity {
+                entity_type: if etype == "url" { "link" } else { "mention" }.to_string(),
+                offset,
+                length,
+                url: Some(url),
+                code_language: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn to_telegram_entities(entities: Option<&[GenericMessageEntity]>) -> Option<Vec<Value>> {
+    entities.map(|list| {
+        list.iter()
+            .map(|e| {
+                let tg_type = match e.entity_type.as_str() {
+                    "link" | "mention" => "text_link",
+                    other => other,
+                };
+                let mut obj = json!({
+                    "type": tg_type,
+                    "offset": e.offset,
+                    "length": e.length,
+                });
+                if let Some(url) = &e.url {
+                    obj["url"] = json!(url);
+                }
+                if let Some(lang) = &e.code_language {
+                    obj["language"] = json!(lang);
+                }
+                obj
+            })
+            .collect()
+    })
+}
+
+#[async_trait]
+impl GenericClient for TelegramBotClient {
+    fn name(&self) -> &'static str {
+        "telegram"
+    }
+
+    async fn start(&self, tx: mpsc::UnboundedSender<ClientEvent>) -> Result<()> {
+        if self.token.trim().is_empty() {
+            return Ok(());
+        }
+        let me = self.call_api("getMe", &json!({})).await?;
+        if let Some(id) = me.get("id").and_then(|v| v.as_i64()) {
+            *self.self_user_id.lock().await = Some(id);
+        }
+
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        *self.stop_tx.lock().await = Some(stop_tx);
+
+        let token = self.token.clone();
+        let api_root = self.api_root.clone();
+        let server_root = self.server_root.clone();
+        let db = self.db.clone();
+        let poller_client = TelegramBotClient::with_api_root(token, api_root, server_root, db);
+
+        tokio::spawn(async move {
+            let mut offset: i64 = 0;
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                let payload = json!({
+                    "offset": offset,
+                    "timeout": 25,
+                    "allowed_updates": ["message", "edited_message", "chat_member", "poll", "message_reaction"]
+                });
+                let updates = tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    res = poller_client.call_api("getUpdates", &payload) => res,
+                };
+                match updates {
+                    Ok(Value::Array(items)) => {
+                        let now_sec = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        for u in items {
+                            if let Some(uid) = u.get("update_id").and_then(|v| v.as_i64()) {
+                                offset = uid + 1;
+                            }
+                            if let Some(msg) = u.get("message") {
+                                let msg_date = msg.get("date").and_then(|v| v.as_i64()).unwrap_or(0);
+                                if msg_date < now_sec - 10 {
+                                    continue;
+                                }
+                                let gm = poller_client.transform_message(msg).await;
+                                let _ = tx.send(ClientEvent::Message(gm));
+                            } else if let Some(edited) = u.get("edited_message") {
+                                let gm = poller_client.transform_message(edited).await;
+                                let _ = tx.send(ClientEvent::EditMessage(gm));
+                            } else if let Some(react) = u.get("message_reaction") {
+                                emit_telegram_reactions(react, &poller_client.server_root, &tx);
+                            } else if let Some(cm) = u.get("chat_member") {
+                                emit_telegram_chat_member_tag_change(cm, &tx);
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!("[TelegramBotClient] getUpdates error: {err:#}");
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    async fn stop(&self) -> Result<()> {
+        if let Some(tx) = self.stop_tx.lock().await.take() {
+            let _ = tx.send(true);
+        }
+        Ok(())
+    }
+
+    async fn send_message(&self, mut message: MessageToSend) -> Result<GenericMessage> {
+        if let Some(name) = message
+            .bridged_message
+            .as_ref()
+            .and_then(|b| b.user_display_name.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            prepend_bridging_prefix(&mut message.bridging_prefix, &format!("{name}: "));
+            apply_bridging_prefix(
+                &mut message.text,
+                &mut message.entities,
+                &mut message.bridging_prefix,
+            );
+        }
+
+        let reply_id = message
+            .message_id_replied
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok());
+        let tg_entities = to_telegram_entities(message.entities.as_deref());
+
+        let (method, field) = match message.media.as_ref() {
+            Some(m) => match m.media_type {
+                MediaType::Sticker => ("sendSticker", "sticker"),
+                MediaType::Photo if m.size < 5_000_000 => ("sendPhoto", "photo"),
+                MediaType::Photo | MediaType::File => ("sendDocument", "document"),
+                MediaType::Video => ("sendVideo", "video"),
+            },
+            None => ("sendMessage", "text"),
+        };
+
+        let mut payload = json!({
+            "chat_id": message.chat_id,
+            "disable_notification": true,
+        });
+        if let Some(r) = reply_id {
+            payload["reply_to_message_id"] = json!(r);
+        }
+        if let Some(media) = &message.media {
+            let content = media
+                .telegram_file_id
+                .as_deref()
+                .unwrap_or(media.url.as_str());
+            payload[field] = json!(content);
+            if method != "sendSticker" {
+                payload["caption"] = json!(message.text);
+                if let Some(ents) = &tg_entities {
+                    payload["caption_entities"] = json!(ents);
+                }
+            }
+        } else {
+            payload["text"] = json!(message.text);
+            if let Some(ents) = &tg_entities {
+                payload["entities"] = json!(ents);
+            }
+        }
+        if let Some(Value::Object(extra)) = &message.platform_message_extra {
+            if let Some(obj) = payload.as_object_mut() {
+                for (k, v) in extra {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+
+        let mut fell_back_to_text = false;
+        let sent = match self.call_api(method, &payload).await {
+            Ok(v) => v,
+            Err(err) if message.media.is_some() && Self::is_remote_url_fetch_error(&err) => {
+                let media = message.media.as_ref().unwrap();
+                let mut uploaded = None;
+                if let Some(raw) = media.raw_data.clone() {
+                    let ext = mime_guess::get_mime_extensions_str(&media.mime_type)
+                        .and_then(|e| e.first().copied())
+                        .unwrap_or("bin");
+                    let caption = if method == "sendSticker" {
+                        None
+                    } else {
+                        Some(message.text.as_str())
+                    };
+                    if let Ok(v) = self
+                        .upload_media_multipart(MultipartUpload {
+                            method,
+                            field_name: field,
+                            chat_id: &message.chat_id,
+                            data: raw,
+                            filename: format!("media.{ext}"),
+                            caption,
+                            reply_to: reply_id,
+                        })
+                        .await
+                    {
+                        uploaded = Some(v);
+                    }
+                }
+                match uploaded {
+                    Some(v) => v,
+                    None => {
+                        fell_back_to_text = true;
+                        let fallback_text = format!("{} {}", message.text, media.url)
+                            .trim()
+                            .to_string();
+                        let mut fb = json!({
+                            "chat_id": message.chat_id,
+                            "text": fallback_text,
+                            "disable_notification": true,
+                        });
+                        if let Some(r) = reply_id {
+                            fb["reply_to_message_id"] = json!(r);
+                        }
+                        if let Some(ents) = &tg_entities {
+                            fb["entities"] = json!(ents);
+                        }
+                        self.call_api("sendMessage", &fb).await?
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        };
+
+        let mut result = self.transform_message(&sent).await;
+        if message
+            .media
+            .as_ref()
+            .is_some_and(|m| m.media_type == MediaType::Sticker)
+            && !fell_back_to_text
+        {
+            let mut text_payload = json!({
+                "chat_id": message.chat_id,
+                "text": message.text,
+                "disable_notification": true,
+            });
+            if let Some(r) = reply_id {
+                text_payload["reply_to_message_id"] = json!(r);
+            }
+            let second = self.call_api("sendMessage", &text_payload).await?;
+            result.media_message_id = Some(result.message_id.clone());
+            if let Some(second_id) = second.get("message_id").and_then(|v| v.as_i64()) {
+                result.message_id = second_id.to_string();
+            }
+        }
+        Ok(result)
+    }
+
+    async fn edit_message(&self, mut message: MessageToEdit) -> Result<()> {
+        if let Some(name) = message
+            .bridged_message
+            .as_ref()
+            .and_then(|b| b.user_display_name.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            prepend_bridging_prefix(&mut message.bridging_prefix, &format!("{name}: "));
+            apply_bridging_prefix(
+                &mut message.text,
+                &mut message.entities,
+                &mut message.bridging_prefix,
+            );
+        }
+        let msg_id = message.message_id.parse::<i64>()?;
+        let tg_entities = to_telegram_entities(message.entities.as_deref());
+        if let Some(media) = message.media {
+            if media.media_type == MediaType::Sticker {
+                return Ok(());
+            }
+            let media_type = match media.media_type {
+                MediaType::Photo => "photo",
+                MediaType::Video => "video",
+                MediaType::File | MediaType::Sticker => "document",
+            };
+            let mut media_obj = json!({
+                "type": media_type,
+                "media": media.url,
+                "caption": message.text,
+            });
+            if let Some(ents) = tg_entities {
+                media_obj["caption_entities"] = json!(ents);
+            }
+            self.call_api(
+                "editMessageMedia",
+                &json!({
+                    "chat_id": message.chat_id,
+                    "message_id": msg_id,
+                    "media": media_obj
+                }),
+            )
+            .await?;
+        } else {
+            let mut payload = json!({
+                "chat_id": message.chat_id,
+                "message_id": msg_id,
+                "text": message.text,
+            });
+            if let Some(ents) = tg_entities {
+                payload["entities"] = json!(ents);
+            }
+            self.call_api("editMessageText", &payload).await?;
+        }
+        Ok(())
+    }
+
+    async fn delete_message(&self, chat_id: &str, message_id: &str) -> Result<()> {
+        let msg_id = message_id.parse::<i64>()?;
+        self.call_api(
+            "deleteMessage",
+            &json!({ "chat_id": chat_id, "message_id": msg_id }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn apply_reaction(&self, reaction: GenericMessageReaction) -> Result<()> {
+        let key = format!("{}|{}", reaction.chat_id, reaction.message_id);
+        let msg_id = reaction.message_id.parse::<i64>()?;
+        let reactions_payload = if reaction.is_retracted.unwrap_or(false) {
+            let last = self.reactions.lock().await.remove(&key, &reaction.reaction);
+            match last {
+                Some(emoji) => json!([{ "type": "emoji", "emoji": to_telegram_reaction_emoji(&emoji) }]),
+                None => json!([]),
+            }
+        } else {
+            self.reactions
+                .lock()
+                .await
+                .push(&key, &reaction.reaction, Duration::from_secs(3600));
+            json!([{ "type": "emoji", "emoji": to_telegram_reaction_emoji(&reaction.reaction) }])
+        };
+        self.call_api(
+            "setMessageReaction",
+            &json!({
+                "chat_id": reaction.chat_id,
+                "message_id": msg_id,
+                "reaction": reactions_payload,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn set_command_list(&self, commands: &[BotCommandSpec]) -> Result<()> {
+        let list: Vec<Value> = commands
+            .iter()
+            .map(|c| json!({ "command": c.command, "description": c.description }))
+            .collect();
+        self.call_api("setMyCommands", &json!({ "commands": list }))
+            .await?;
+        Ok(())
+    }
+
+    async fn get_chat_title(&self, chat_id: &str) -> Result<Option<String>> {
+        let chat = self.call_api("getChat", &json!({ "chat_id": chat_id })).await?;
+        let title = chat
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                let name = get_user_display_name(Some(&chat));
+                if name.is_empty() { None } else { Some(name) }
+            })
+            .or_else(|| {
+                chat.get("username")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+            });
+        Ok(title.filter(|s| !s.trim().is_empty()))
+    }
+
+    fn is_possibly_kicked_error(&self, error: &anyhow::Error) -> bool {
+        let Some(tg_err) = error.downcast_ref::<TelegramApiError>() else {
+            return false;
+        };
+        let lower = tg_err.description.to_ascii_lowercase();
+        if tg_err.error_code == 403 {
+            return [
+                "bot was kicked",
+                "bot is not a member",
+                "chat was deleted",
+                "group chat was deactivated",
+                "bot was blocked",
+            ]
+            .iter()
+            .any(|p| lower.contains(p));
+        }
+        if tg_err.error_code == 400 {
+            return lower.contains("chat not found")
+                || lower.contains("group chat was upgraded to a supergroup");
+        }
+        false
+    }
+
+    async fn verify_removed_from_chat(&self, chat_id: &str, _error: &anyhow::Error) -> bool {
+        let self_id = {
+            let mut guard = self.self_user_id.lock().await;
+            if let Some(id) = *guard {
+                id
+            } else {
+                let Ok(me) = self.call_api("getMe", &json!({})).await else {
+                    return false;
+                };
+                let Some(id) = me.get("id").and_then(|v| v.as_i64()) else {
+                    return false;
+                };
+                *guard = Some(id);
+                id
+            }
+        };
+        match self
+            .call_api(
+                "getChatMember",
+                &json!({ "chat_id": chat_id, "user_id": self_id }),
+            )
+            .await
+        {
+            Ok(member) => matches!(
+                member.get("status").and_then(|v| v.as_str()),
+                Some("left" | "kicked")
+            ),
+            Err(err) => self.is_possibly_kicked_error(&err),
+        }
+    }
+}
+
+fn emit_telegram_reactions(
+    react: &Value,
+    server_root: &str,
+    tx: &mpsc::UnboundedSender<ClientEvent>,
+) {
+    let chat_id = react
+        .pointer("/chat/id")
+        .and_then(|v| v.as_i64())
+        .map(|i| i.to_string())
+        .unwrap_or_default();
+    let message_id = react
+        .get("message_id")
+        .and_then(|v| v.as_i64())
+        .map(|i| i.to_string())
+        .unwrap_or_default();
+    let user = react.get("user");
+    let user_id = user
+        .and_then(|u| u.get("id"))
+        .and_then(|v| v.as_i64())
+        .map(|i| i.to_string());
+    let display_name = get_user_display_name(user);
+    let old_list = react
+        .get("old_reaction")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let new_list = react
+        .get("new_reaction")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    for item in old_list.iter().filter(|r| !new_list.contains(r)) {
+        let emoji = item
+            .get("emoji")
+            .and_then(|v| v.as_str())
+            .unwrap_or("👀")
+            .to_string();
+        let _ = tx.send(ClientEvent::Reaction(GenericMessageReaction {
+            client_name: "telegram".to_string(),
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+            user_id: user_id.clone(),
+            reaction: emoji,
+            is_retracted: Some(true),
+            ..Default::default()
+        }));
+    }
+    for item in new_list.iter().filter(|r| !old_list.contains(r)) {
+        let is_custom = item.get("type").and_then(|v| v.as_str()) == Some("custom_emoji");
+        let emoji = item
+            .get("emoji")
+            .and_then(|v| v.as_str())
+            .unwrap_or("👀")
+            .to_string();
+        let custom_url = if is_custom {
+            item.get("custom_emoji_id")
+                .and_then(|v| v.as_str())
+                .map(|id| format!("{server_root}/tgmoji/{id}"))
+        } else {
+            None
+        };
+        let _ = tx.send(ClientEvent::Reaction(GenericMessageReaction {
+            client_name: "telegram".to_string(),
+            chat_id: chat_id.clone(),
+            message_id: message_id.clone(),
+            user_id: user_id.clone(),
+            user_display_name: Some(display_name.clone()),
+            reaction: emoji,
+            custom_reaction_url: custom_url,
+            is_retracted: None,
+        }));
+    }
+}
+
+fn emit_telegram_chat_member_tag_change(
+    cm: &Value,
+    tx: &mpsc::UnboundedSender<ClientEvent>,
+) {
+    let Some(chat_id) = cm
+        .pointer("/chat/id")
+        .and_then(|v| v.as_i64())
+        .map(|i| i.to_string())
+    else {
+        return;
+    };
+    let old_tag = cm
+        .pointer("/old_chat_member/tag")
+        .or_else(|| cm.pointer("/old_chat_member/custom_title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let new_tag = cm
+        .pointer("/new_chat_member/tag")
+        .or_else(|| cm.pointer("/new_chat_member/custom_title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if old_tag == new_tag {
+        return;
+    }
+    let actor = get_user_display_name(cm.get("from"));
+    let target = get_user_display_name(cm.pointer("/new_chat_member/user"));
+    let text = if new_tag.is_empty() {
+        format!("{actor} 移除了 {target} 的头衔（原：{old_tag}）。")
+    } else if old_tag.is_empty() {
+        format!("{actor} 将 {target} 的头衔设置为「{new_tag}」。")
+    } else {
+        format!("{actor} 将 {target} 的头衔从「{old_tag}」更改为「{new_tag}」。")
+    };
+    let _ = tx.send(ClientEvent::BotMessage(MessageToSend {
+        client_name: "telegram".to_string(),
+        chat_id,
+        text,
+        ..Default::default()
+    }));
+}
