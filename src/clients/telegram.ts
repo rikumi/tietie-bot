@@ -49,6 +49,7 @@ const telegramApiAgent = new https.Agent({ keepAlive: true, autoSelectFamilyAtte
 export class TelegramBotClient extends EventEmitter implements GenericClient<Message, User, any> {
   public bot: Telegraf<Context<Update>> = new Telegraf(config.telegram.token, { telegram: { agent: telegramApiAgent } });
   private reactions = new ReactionStack();
+  private selfUserId?: number;
 
   public constructor() {
     super();
@@ -207,6 +208,32 @@ export class TelegramBotClient extends EventEmitter implements GenericClient<Mes
     const chat: any = await this.bot.telegram.getChat(chatId);
     const title = chat?.title || [chat?.first_name, chat?.last_name].filter(Boolean).join(' ') || chat?.username;
     return typeof title === 'string' && title.trim() ? title.trim() : undefined;
+  }
+
+  public isPossiblyKickedError(error: unknown): boolean {
+    const e: any = error;
+    const code = e?.response?.error_code;
+    const desc = String(e?.response?.description ?? e?.message ?? '');
+    if (code === 403) {
+      return /bot was kicked|bot is not a member|chat was deleted|group chat was deactivated|bot was blocked/i.test(desc);
+    }
+    if (code === 400) {
+      return /chat not found|group chat was upgraded to a supergroup/i.test(desc);
+    }
+    return false;
+  }
+
+  public async verifyRemovedFromChat(chatId: string): Promise<boolean> {
+    try {
+      if (!this.selfUserId) {
+        const me = await this.bot.telegram.getMe();
+        this.selfUserId = me.id;
+      }
+      const member = await this.bot.telegram.getChatMember(chatId, this.selfUserId);
+      return member.status === 'left' || member.status === 'kicked';
+    } catch (e: any) {
+      return this.isPossiblyKickedError(e);
+    }
   }
 
   public async transformMessage(message: Message): Promise<GenericMessage> {

@@ -1184,3 +1184,104 @@ test('bridge-v2: connected-component migration, locked concurrent group merges, 
     await bridgeDb.removeBridge(c, id);
   }
 });
+
+test('bridge-v2 kicked-chat handling: verifies platform membership, notifies peers, removes kicked chat, and avoids false positives', async () => {
+  const { DefaultClientSet } = await import('../src/clients');
+  const { TelegramBotClient } = await import('../src/clients/telegram');
+  const { DiscordUserBotClient } = await import('../src/clients/discord');
+  const { MatrixUserBotClient } = await import('../src/clients/matrix');
+  const bridgeDb = await import('../src/database/bridge');
+  await bridgeDb.init();
+
+  // 1. Platform-specific error classifiers & verifiers
+  const tg = new TelegramBotClient();
+  assert.equal(tg.isPossiblyKickedError({ response: { error_code: 403, description: 'Forbidden: bot was kicked from the group chat' } }), true);
+  assert.equal(tg.isPossiblyKickedError({ response: { error_code: 400, description: 'Bad Request: group chat was upgraded to a supergroup chat' } }), true);
+  assert.equal(tg.isPossiblyKickedError({ response: { error_code: 429, description: 'Too Many Requests' } }), false);
+  (tg as any).bot = {
+    telegram: {
+      async getMe() { return { id: 999 }; },
+      async getChatMember(chatId: string) {
+        if (chatId === '-100-still-in') return { status: 'restricted' };
+        if (chatId === '-100-left') return { status: 'kicked' };
+        const err: any = new Error('Forbidden');
+        err.response = { error_code: 403, description: 'Forbidden: bot was kicked from the group chat' };
+        throw err;
+      },
+    },
+  };
+  assert.equal(await tg.verifyRemovedFromChat('-100-still-in'), false);
+  assert.equal(await tg.verifyRemovedFromChat('-100-left'), true);
+  assert.equal(await tg.verifyRemovedFromChat('-4028005184'), true);
+
+  const dc = new DiscordUserBotClient();
+  assert.equal(dc.isPossiblyKickedError(new Error('Discord REST POST channels/1/messages failed (HTTP 403): {"message": "缺少权限", "code": 50001}')), true);
+  assert.equal(dc.isPossiblyKickedError(new Error('Discord REST POST channels/1/messages failed (HTTP 404): {"message": "未知频道", "code": 10003}')), true);
+  assert.equal(dc.isPossiblyKickedError(new Error('Discord REST POST channels/1/messages failed (HTTP 403): {"message": "Missing Permissions", "code": 50013}')), false);
+
+  const mx = new MatrixUserBotClient();
+  assert.equal(mx.isPossiblyKickedError({ errcode: 'M_FORBIDDEN', error: 'User not in room' }), true);
+  assert.equal(mx.isPossiblyKickedError({ errcode: 'M_LIMIT_EXCEEDED', error: 'Too Many Requests' }), false);
+  (mx as any).bot = { async getJoinedRooms() { return ['!still:matrix.org']; } };
+  assert.equal(await mx.verifyRemovedFromChat('!still:matrix.org'), false);
+  assert.equal(await mx.verifyRemovedFromChat('!kicked:matrix.org'), true);
+
+  // 2. End-to-end DefaultClientSet: confirmed kicked -> notifies peers & removes from bridge_v2
+  await bridgeDb.registerBridge('kickA', '1', 'kickB', '2');
+  await bridgeDb.registerBridge('kickB', '2', 'kickC', '3');
+  const set = new DefaultClientSet();
+  const sentA: any[] = [];
+  const sentB: any[] = [];
+  let sendAttemptsC = 0;
+
+  class NormalStub extends EventEmitter {
+    constructor(private out: any[]) { super(); }
+    async start() {}
+    async stop() {}
+    async sendMessage(m: any) { this.out.push(m); return { ...m, userId: 'bot', messageId: `m-${this.out.length}` }; }
+    async editMessage() {}
+  }
+  class KickedStub extends EventEmitter {
+    constructor(private confirmRemoved: boolean) { super(); }
+    async start() {}
+    async stop() {}
+    async sendMessage(): Promise<any> { sendAttemptsC++; throw new Error('kicked!'); }
+    async editMessage() {}
+    isPossiblyKickedError() { return true; }
+    async verifyRemovedFromChat() { return this.confirmRemoved; }
+  }
+
+  set.clients.set('kickA', new NormalStub(sentA) as any);
+  set.clients.set('kickB', new NormalStub(sentB) as any);
+  set.clients.set('kickC', new KickedStub(true) as any);
+
+  await set.bridgeMessage({
+    clientName: 'kickA', chatId: '1', userId: 'u1', userDisplayName: 'Alice', messageId: 'msg-1', text: 'hello',
+  });
+  assert.equal(sendAttemptsC, 1);
+  assert.equal(await bridgeDb.getBridgeGroup('kickC', '3'), undefined);
+  assert.equal((await bridgeDb.getBridgeGroup('kickA', '1'))?.members.length, 2);
+  assert.ok(sentA.some((m) => m.text.includes('kickC: 3') && m.text.includes('移出当前桥接组')));
+  assert.ok(sentB.some((m) => m.text.includes('kickC: 3') && m.text.includes('移出当前桥接组')));
+
+  // Next message from A no longer tries to bridge to kicked C
+  await set.bridgeMessage({
+    clientName: 'kickA', chatId: '1', userId: 'u1', userDisplayName: 'Alice', messageId: 'msg-2', text: 'hello again',
+  });
+  assert.equal(sendAttemptsC, 1);
+
+  // 3. False positive protection: verifyRemovedFromChat === false preserves bridge & sends no notice
+  await bridgeDb.registerBridge('keepX', '1', 'keepY', '2');
+  const sentX: any[] = [];
+  set.clients.set('keepX', new NormalStub(sentX) as any);
+  set.clients.set('keepY', new KickedStub(false) as any);
+  await set.bridgeMessage({
+    clientName: 'keepX', chatId: '1', userId: 'u1', userDisplayName: 'Alice', messageId: 'msg-3', text: 'test',
+  });
+  assert.equal((await bridgeDb.getBridgeGroup('keepY', '2'))?.members.length, 2);
+  assert.equal(sentX.length, 0);
+
+  for (const [c, id] of [['kickA', '1'], ['kickB', '2'], ['keepX', '1'], ['keepY', '2']]) {
+    await bridgeDb.removeBridge(c, id);
+  }
+});

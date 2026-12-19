@@ -80,6 +80,8 @@ export interface GenericClient<_T = any, _U = any, _V = {}> {
   callOtherBotCommand?(text: string, chatId: string): Promise<void>;
   setCommandList?(commandList: { command: string; description: string }[]): Promise<void>;
   getChatTitle?(chatId: string): Promise<string | undefined>;
+  isPossiblyKickedError?(error: unknown): boolean;
+  verifyRemovedFromChat?(chatId: string, error?: unknown): Promise<boolean>;
 }
 
 export interface MessageToSend {

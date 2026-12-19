@@ -57,6 +57,24 @@ export class MatrixUserBotClient extends EventEmitter implements GenericClient<a
     return undefined;
   }
 
+  public isPossiblyKickedError(error: unknown): boolean {
+    const e: any = error;
+    const errcode = e?.errcode ?? e?.body?.errcode;
+    const desc = String(e?.error ?? e?.body?.error ?? e?.message ?? '');
+    if (errcode === 'M_NOT_FOUND') return true;
+    return errcode === 'M_FORBIDDEN' && /not in room|not a member|kicked|banned/i.test(desc);
+  }
+
+  public async verifyRemovedFromChat(chatId: string): Promise<boolean> {
+    if (!this.bot) return false;
+    try {
+      const joined = await this.bot.getJoinedRooms();
+      return Array.isArray(joined) && !joined.includes(chatId);
+    } catch {
+      return false;
+    }
+  }
+
   private applyPrefix(message: MessageToSend) {
     if (message.bridgedMessage?.userDisplayName) {
       prependMessageBridgingPrefix(message, `${message.bridgedMessage.userDisplayName}: `);

@@ -132,6 +132,21 @@ export class DiscordBotClient extends EventEmitter implements GenericClient {
     return channel.name || undefined;
   }
 
+  public isPossiblyKickedError(error: unknown): boolean {
+    const e: any = error;
+    return e?.code === 50001 || e?.code === 10003;
+  }
+
+  public async verifyRemovedFromChat(chatId: string): Promise<boolean> {
+    if (!this.client) return false;
+    try {
+      const channel = await this.client.channels.fetch(chatId, { force: true });
+      return !channel;
+    } catch (e) {
+      return this.isPossiblyKickedError(e);
+    }
+  }
+
   public getInviteLink() {
     return `https://discordapp.com/oauth2/authorize?client_id=${config['discord-bot'].clientId}&permissions=8533303838112832&scope=bot`;
   }

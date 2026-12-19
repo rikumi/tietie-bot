@@ -1,4 +1,4 @@
-import { getBridgedChats } from 'src/database/bridge';
+import { getBridgedChats, removeBridge } from 'src/database/bridge';
 import {
   applyMessageBridgingPrefix, prependMessageBridgingPrefix,
   type GenericClient, type GenericMessage, type GenericMessageReaction, type MessageToEdit, type MessageToSend,
@@ -19,6 +19,7 @@ interface BridgedMessageGroup {
 export class DefaultClientSet extends EventEmitter {
   public readonly clients = new Map<string, GenericClient>();
   private messageGroups = new Map<string, BridgedMessageGroup>();
+  private handlingRemovedChats = new Set<string>();
   public static readonly CLIENT_NAMES = ['telegram', 'discord', 'discord-bot', 'matrix', 'twitter'] as const;
 
   public async start() {
@@ -76,6 +77,7 @@ export class DefaultClientSet extends EventEmitter {
         return toMessage;
       } catch (e) {
         console.error(`[DefaultClientSet] Failed to bridge message to ${toClientName}:${toChatId}`, e);
+        await this.handlePossibleRemovedChat(toClientName, toChatId, toClient, e);
       }
     });
     return results.filter(Boolean) as GenericMessage[];
@@ -97,6 +99,7 @@ export class DefaultClientSet extends EventEmitter {
         });
       } catch (e) {
         console.error(`[DefaultClientSet] Failed to bridge edit to ${toClientName}:${toChatId}`, e);
+        await this.handlePossibleRemovedChat(toClientName, toChatId, toClient, e);
       }
     });
   }
@@ -117,6 +120,7 @@ export class DefaultClientSet extends EventEmitter {
         await toClient.applyReaction?.({ ...fromReaction, chatId: toChatId, messageId: toMessageId });
       } catch (e) {
         console.error(`[DefaultClientSet] Failed to bridge reaction to ${toClientName}:${toChatId}`, e);
+        await this.handlePossibleRemovedChat(toClientName, toChatId, toClient, e);
       }
     });
   }
@@ -124,7 +128,13 @@ export class DefaultClientSet extends EventEmitter {
   public async sendBotMessage(message: MessageToSend) {
     const client = this.clients.get(message.clientName);
     if (!client) return;
-    const sent = await client.sendMessage(message);
+    let sent: GenericMessage;
+    try {
+      sent = await client.sendMessage(message);
+    } catch (e) {
+      await this.handlePossibleRemovedChat(message.clientName, message.chatId, client, e);
+      throw e;
+    }
     return [sent, ...(await this.bridgeMessage({ ...sent, isServiceMessage: true, disableBridging: message.disableBridging }))];
   }
 
@@ -152,6 +162,7 @@ export class DefaultClientSet extends EventEmitter {
         await toClient.applyReaction?.({ clientName: toClientName, chatId: toChatId, messageId: targetId, reaction: emoji });
       } catch (e) {
         console.error(`[DefaultClientSet] Failed to react on ${toClientName}:${toChatId}`, e);
+        await this.handlePossibleRemovedChat(toClientName, toChatId, toClient, e);
       }
     });
   }
@@ -186,6 +197,53 @@ export class DefaultClientSet extends EventEmitter {
       return undefined;
     } finally {
       if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async handlePossibleRemovedChat(clientName: string, chatId: string, client: GenericClient, error: unknown): Promise<void> {
+    if (!client.isPossiblyKickedError?.(error) || !client.verifyRemovedFromChat) return;
+    const key = chatKey(clientName, chatId);
+    if (this.handlingRemovedChats.has(key)) return;
+    this.handlingRemovedChats.add(key);
+    try {
+      const confirmed = await client.verifyRemovedFromChat(chatId, error).catch(() => false);
+      if (!confirmed) {
+        console.warn(`[BridgeV2] 收到疑似被移出报错但经核验仍在会话或状态不确定，保留桥接: ${clientName}:${chatId}`);
+        return;
+      }
+      const peers = await getBridgedChats(clientName, chatId);
+      const title = await this.getChatTitle(clientName, chatId, 3000);
+      const { removed, dissolved } = await removeBridge(clientName, chatId);
+      if (!removed) return;
+
+      const label = `${clientName}: ${chatId}${title ? `「${title}」` : ''}`;
+      console.warn(`[BridgeV2] 已确认机器人不在会话 ${label} 中，已自动将其从桥接组移除${dissolved ? '（原桥接组已自动解散）' : ''}`);
+
+      const notice = [
+        `检测到机器人已不在会话 ${label} 中，已自动将该会话移出当前桥接组。`,
+        dissolved ? '原桥接组剩余会话不足 2 个，已自动解散。' : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      await Promise.allSettled(
+        peers.map(async (peer) => {
+          const peerClient = this.clients.get(peer.clientName);
+          if (!peerClient) return;
+          try {
+            await peerClient.sendMessage({
+              clientName: peer.clientName,
+              chatId: peer.chatId,
+              text: notice,
+              disableBridging: true,
+            });
+          } catch (notifyErr) {
+            console.warn(`[BridgeV2] 通知同组会话 ${peer.clientName}:${peer.chatId} 失败:`, (notifyErr as any)?.message ?? notifyErr);
+          }
+        }),
+      );
+    } finally {
+      this.handlingRemovedChats.delete(key);
     }
   }
 

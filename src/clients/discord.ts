@@ -188,6 +188,24 @@ export class DiscordUserBotClient extends EventEmitter implements GenericClient 
     return guildName ? `${guildName} / #${ch.name}` : `#${ch.name}`;
   }
 
+  public isPossiblyKickedError(error: unknown): boolean {
+    const msg = String((error as any)?.message ?? error ?? '');
+    return (
+      (/\(HTTP 403\)/.test(msg) && /"code"\s*:\s*50001\b/.test(msg)) ||
+      (/\(HTTP 404\)/.test(msg) && /"code"\s*:\s*10003\b/.test(msg))
+    );
+  }
+
+  public async verifyRemovedFromChat(chatId: string): Promise<boolean> {
+    if (!this.token) return false;
+    try {
+      await this.discordRequestJson<any>(`channels/${chatId}`, { method: 'GET' });
+      return false;
+    } catch (e) {
+      return this.isPossiblyKickedError(e);
+    }
+  }
+
   public async callOtherBotCommand(text: string, chatId: string): Promise<void> {
     const guildId = Array.from(this.guilds.values()).find((g: any) => g.channels?.some((c: any) => c.id === chatId))?.id;
     if (!guildId) return;
