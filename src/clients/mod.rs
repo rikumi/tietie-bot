@@ -99,6 +99,8 @@ pub struct GenericMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bridging_prefix: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_bridging_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sticker_preview: Option<GenericMediaThumbnail>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_service_message: Option<bool>,
@@ -146,6 +148,7 @@ pub struct MessageToSend {
     pub bridged_message: Option<Box<GenericMessage>>,
     pub entities: Option<Vec<GenericMessageEntity>>,
     pub bridging_prefix: Option<String>,
+    pub media_bridging_prefix: Option<String>,
     pub disable_bridging: bool,
     pub is_service_message: bool,
 }
@@ -160,6 +163,7 @@ pub struct MessageToEdit {
     pub media: Option<GenericMedia>,
     pub entities: Option<Vec<GenericMessageEntity>>,
     pub bridging_prefix: Option<String>,
+    pub media_bridging_prefix: Option<String>,
     pub bridged_message: Option<Box<GenericMessage>>,
     pub is_service_message: bool,
 }
@@ -234,6 +238,32 @@ pub fn apply_bridging_prefix(
             e.offset += delta;
         }
     }
+}
+
+/// Apply bridging prefixes right before sending/editing on a destination client.
+///
+/// Order of resulting text: `{sender_prefix}{bridging_prefix}{media_bridging_prefix}{text}`.
+/// Puppeted senders (e.g. Matrix federation puppets, Discord webhook puppets) set
+/// `include_media_prefix = false` when the media itself is delivered under the puppet's identity,
+/// so redundant `[图片]` / `[视频]` / `[贴纸]` / `[文件]` placeholders are omitted while
+/// non-media prefixes (such as `[转发]` or TGS links) are still preserved.
+pub fn apply_outgoing_prefixes(
+    text: &mut String,
+    entities: &mut Option<Vec<GenericMessageEntity>>,
+    bridging_prefix: &mut Option<String>,
+    media_bridging_prefix: &mut Option<String>,
+    sender_prefix: Option<&str>,
+    include_media_prefix: bool,
+) {
+    if include_media_prefix {
+        apply_bridging_prefix(text, entities, media_bridging_prefix);
+    } else {
+        *media_bridging_prefix = None;
+    }
+    if let Some(sender) = sender_prefix.filter(|s| !s.is_empty()) {
+        prepend_bridging_prefix(bridging_prefix, sender);
+    }
+    apply_bridging_prefix(text, entities, bridging_prefix);
 }
 
 pub fn render_entities<FEscape, FTag>(
@@ -473,15 +503,10 @@ impl ClientSet {
         Ok(out)
     }
 
-    pub async fn bridge_message(&self, mut from_message: GenericMessage) -> Vec<GenericMessage> {
+    pub async fn bridge_message(&self, from_message: GenericMessage) -> Vec<GenericMessage> {
         if from_message.disable_bridging.unwrap_or(false) {
             return Vec::new();
         }
-        apply_bridging_prefix(
-            &mut from_message.text,
-            &mut from_message.entities,
-            &mut from_message.bridging_prefix,
-        );
 
         let peers = match self
             .db
@@ -537,6 +562,8 @@ impl ClientSet {
                 media: from_message.media.clone(),
                 message_id_replied: to_reply,
                 entities: from_message.entities.clone(),
+                bridging_prefix: from_message.bridging_prefix.clone(),
+                media_bridging_prefix: from_message.media_bridging_prefix.clone(),
                 bridged_message: Some(Box::new(bridged_meta)),
                 is_service_message: from_message.is_service_message.unwrap_or(false),
                 ..Default::default()
@@ -628,9 +655,10 @@ impl ClientSet {
                 text: from_message.text.clone(),
                 media: from_message.media.clone(),
                 entities: from_message.entities.clone(),
+                bridging_prefix: from_message.bridging_prefix.clone(),
+                media_bridging_prefix: from_message.media_bridging_prefix.clone(),
                 bridged_message: Some(Box::new(bridged_meta)),
                 is_service_message: from_message.is_service_message.unwrap_or(false),
-                ..Default::default()
             };
             if let Err(err) = to_client.edit_message(edit).await {
                 self.emit_log(

@@ -13,9 +13,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::{
-    apply_bridging_prefix, prepend_bridging_prefix, ChatMembershipAction, ClientEvent,
-    GenericChatMember, GenericChatMemberEvent, GenericClient, GenericMedia, GenericMessage,
-    MediaType, MessageToEdit, MessageToSend,
+    apply_outgoing_prefixes, ChatMembershipAction, ClientEvent, GenericChatMember,
+    GenericChatMemberEvent, GenericClient, GenericMedia, GenericMessage, MediaType, MessageToEdit,
+    MessageToSend,
 };
 
 const DISCORD_API_V9: &str = "https://discord.com/api/v9";
@@ -623,19 +623,20 @@ impl GenericClient for DiscordUserBotClient {
     }
 
     async fn send_message(&self, mut message: MessageToSend) -> Result<GenericMessage> {
-        if let Some(handle) = message
+        let sender_prefix = message
             .bridged_message
             .as_ref()
             .and_then(|b| b.user_handle.as_deref().or(b.user_display_name.as_deref()))
             .filter(|s| !s.is_empty())
-        {
-            prepend_bridging_prefix(&mut message.bridging_prefix, &format!("{handle}: "));
-            apply_bridging_prefix(
-                &mut message.text,
-                &mut message.entities,
-                &mut message.bridging_prefix,
-            );
-        }
+            .map(|handle| format!("{handle}: "));
+        apply_outgoing_prefixes(
+            &mut message.text,
+            &mut message.entities,
+            &mut message.bridging_prefix,
+            &mut message.media_bridging_prefix,
+            sender_prefix.as_deref(),
+            true,
+        );
         let media_url = message.media.as_ref().map(|m| m.url.as_str()).unwrap_or("");
         let mut content = format!("{} {media_url}", message.text).trim().to_string();
         if content.is_empty() {
@@ -665,19 +666,20 @@ impl GenericClient for DiscordUserBotClient {
     }
 
     async fn edit_message(&self, mut message: MessageToEdit) -> Result<()> {
-        if let Some(handle) = message
+        let sender_prefix = message
             .bridged_message
             .as_ref()
             .and_then(|b| b.user_handle.as_deref().or(b.user_display_name.as_deref()))
             .filter(|s| !s.is_empty())
-        {
-            prepend_bridging_prefix(&mut message.bridging_prefix, &format!("{handle}: "));
-            apply_bridging_prefix(
-                &mut message.text,
-                &mut message.entities,
-                &mut message.bridging_prefix,
-            );
-        }
+            .map(|handle| format!("{handle}: "));
+        apply_outgoing_prefixes(
+            &mut message.text,
+            &mut message.entities,
+            &mut message.bridging_prefix,
+            &mut message.media_bridging_prefix,
+            sender_prefix.as_deref(),
+            true,
+        );
         let media_url = message.media.as_ref().map(|m| m.url.as_str()).unwrap_or("");
         let content = format!("{} {media_url}", message.text).trim().to_string();
         if content.is_empty() {

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
 
 use super::{
-    apply_bridging_prefix, prepend_bridging_prefix, BotCommandSpec, ChatMembershipAction,
+    apply_outgoing_prefixes, prepend_bridging_prefix, BotCommandSpec, ChatMembershipAction,
     ClientEvent, GenericChatMember, GenericChatMemberEvent, GenericClient, GenericMedia,
     GenericMediaThumbnail, GenericMessage, GenericMessageEntity, GenericMessageReaction, MediaType,
     MessageToEdit, MessageToSend, ReactionStack,
@@ -417,7 +417,10 @@ impl TelegramBotClient {
                     let is_video = st.get("is_video").and_then(|v| v.as_bool()).unwrap_or(false);
                     let mime = if is_video { "video/webm" } else { "image/jpeg" };
                     let url = self.file_id_to_url(fid, uniq, mime, false).await;
-                    prepend_bridging_prefix(&mut result.bridging_prefix, &format!("[{emoji} 贴纸] "));
+                    prepend_bridging_prefix(
+                        &mut result.media_bridging_prefix,
+                        &format!("[{emoji} 贴纸] "),
+                    );
                     result.media = Some(GenericMedia {
                         media_type: MediaType::Sticker,
                         url,
@@ -440,7 +443,7 @@ impl TelegramBotClient {
                     .and_then(|x| x.as_str())
                     .unwrap_or("video/mp4");
                 let url = self.file_id_to_url(fid, uniq, mime, false).await;
-                prepend_bridging_prefix(&mut result.bridging_prefix, "[视频] ");
+                prepend_bridging_prefix(&mut result.media_bridging_prefix, "[视频] ");
                 result.media = Some(GenericMedia {
                     media_type: MediaType::Video,
                     url,
@@ -462,7 +465,7 @@ impl TelegramBotClient {
             if let Some(fid) = p.get("file_id").and_then(|x| x.as_str()) {
                 let uniq = p.get("file_unique_id").and_then(|x| x.as_str());
                 let url = self.file_id_to_url(fid, uniq, "image/jpeg", false).await;
-                prepend_bridging_prefix(&mut result.bridging_prefix, "[图片] ");
+                prepend_bridging_prefix(&mut result.media_bridging_prefix, "[图片] ");
                 result.media = Some(GenericMedia {
                     media_type: MediaType::Photo,
                     url,
@@ -484,7 +487,7 @@ impl TelegramBotClient {
                     .and_then(|x| x.as_str())
                     .unwrap_or("application/octet-stream");
                 let url = self.file_id_to_url(fid, uniq, mime, false).await;
-                prepend_bridging_prefix(&mut result.bridging_prefix, "[文件] ");
+                prepend_bridging_prefix(&mut result.media_bridging_prefix, "[文件] ");
                 result.media = Some(GenericMedia {
                     media_type: MediaType::File,
                     url,
@@ -748,19 +751,20 @@ impl GenericClient for TelegramBotClient {
     }
 
     async fn send_message(&self, mut message: MessageToSend) -> Result<GenericMessage> {
-        if let Some(name) = message
+        let sender_prefix = message
             .bridged_message
             .as_ref()
             .and_then(|b| b.user_display_name.as_deref())
             .filter(|s| !s.is_empty())
-        {
-            prepend_bridging_prefix(&mut message.bridging_prefix, &format!("{name}: "));
-            apply_bridging_prefix(
-                &mut message.text,
-                &mut message.entities,
-                &mut message.bridging_prefix,
-            );
-        }
+            .map(|name| format!("{name}: "));
+        apply_outgoing_prefixes(
+            &mut message.text,
+            &mut message.entities,
+            &mut message.bridging_prefix,
+            &mut message.media_bridging_prefix,
+            sender_prefix.as_deref(),
+            true,
+        );
 
         let reply_id = message
             .message_id_replied
@@ -891,19 +895,20 @@ impl GenericClient for TelegramBotClient {
     }
 
     async fn edit_message(&self, mut message: MessageToEdit) -> Result<()> {
-        if let Some(name) = message
+        let sender_prefix = message
             .bridged_message
             .as_ref()
             .and_then(|b| b.user_display_name.as_deref())
             .filter(|s| !s.is_empty())
-        {
-            prepend_bridging_prefix(&mut message.bridging_prefix, &format!("{name}: "));
-            apply_bridging_prefix(
-                &mut message.text,
-                &mut message.entities,
-                &mut message.bridging_prefix,
-            );
-        }
+            .map(|name| format!("{name}: "));
+        apply_outgoing_prefixes(
+            &mut message.text,
+            &mut message.entities,
+            &mut message.bridging_prefix,
+            &mut message.media_bridging_prefix,
+            sender_prefix.as_deref(),
+            true,
+        );
         let msg_id = message.message_id.parse::<i64>()?;
         let tg_entities = to_telegram_entities(message.entities.as_deref());
         if let Some(media) = message.media {

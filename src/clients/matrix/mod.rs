@@ -15,10 +15,9 @@ pub mod federation;
 use federation::{InviteCallback, MatrixFederationServer, PuppetProfileInput};
 
 use super::{
-    apply_bridging_prefix, prepend_bridging_prefix, render_entities, ChatMembershipAction,
-    ClientEvent, GenericChatMember, GenericChatMemberEvent, GenericClient, GenericMedia,
-    GenericMessage, GenericMessageEntity, GenericMessageReaction, MediaType, MessageToEdit,
-    MessageToSend,
+    apply_outgoing_prefixes, render_entities, ChatMembershipAction, ClientEvent, GenericChatMember,
+    GenericChatMemberEvent, GenericClient, GenericMedia, GenericMessage, GenericMessageEntity,
+    GenericMessageReaction, MediaType, MessageToEdit, MessageToSend,
 };
 
 #[derive(Debug, Clone)]
@@ -1161,87 +1160,83 @@ impl GenericClient for MatrixUserBotClient {
             if let (Some(fed), Some(bridged)) =
                 (self.get_federation().await, message.bridged_message.as_ref())
             {
-            let puppet_input = puppet_profile_from_message(bridged);
-            let via = self.via_server_name().await;
-            let mut puppet_text = message.text.clone();
-            let mut puppet_entities = message.entities.clone();
-            let mut puppet_prefix = message.bridging_prefix.clone();
-            apply_bridging_prefix(&mut puppet_text, &mut puppet_entities, &mut puppet_prefix);
+                let puppet_input = puppet_profile_from_message(bridged);
+                let via = self.via_server_name().await;
 
-            let mut puppet_media_id = None;
-            let mut puppet_ok = true;
-            if let Some(media) = &message.media {
-                let matrix_type = match media.media_type {
-                    MediaType::Sticker if !media.mime_type.starts_with("image/") => "video",
-                    MediaType::Sticker => "sticker",
-                    MediaType::Photo => "image",
-                    MediaType::Video => "video",
-                    MediaType::File => "file",
-                };
-                let mxc_res = fed
-                    .register_proxied_media(&media.url, &media.mime_type)
-                    .await;
-                if let Ok(mxc_uri) = mxc_res {
-                    let media_content = json!({
-                        "body": "",
-                        "msgtype": format!("m.{matrix_type}"),
-                        "url": mxc_uri,
-                        "info": {
-                            "w": media.width,
-                            "h": media.height,
-                            "mimetype": media.mime_type,
-                            "size": media.size,
-                        },
-                        "mx.rkm.tietie-bot.message": true,
-                    });
-                    match fed
-                        .send_puppet_message(
-                            &message.chat_id,
-                            &puppet_input,
-                            media_content,
-                            via.as_deref(),
-                            Some(self.make_invite_callback()),
-                        )
-                        .await
-                    {
-                        Ok((ev_id, _)) => puppet_media_id = Some(ev_id),
-                        Err(err) => {
-                            tracing::warn!(
-                                "[MatrixUserBotClient] Puppet media send failed in {}, falling back to bot user: {err:#}",
-                                message.chat_id
-                            );
-                            puppet_ok = false;
+                // Compute puppet text without redundant media placeholders (`[图片]` etc.),
+                // since the media event itself already shows who sent it.
+                let mut puppet_text_no_media = message.text.clone();
+                let mut puppet_entities_no_media = message.entities.clone();
+                let mut puppet_prefix_no_media = message.bridging_prefix.clone();
+                let mut puppet_media_prefix_drop = message.media_bridging_prefix.clone();
+                apply_outgoing_prefixes(
+                    &mut puppet_text_no_media,
+                    &mut puppet_entities_no_media,
+                    &mut puppet_prefix_no_media,
+                    &mut puppet_media_prefix_drop,
+                    None,
+                    false,
+                );
+                let has_extra_text = !puppet_text_no_media.trim().is_empty();
+
+                let mut puppet_media_sent: Option<(String, String)> = None;
+                let mut puppet_ok = true;
+                if let Some(media) = &message.media {
+                    let matrix_type = match media.media_type {
+                        MediaType::Sticker if !media.mime_type.starts_with("image/") => "video",
+                        MediaType::Sticker => "sticker",
+                        MediaType::Photo => "image",
+                        MediaType::Video => "video",
+                        MediaType::File => "file",
+                    };
+                    let mxc_res = fed
+                        .register_proxied_media(&media.url, &media.mime_type)
+                        .await;
+                    if let Ok(mxc_uri) = mxc_res {
+                        let mut media_content = json!({
+                            "body": "",
+                            "msgtype": format!("m.{matrix_type}"),
+                            "url": mxc_uri,
+                            "info": {
+                                "w": media.width,
+                                "h": media.height,
+                                "mimetype": media.mime_type,
+                                "size": media.size,
+                            },
+                            "mx.rkm.tietie-bot.message": true,
+                        });
+                        if !has_extra_text {
+                            if let Some(replied) = &message.message_id_replied {
+                                media_content["m.relates_to"] =
+                                    json!({ "m.in_reply_to": { "event_id": replied } });
+                            }
+                        }
+                        match fed
+                            .send_puppet_message(
+                                &message.chat_id,
+                                &puppet_input,
+                                media_content,
+                                via.as_deref(),
+                                Some(self.make_invite_callback()),
+                            )
+                            .await
+                        {
+                            Ok((ev_id, mxid)) => puppet_media_sent = Some((ev_id, mxid)),
+                            Err(err) => {
+                                tracing::warn!(
+                                    "[MatrixUserBotClient] Puppet media send failed in {}, falling back to bot user: {err:#}",
+                                    message.chat_id
+                                );
+                                puppet_ok = false;
+                            }
                         }
                     }
                 }
-            }
 
-            if puppet_ok {
-                let mut text_content = json!({
-                    "body": puppet_text,
-                    "msgtype": "m.text",
-                    "mx.rkm.tietie-bot.message": true,
-                });
-                if let Some(ents) = &puppet_entities {
-                    text_content["format"] = json!("org.matrix.custom.html");
-                    text_content["formatted_body"] =
-                        json!(render_entities_to_html(ents, &puppet_text));
-                }
-                if let Some(replied) = &message.message_id_replied {
-                    text_content["m.relates_to"] =
-                        json!({ "m.in_reply_to": { "event_id": replied } });
-                }
-                match fed
-                    .send_puppet_message(
-                        &message.chat_id,
-                        &puppet_input,
-                        text_content,
-                        via.as_deref(),
-                        Some(self.make_invite_callback()),
-                    )
-                    .await
-                {
-                    Ok((event_id, puppet_mxid)) => {
+                if puppet_ok {
+                    if let Some((media_ev_id, puppet_mxid)) =
+                        puppet_media_sent.as_ref().filter(|_| !has_extra_text)
+                    {
                         let formatted_name = fed.format_puppet_displayname(
                             &puppet_input.source_client,
                             &puppet_input.displayname,
@@ -1249,39 +1244,100 @@ impl GenericClient for MatrixUserBotClient {
                         return Ok(GenericMessage {
                             client_name: "matrix".to_string(),
                             chat_id: message.chat_id,
-                            message_id: event_id,
-                            media_message_id: puppet_media_id,
-                            text: puppet_text,
+                            message_id: media_ev_id.clone(),
+                            media_message_id: Some(media_ev_id.clone()),
+                            text: String::new(),
                             user_id: puppet_mxid.clone(),
-                            user_handle: Some(puppet_mxid),
+                            user_handle: Some(puppet_mxid.clone()),
                             user_display_name: Some(formatted_name),
                             ..Default::default()
                         });
                     }
-                    Err(err) => {
-                        tracing::warn!(
-                            "[MatrixUserBotClient] Puppet send failed in {}, falling back to bot user: {err:#}",
-                            message.chat_id
+
+                    let (puppet_text, puppet_entities) = if puppet_media_sent.is_some() {
+                        (puppet_text_no_media, puppet_entities_no_media)
+                    } else {
+                        let mut text_with_media_prefix = message.text.clone();
+                        let mut entities_with_media_prefix = message.entities.clone();
+                        let mut prefix_copy = message.bridging_prefix.clone();
+                        let mut media_prefix_copy = message.media_bridging_prefix.clone();
+                        apply_outgoing_prefixes(
+                            &mut text_with_media_prefix,
+                            &mut entities_with_media_prefix,
+                            &mut prefix_copy,
+                            &mut media_prefix_copy,
+                            None,
+                            true,
                         );
+                        (text_with_media_prefix, entities_with_media_prefix)
+                    };
+
+                    let mut text_content = json!({
+                        "body": puppet_text,
+                        "msgtype": "m.text",
+                        "mx.rkm.tietie-bot.message": true,
+                    });
+                    if let Some(ents) = &puppet_entities {
+                        text_content["format"] = json!("org.matrix.custom.html");
+                        text_content["formatted_body"] =
+                            json!(render_entities_to_html(ents, &puppet_text));
+                    }
+                    if let Some(replied) = &message.message_id_replied {
+                        text_content["m.relates_to"] =
+                            json!({ "m.in_reply_to": { "event_id": replied } });
+                    }
+                    match fed
+                        .send_puppet_message(
+                            &message.chat_id,
+                            &puppet_input,
+                            text_content,
+                            via.as_deref(),
+                            Some(self.make_invite_callback()),
+                        )
+                        .await
+                    {
+                        Ok((event_id, puppet_mxid)) => {
+                            let formatted_name = fed.format_puppet_displayname(
+                                &puppet_input.source_client,
+                                &puppet_input.displayname,
+                            );
+                            return Ok(GenericMessage {
+                                client_name: "matrix".to_string(),
+                                chat_id: message.chat_id,
+                                message_id: event_id,
+                                media_message_id: puppet_media_sent.map(|(ev_id, _)| ev_id),
+                                text: puppet_text,
+                                user_id: puppet_mxid.clone(),
+                                user_handle: Some(puppet_mxid),
+                                user_display_name: Some(formatted_name),
+                                ..Default::default()
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "[MatrixUserBotClient] Puppet send failed in {}, falling back to bot user: {err:#}",
+                                message.chat_id
+                            );
+                        }
                     }
                 }
             }
-            }
         }
 
-        if let Some(name) = message
+        let sender_prefix = message
             .bridged_message
             .as_ref()
             .and_then(|b| b.user_display_name.as_deref())
             .filter(|s| !s.is_empty())
-        {
-            prepend_bridging_prefix(&mut message.bridging_prefix, &format!("{name}: "));
-            apply_bridging_prefix(
-                &mut message.text,
-                &mut message.entities,
-                &mut message.bridging_prefix,
-            );
-        }
+            .map(|name| format!("{name}: "));
+        apply_outgoing_prefixes(
+            &mut message.text,
+            &mut message.entities,
+            &mut message.bridging_prefix,
+            &mut message.media_bridging_prefix,
+            sender_prefix.as_deref(),
+            true,
+        );
 
         let mut media_message_id = None;
         if let Some(media) = &message.media {
@@ -1362,57 +1418,105 @@ impl GenericClient for MatrixUserBotClient {
             if let (Some(fed), Some(bridged)) =
                 (self.get_federation().await, message.bridged_message.as_ref())
             {
-            let puppet_input = puppet_profile_from_message(bridged);
-            let via = self.via_server_name().await;
-            let mut puppet_text = message.text.clone();
-            let mut puppet_entities = message.entities.clone();
-            let mut puppet_prefix = message.bridging_prefix.clone();
-            apply_bridging_prefix(&mut puppet_text, &mut puppet_entities, &mut puppet_prefix);
+                let puppet_input = puppet_profile_from_message(bridged);
+                let via = self.via_server_name().await;
+                let mut puppet_text = message.text.clone();
+                let mut puppet_entities = message.entities.clone();
+                let mut puppet_prefix = message.bridging_prefix.clone();
+                let mut puppet_media_prefix = message.media_bridging_prefix.clone();
+                let include_media_prefix = message.media.is_none();
+                apply_outgoing_prefixes(
+                    &mut puppet_text,
+                    &mut puppet_entities,
+                    &mut puppet_prefix,
+                    &mut puppet_media_prefix,
+                    None,
+                    include_media_prefix,
+                );
 
-            let mut new_content = json!({
-                "body": puppet_text,
-                "msgtype": "m.text",
-                "mx.rkm.tietie-bot.message": true,
-            });
-            if let Some(ents) = &puppet_entities {
-                new_content["format"] = json!("org.matrix.custom.html");
-                new_content["formatted_body"] = json!(render_entities_to_html(ents, &puppet_text));
-            }
-            match fed
-                .edit_puppet_message(
-                    &message.chat_id,
-                    &puppet_input,
-                    &message.message_id,
-                    new_content,
-                    via.as_deref(),
-                    Some(self.make_invite_callback()),
-                )
-                .await
-            {
-                Ok(_) => return Ok(()),
-                Err(err) => {
-                    tracing::warn!(
-                        "[MatrixUserBotClient] Puppet edit failed in {}, falling back to bot user: {err:#}",
-                        message.chat_id
-                    );
+                // If the original puppet message only sent a media event without a text event,
+                // avoid replacing the media event with m.text; send a reply caption if non-empty.
+                if message.media_message_id.as_deref() == Some(message.message_id.as_str()) {
+                    if puppet_text.trim().is_empty() {
+                        return Ok(());
+                    }
+                    let mut reply_content = json!({
+                        "body": puppet_text,
+                        "msgtype": "m.text",
+                        "m.relates_to": { "m.in_reply_to": { "event_id": message.message_id } },
+                        "mx.rkm.tietie-bot.message": true,
+                    });
+                    if let Some(ents) = &puppet_entities {
+                        reply_content["format"] = json!("org.matrix.custom.html");
+                        reply_content["formatted_body"] =
+                            json!(render_entities_to_html(ents, &puppet_text));
+                    }
+                    match fed
+                        .send_puppet_message(
+                            &message.chat_id,
+                            &puppet_input,
+                            reply_content,
+                            via.as_deref(),
+                            Some(self.make_invite_callback()),
+                        )
+                        .await
+                    {
+                        Ok(_) => return Ok(()),
+                        Err(err) => {
+                            tracing::warn!(
+                                "[MatrixUserBotClient] Puppet caption reply failed in {}, falling back to bot user: {err:#}",
+                                message.chat_id
+                            );
+                        }
+                    }
+                } else {
+                    let mut new_content = json!({
+                        "body": puppet_text,
+                        "msgtype": "m.text",
+                        "mx.rkm.tietie-bot.message": true,
+                    });
+                    if let Some(ents) = &puppet_entities {
+                        new_content["format"] = json!("org.matrix.custom.html");
+                        new_content["formatted_body"] =
+                            json!(render_entities_to_html(ents, &puppet_text));
+                    }
+                    match fed
+                        .edit_puppet_message(
+                            &message.chat_id,
+                            &puppet_input,
+                            &message.message_id,
+                            new_content,
+                            via.as_deref(),
+                            Some(self.make_invite_callback()),
+                        )
+                        .await
+                    {
+                        Ok(_) => return Ok(()),
+                        Err(err) => {
+                            tracing::warn!(
+                                "[MatrixUserBotClient] Puppet edit failed in {}, falling back to bot user: {err:#}",
+                                message.chat_id
+                            );
+                        }
+                    }
                 }
-            }
             }
         }
 
-        if let Some(name) = message
+        let sender_prefix = message
             .bridged_message
             .as_ref()
             .and_then(|b| b.user_display_name.as_deref())
             .filter(|s| !s.is_empty())
-        {
-            prepend_bridging_prefix(&mut message.bridging_prefix, &format!("{name}: "));
-            apply_bridging_prefix(
-                &mut message.text,
-                &mut message.entities,
-                &mut message.bridging_prefix,
-            );
-        }
+            .map(|name| format!("{name}: "));
+        apply_outgoing_prefixes(
+            &mut message.text,
+            &mut message.entities,
+            &mut message.bridging_prefix,
+            &mut message.media_bridging_prefix,
+            sender_prefix.as_deref(),
+            true,
+        );
         let mut new_content = json!({
             "body": message.text,
             "msgtype": "m.text",

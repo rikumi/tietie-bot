@@ -15,10 +15,9 @@ use super::discord::{
     parse_discord_guild_member, parse_discord_user_member,
 };
 use super::{
-    apply_bridging_prefix, prepend_bridging_prefix, render_entities, BotCommandSpec,
-    ChatMembershipAction, ClientEvent, GenericChatMember, GenericChatMemberEvent, GenericClient,
-    GenericMessage, GenericMessageEntity, GenericMessageReaction, MessageToEdit, MessageToSend,
-    ReactionStack,
+    apply_outgoing_prefixes, render_entities, BotCommandSpec, ChatMembershipAction, ClientEvent,
+    GenericChatMember, GenericChatMemberEvent, GenericClient, GenericMessage, GenericMessageEntity,
+    GenericMessageReaction, MessageToEdit, MessageToSend, ReactionStack,
 };
 use crate::db::Database;
 
@@ -571,21 +570,25 @@ impl GenericClient for DiscordBotClient {
             None
         };
 
-        if webhook.is_none() {
-            if let Some(handle) = message
+        let sender_prefix = if webhook.is_none() {
+            message
                 .bridged_message
                 .as_ref()
                 .and_then(|b| b.user_handle.as_deref().or(b.user_display_name.as_deref()))
                 .filter(|s| !s.is_empty())
-            {
-                prepend_bridging_prefix(&mut message.bridging_prefix, &format!("{handle}: "));
-                apply_bridging_prefix(
-                    &mut message.text,
-                    &mut message.entities,
-                    &mut message.bridging_prefix,
-                );
-            }
-        }
+                .map(|handle| format!("{handle}: "))
+        } else {
+            None
+        };
+        let include_media_prefix = webhook.is_none() || message.media.is_none();
+        apply_outgoing_prefixes(
+            &mut message.text,
+            &mut message.entities,
+            &mut message.bridging_prefix,
+            &mut message.media_bridging_prefix,
+            sender_prefix.as_deref(),
+            include_media_prefix,
+        );
 
         let rendered = Self::render_dfm(message.entities.as_deref().unwrap_or(&[]), &message.text);
         let media_url = message.media.as_ref().map(|m| m.url.as_str()).unwrap_or("");
@@ -637,19 +640,38 @@ impl GenericClient for DiscordBotClient {
         Ok(transformed)
     }
 
-    async fn edit_message(&self, message: MessageToEdit) -> Result<()> {
-        let rendered = Self::render_dfm(message.entities.as_deref().unwrap_or(&[]), &message.text);
-        let media_url = message.media.as_ref().map(|m| m.url.as_str()).unwrap_or("");
-        let content = format!("{rendered} {media_url}").trim().to_string();
-        if content.is_empty() {
-            return Ok(());
-        }
+    async fn edit_message(&self, mut message: MessageToEdit) -> Result<()> {
         let is_webhook_msg = !message.is_service_message
             && self
                 .webhook_message_ids
                 .lock()
                 .await
                 .contains(&message.message_id);
+        let sender_prefix = if !is_webhook_msg {
+            message
+                .bridged_message
+                .as_ref()
+                .and_then(|b| b.user_handle.as_deref().or(b.user_display_name.as_deref()))
+                .filter(|s| !s.is_empty())
+                .map(|handle| format!("{handle}: "))
+        } else {
+            None
+        };
+        let include_media_prefix = !is_webhook_msg || message.media.is_none();
+        apply_outgoing_prefixes(
+            &mut message.text,
+            &mut message.entities,
+            &mut message.bridging_prefix,
+            &mut message.media_bridging_prefix,
+            sender_prefix.as_deref(),
+            include_media_prefix,
+        );
+        let rendered = Self::render_dfm(message.entities.as_deref().unwrap_or(&[]), &message.text);
+        let media_url = message.media.as_ref().map(|m| m.url.as_str()).unwrap_or("");
+        let content = format!("{rendered} {media_url}").trim().to_string();
+        if content.is_empty() {
+            return Ok(());
+        }
         if is_webhook_msg {
             if let Some(wh) = self.webhooks.lock().await.get(&message.chat_id).cloned() {
                 let _ = self

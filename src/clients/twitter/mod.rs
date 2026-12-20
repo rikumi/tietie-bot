@@ -17,9 +17,9 @@ use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
 
 use crate::clients::{
-    apply_bridging_prefix, prepend_bridging_prefix, ChatMembershipAction, ClientEvent,
-    GenericChatMember, GenericChatMemberEvent, GenericClient, GenericMedia, GenericMessage,
-    GenericMessageReaction, MediaType, MessageToEdit, MessageToSend,
+    apply_outgoing_prefixes, ChatMembershipAction, ClientEvent, GenericChatMember,
+    GenericChatMemberEvent, GenericClient, GenericMedia, GenericMessage, GenericMessageReaction,
+    MediaType, MessageToEdit, MessageToSend,
 };
 use crate::config::TwitterConfig;
 use crate::utils::ffmpeg::{probe_ffmpeg, transcode_to_gif, FfmpegInfo, GifProfile};
@@ -97,6 +97,7 @@ struct SendEncryptedParams<'a> {
 struct EditContext {
     sender_id: String,
     bridging_prefix: Option<String>,
+    media_bridging_prefix: Option<String>,
     media: Option<GenericMedia>,
     link_suffix: String,
 }
@@ -801,18 +802,18 @@ impl TwitterGroupClient {
             prefix_parts.push("[转发]".to_string());
         }
         prefix_parts.extend(notes);
-        if let Some(m) = &first_media {
-            prefix_parts.push(if m.media_type == MediaType::Photo {
-                "[图片]".to_string()
-            } else {
-                "[文件]".to_string()
-            });
-        }
         let first_prefix = if prefix_parts.is_empty() {
             None
         } else {
             Some(format!("{} ", prefix_parts.join(" ")))
         };
+        let first_media_prefix = first_media.as_ref().map(|m| {
+            if m.media_type == MediaType::Photo {
+                "[图片] ".to_string()
+            } else {
+                "[文件] ".to_string()
+            }
+        });
 
         let gm = GenericMessage {
             client_name: "twitter".to_string(),
@@ -827,6 +828,7 @@ impl TwitterGroupClient {
             unix_date: Some(ev.timestamp_ms / 1000),
             media: first_media.clone(),
             bridging_prefix: first_prefix.clone(),
+            media_bridging_prefix: first_media_prefix.clone(),
             message_id_replied: reply_mid,
             user_id_replied: reply_uid,
             user_name_replied: reply_name,
@@ -837,6 +839,7 @@ impl TwitterGroupClient {
             EditContext {
                 sender_id: ev.sender_id,
                 bridging_prefix: first_prefix,
+                media_bridging_prefix: first_media_prefix,
                 media: first_media,
                 link_suffix: String::new(),
             },
@@ -876,7 +879,7 @@ impl TwitterGroupClient {
                 .unwrap_or_else(|| ev.sender_id.clone());
             (mid, ctx, handle, display)
         };
-        let mut gm = GenericMessage {
+        let gm = GenericMessage {
             client_name: "twitter".to_string(),
             text: edit.updated_text.trim().to_string(),
             user_id: ev.sender_id.clone(),
@@ -886,10 +889,10 @@ impl TwitterGroupClient {
             message_id: target_mid,
             media: ctx.media,
             bridging_prefix: ctx.bridging_prefix,
+            media_bridging_prefix: ctx.media_bridging_prefix,
             unix_date: Some(ev.timestamp_ms / 1000),
             ..Default::default()
         };
-        apply_bridging_prefix(&mut gm.text, &mut gm.entities, &mut gm.bridging_prefix);
         let _ = tx.send(ClientEvent::EditMessage(gm));
     }
 
@@ -1493,19 +1496,20 @@ impl GenericClient for TwitterGroupClient {
     }
 
     async fn send_message(&self, mut message: MessageToSend) -> Result<GenericMessage> {
-        if let Some(name) = message
+        let sender_prefix = message
             .bridged_message
             .as_ref()
             .and_then(|b| b.user_display_name.as_deref())
             .filter(|s| !s.is_empty())
-        {
-            prepend_bridging_prefix(&mut message.bridging_prefix, &format!("{name}: "));
-            apply_bridging_prefix(
-                &mut message.text,
-                &mut message.entities,
-                &mut message.bridging_prefix,
-            );
-        }
+            .map(|name| format!("{name}: "));
+        apply_outgoing_prefixes(
+            &mut message.text,
+            &mut message.entities,
+            &mut message.bridging_prefix,
+            &mut message.media_bridging_prefix,
+            sender_prefix.as_deref(),
+            true,
+        );
 
         let (key_ver, c_key, self_uid, self_screen, self_display, reply_target, ffmpeg) = {
             let guard = self.inner.lock().await;
@@ -1758,6 +1762,7 @@ impl GenericClient for TwitterGroupClient {
                 EditContext {
                     sender_id: self_uid.clone(),
                     bridging_prefix: None,
+                    media_bridging_prefix: None,
                     media: None,
                     link_suffix: media_link,
                 },
@@ -1805,19 +1810,38 @@ impl GenericClient for TwitterGroupClient {
             };
             (seq, ctx, kv, ck)
         };
-        if let Some(bm) = &message.bridged_message {
-            if let Some(bp) = &bm.bridging_prefix {
-                prepend_bridging_prefix(&mut message.bridging_prefix, bp);
+        if message.bridging_prefix.is_none() {
+            if let Some(bp) = message
+                .bridged_message
+                .as_ref()
+                .and_then(|bm| bm.bridging_prefix.clone())
+            {
+                message.bridging_prefix = Some(bp);
             }
-            if let Some(name) = bm.user_display_name.as_deref().filter(|s| !s.is_empty()) {
-                prepend_bridging_prefix(&mut message.bridging_prefix, &format!("{name}: "));
-            }
-            apply_bridging_prefix(
-                &mut message.text,
-                &mut message.entities,
-                &mut message.bridging_prefix,
-            );
         }
+        if message.media_bridging_prefix.is_none() {
+            if let Some(mp) = message
+                .bridged_message
+                .as_ref()
+                .and_then(|bm| bm.media_bridging_prefix.clone())
+            {
+                message.media_bridging_prefix = Some(mp);
+            }
+        }
+        let sender_prefix = message
+            .bridged_message
+            .as_ref()
+            .and_then(|bm| bm.user_display_name.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(|name| format!("{name}: "));
+        apply_outgoing_prefixes(
+            &mut message.text,
+            &mut message.entities,
+            &mut message.bridging_prefix,
+            &mut message.media_bridging_prefix,
+            sender_prefix.as_deref(),
+            true,
+        );
         let updated_text = format!("{} {}", message.text, ctx.link_suffix)
             .trim()
             .to_string();

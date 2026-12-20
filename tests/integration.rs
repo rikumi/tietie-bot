@@ -3201,3 +3201,511 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
     mx_srv.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Result<()> {
+    use axum::extract::Path as AxumPath;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post, put};
+    use axum::Router;
+    use tietie_bot::clients::matrix::federation::signing::{now_millis, SigningKeyManager};
+    use tietie_bot::clients::matrix::federation::MatrixFederationServer;
+    use tietie_bot::config::MatrixFederationConfig;
+    use tietie_bot::db::matrix_federation::FederationStore;
+
+    let dir = tempdir()?;
+    let http = reqwest::Client::new();
+    let db = Database::open(dir.path().join("db.sqlite"))?;
+    db.init_all().await?;
+
+    // --- 1. Mock Telegram API (records sendPhoto payloads) ---
+    let tg_sent_photos: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let tg_sent_photos_c = Arc::clone(&tg_sent_photos);
+    let tg_app = Router::new()
+        .route(
+            "/botTEST/sendPhoto",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let log = Arc::clone(&tg_sent_photos_c);
+                async move {
+                    log.lock().await.push(body.clone());
+                    axum::Json(json!({
+                        "ok": true,
+                        "result": {
+                            "message_id": 701,
+                            "chat": { "id": -2002, "type": "supergroup" },
+                            "date": 1700000000,
+                            "caption": body.get("caption").and_then(|v| v.as_str()).unwrap_or("")
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/botTEST/getMe",
+            post(|| async {
+                axum::Json(json!({ "ok": true, "result": { "id": 9999, "is_bot": true, "first_name": "Bot" } }))
+            }),
+        );
+    let tg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let tg_port = tg_listener.local_addr()?.port();
+    let tg_srv = tokio::spawn(async move {
+        let _ = axum::serve(tg_listener, tg_app).await;
+    });
+    let tg = TelegramBotClient::with_api_root(
+        "TEST".into(),
+        format!("http://127.0.0.1:{tg_port}"),
+        "https://bot.test".into(),
+        db.clone(),
+    );
+
+    // Verify Telegram transform_message places media placeholder in media_bridging_prefix,
+    // and TGS animated sticker (no media) stays in bridging_prefix.
+    let tg_photo_only = tg
+        .transform_message(&json!({
+            "message_id": 10,
+            "date": 1700000001,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 101, "first_name": "Alice", "username": "alice_tg" },
+            "photo": [{ "file_id": "fid-1", "file_unique_id": "uniq-1", "width": 100, "height": 100, "file_size": 1234 }]
+        }))
+        .await;
+    assert_eq!(tg_photo_only.text, "");
+    assert_eq!(tg_photo_only.bridging_prefix, None);
+    assert_eq!(
+        tg_photo_only.media_bridging_prefix.as_deref(),
+        Some("[图片] ")
+    );
+    assert!(tg_photo_only.media.is_some());
+
+    let tg_photo_caption = tg
+        .transform_message(&json!({
+            "message_id": 11,
+            "date": 1700000002,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 101, "first_name": "Alice", "username": "alice_tg" },
+            "caption": "好看的图",
+            "photo": [{ "file_id": "fid-2", "file_unique_id": "uniq-2", "width": 100, "height": 100, "file_size": 1234 }]
+        }))
+        .await;
+    assert_eq!(tg_photo_caption.text, "好看的图");
+    assert_eq!(
+        tg_photo_caption.media_bridging_prefix.as_deref(),
+        Some("[图片] ")
+    );
+
+    let tg_tgs_sticker = tg
+        .transform_message(&json!({
+            "message_id": 12,
+            "date": 1700000003,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 101, "first_name": "Alice", "username": "alice_tg" },
+            "sticker": { "file_id": "fid-tgs", "file_unique_id": "uniq-tgs", "emoji": "😀", "is_animated": true }
+        }))
+        .await;
+    assert!(tg_tgs_sticker.media.is_none());
+    assert_eq!(tg_tgs_sticker.media_bridging_prefix, None);
+    assert_eq!(
+        tg_tgs_sticker.bridging_prefix.as_deref(),
+        Some("[😀 TGS 贴纸] https://bot.test/tgsuniq/uniq-tgs ")
+    );
+
+    // --- 2. Mock Discord Bot API (one webhook channel + one non-webhook fallback channel) ---
+    let dc_webhook_posts: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let dc_channel_posts: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let dc_wh_c = Arc::clone(&dc_webhook_posts);
+    let dc_ch_c = Arc::clone(&dc_channel_posts);
+    let dc_app = Router::new()
+        .route(
+            "/channels/{ch}/webhooks",
+            get(|AxumPath(ch): AxumPath<String>| async move {
+                if ch == "ch-wh" {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!([{ "id": "wh-1", "token": "tok-1", "name": "贴贴 Bot", "application_id": "app-1" }])),
+                    )
+                } else {
+                    (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(json!({ "code": 50013, "message": "Missing Permissions" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/webhooks/wh-1/tok-1",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let log = Arc::clone(&dc_wh_c);
+                async move {
+                    log.lock().await.push(body.clone());
+                    axum::Json(json!({
+                        "id": format!("wh-msg-{}", log.lock().await.len()),
+                        "channel_id": "ch-wh",
+                        "content": body.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+                        "author": { "id": "wh-1", "username": "Alice", "bot": true }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/channels/{ch}/messages",
+            post(
+                move |AxumPath(ch): AxumPath<String>, axum::Json(body): axum::Json<Value>| {
+                    let log = Arc::clone(&dc_ch_c);
+                    async move {
+                        log.lock().await.push(body.clone());
+                        axum::Json(json!({
+                            "id": format!("ch-msg-{}", log.lock().await.len()),
+                            "channel_id": ch,
+                            "content": body.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+                            "author": { "id": "app-1", "username": "Bot", "bot": true }
+                        }))
+                    }
+                },
+            ),
+        );
+    let dc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let dc_port = dc_listener.local_addr()?.port();
+    let dc_srv = tokio::spawn(async move {
+        let _ = axum::serve(dc_listener, dc_app).await;
+    });
+    let dcb = DiscordBotClient::with_api_base(
+        "tok".into(),
+        "app-1".into(),
+        "贴贴 Bot".into(),
+        format!("http://127.0.0.1:{dc_port}"),
+        db.clone(),
+    );
+
+    // --- 3. Mock Matrix Homeserver + Federation Server ---
+    let fed = MatrixFederationServer::new(
+        MatrixFederationConfig {
+            server_name: "puppets.local".to_string(),
+            signing_key_path: dir
+                .path()
+                .join("puppets_media.key")
+                .to_string_lossy()
+                .to_string(),
+            ..Default::default()
+        },
+        db.clone(),
+        http.clone(),
+    )
+    .await?;
+
+    let remote_db = Database::open(dir.path().join("rem_media.db"))?;
+    remote_db.init_all().await?;
+    let remote_store = FederationStore::new(remote_db);
+    remote_store.init().await?;
+    let remote_keys = SigningKeyManager::load_or_generate(
+        "remote.local".to_string(),
+        &dir.path().join("remote_media.key"),
+        "rm1".to_string(),
+        remote_store,
+        http.clone(),
+        vec![],
+    )?;
+
+    let room_id = "!mediaroom:remote.local";
+    let creator = "@admin:remote.local";
+    let mut create_pdu = json!({
+        "room_id": room_id,
+        "sender": creator,
+        "type": "m.room.create",
+        "state_key": "",
+        "origin": "remote.local",
+        "origin_server_ts": now_millis() - 5000,
+        "depth": 1,
+        "auth_events": [],
+        "prev_events": [],
+        "content": { "room_version": "10", "creator": creator }
+    });
+    let create_id = remote_keys.hash_and_sign_pdu(&mut create_pdu, "10")?;
+    let mut pl_pdu = json!({
+        "room_id": room_id,
+        "sender": creator,
+        "type": "m.room.power_levels",
+        "state_key": "",
+        "origin": "remote.local",
+        "origin_server_ts": now_millis() - 4000,
+        "depth": 2,
+        "auth_events": [create_id.clone()],
+        "prev_events": [create_id.clone()],
+        "content": { "users": { creator: 100 }, "users_default": 0, "events_default": 0, "state_default": 50 }
+    });
+    let pl_id = remote_keys.hash_and_sign_pdu(&mut pl_pdu, "10")?;
+
+    let puppet_pdus: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let bot_events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let pp_c = Arc::clone(&puppet_pdus);
+    let be_c = Arc::clone(&bot_events);
+    let c_pdu = create_pdu.clone();
+    let p_pdu = pl_pdu.clone();
+    let c_id = create_id.clone();
+    let p_id = pl_id.clone();
+
+    let mx_app = Router::new()
+        .route(
+            "/_matrix/client/v3/rooms/{room}/invite",
+            post(|| async { axum::Json(json!({})) }),
+        )
+        .route(
+            "/_matrix/client/v3/rooms/{room}/send/{ev_type}/{txn}",
+            put(move |axum::Json(body): axum::Json<Value>| {
+                let log = Arc::clone(&be_c);
+                async move {
+                    log.lock().await.push(body);
+                    axum::Json(json!({ "event_id": format!("$bot-ev-{}", log.lock().await.len()) }))
+                }
+            }),
+        )
+        .route(
+            "/_matrix/media/v3/upload",
+            post(|| async { axum::Json(json!({ "content_uri": "mxc://remote.local/uploaded1" })) }),
+        )
+        .route(
+            "/mock-photo.jpg",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
+                    vec![0xFFu8, 0xD8, 0xFF, 0xD9],
+                )
+            }),
+        )
+        .route(
+            "/_matrix/federation/v1/make_join/{room}/{user}",
+            get(move |AxumPath((rm, user)): AxumPath<(String, String)>| {
+                let c = c_id.clone();
+                let p = p_id.clone();
+                async move {
+                    axum::Json(json!({
+                        "room_version": "10",
+                        "event": {
+                            "room_id": rm,
+                            "sender": user,
+                            "type": "m.room.member",
+                            "state_key": user,
+                            "origin": "puppets.local",
+                            "origin_server_ts": now_millis(),
+                            "depth": 3,
+                            "auth_events": [c, p],
+                            "prev_events": [p],
+                            "content": { "membership": "join" }
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/_matrix/federation/v2/send_join/{room}/{ev}",
+            put(move |axum::Json(join_pdu): axum::Json<Value>| {
+                let cp = c_pdu.clone();
+                let pp = p_pdu.clone();
+                async move {
+                    axum::Json(json!({
+                        "origin": "remote.local",
+                        "auth_chain": [cp, pp],
+                        "state": [cp, pp, join_pdu]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/_matrix/federation/v1/send/{txn}",
+            put(move |axum::Json(body): axum::Json<Value>| {
+                let log = Arc::clone(&pp_c);
+                async move {
+                    if let Some(pdus) = body.get("pdus").and_then(|v| v.as_array()) {
+                        for p in pdus {
+                            if p.get("type").and_then(|v| v.as_str()) == Some("m.room.message") {
+                                log.lock().await.push(p.clone());
+                            }
+                        }
+                    }
+                    axum::Json(json!({ "pdus": {} }))
+                }
+            }),
+        );
+    let mx_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mx_port = mx_listener.local_addr()?.port();
+    let mx_base = format!("http://127.0.0.1:{mx_port}");
+    let mx_srv = tokio::spawn(async move {
+        let _ = axum::serve(mx_listener, mx_app).await;
+    });
+    fed.keys
+        .set_endpoint_override("remote.local", &mx_base)
+        .await;
+
+    let mx_puppet = MatrixUserBotClient::new(
+        mx_base.clone(),
+        "mx-token".into(),
+        "https://bot.local".into(),
+        dir.path().join("mx_puppet_media.json"),
+    );
+    mx_puppet.set_federation(Arc::clone(&fed)).await;
+
+    let mx_fallback = MatrixUserBotClient::new(
+        mx_base.clone(),
+        "mx-token".into(),
+        "https://bot.local".into(),
+        dir.path().join("mx_fallback_media.json"),
+    );
+
+    // Bridge telegram:-1001 <-> matrix:!mediaroom:remote.local <-> discord-bot:ch-wh <-> discord-bot:ch-nowh <-> telegram:-2002
+    db.register_bridge("telegram", "-1001", "matrix", room_id)
+        .await?;
+    db.register_bridge("telegram", "-1001", "discord-bot", "ch-wh")
+        .await?;
+    db.register_bridge("telegram", "-1001", "discord-bot", "ch-nowh")
+        .await?;
+    db.register_bridge("telegram", "-1001", "telegram", "-2002")
+        .await?;
+
+    let clients = ClientSet::new(db.clone(), None);
+    clients.register_client(tg as _).await;
+    clients.register_client(dcb as _).await;
+    clients.register_client(mx_puppet as _).await;
+
+    // 4a. Bridge photo-only message from Telegram -> Matrix puppet, Discord webhook, Discord non-webhook, Telegram
+    let photo_url = format!("{mx_base}/mock-photo.jpg");
+    let mut photo_only_msg = tg_photo_only.clone();
+    photo_only_msg.media.as_mut().unwrap().url = photo_url.clone();
+    let bridged_photo_only = clients.bridge_message(photo_only_msg).await;
+
+    // Matrix puppet: ONLY sends 1 m.image event, NO extra m.text event containing `[图片]`
+    {
+        let pdus = puppet_pdus.lock().await;
+        assert_eq!(pdus.len(), 1, "expected only media PDU, got {pdus:?}");
+        assert_eq!(pdus[0]["content"]["msgtype"], "m.image");
+    }
+    let mx_photo_res = bridged_photo_only
+        .iter()
+        .find(|m| m.client_name == "matrix")
+        .expect("matrix bridged result");
+    assert_eq!(
+        mx_photo_res.media_message_id.as_deref(),
+        Some(mx_photo_res.message_id.as_str())
+    );
+    assert_eq!(mx_photo_res.text, "");
+
+    // Discord webhook puppet: sends just the media URL without `[图片]` or sender prefix
+    {
+        let wh = dc_webhook_posts.lock().await;
+        assert_eq!(wh.len(), 1);
+        assert_eq!(wh[0]["content"], photo_url);
+        assert_eq!(wh[0]["username"], "Alice");
+    }
+    // Discord non-webhook fallback: keeps `alice\_tg: [图片]  <url>`
+    {
+        let ch = dc_channel_posts.lock().await;
+        assert_eq!(ch.len(), 1);
+        assert_eq!(ch[0]["content"], format!("alice\\_tg: [图片]  {photo_url}"));
+    }
+    // Telegram non-puppet destination: keeps `Alice: [图片] `
+    {
+        let tg_photos = tg_sent_photos.lock().await;
+        assert_eq!(tg_photos.len(), 1);
+        assert_eq!(tg_photos[0]["caption"], "Alice: [图片] ");
+    }
+
+    // 4b. Bridge photo with caption + non-media `[转发] ` prefix
+    puppet_pdus.lock().await.clear();
+    dc_webhook_posts.lock().await.clear();
+    dc_channel_posts.lock().await.clear();
+    tg_sent_photos.lock().await.clear();
+
+    let mut fwd_photo_msg = tg_photo_caption.clone();
+    fwd_photo_msg.bridging_prefix = Some("[转发] ".to_string());
+    fwd_photo_msg.media.as_mut().unwrap().url = photo_url.clone();
+    clients.bridge_message(fwd_photo_msg).await;
+
+    // Matrix puppet: m.image + m.text with `[转发] 好看的图` (NO `[图片]`)
+    {
+        let pdus = puppet_pdus.lock().await;
+        assert_eq!(pdus.len(), 2, "expected media + caption PDUs, got {pdus:?}");
+        assert_eq!(pdus[0]["content"]["msgtype"], "m.image");
+        assert_eq!(pdus[1]["content"]["msgtype"], "m.text");
+        assert_eq!(pdus[1]["content"]["body"], "[转发] 好看的图");
+    }
+    // Discord webhook puppet: `[转发] 好看的图 <url>` (keeps `[转发]`, omits `[图片]`)
+    {
+        let wh = dc_webhook_posts.lock().await;
+        assert_eq!(wh.len(), 1);
+        assert_eq!(wh[0]["content"], format!("[转发] 好看的图 {photo_url}"));
+    }
+    // Discord non-webhook fallback: `alice\_tg: [转发] [图片] 好看的图 <url>`
+    {
+        let ch = dc_channel_posts.lock().await;
+        assert_eq!(ch.len(), 1);
+        assert_eq!(
+            ch[0]["content"],
+            format!("alice\\_tg: [转发] [图片] 好看的图 {photo_url}")
+        );
+    }
+    // Telegram non-puppet: `Alice: [转发] [图片] 好看的图`
+    {
+        let tg_photos = tg_sent_photos.lock().await;
+        assert_eq!(tg_photos.len(), 1);
+        assert_eq!(tg_photos[0]["caption"], "Alice: [转发] [图片] 好看的图");
+    }
+
+    // 4c. Bridge TGS animated sticker (no media attachment): puppet still preserves the link prefix
+    puppet_pdus.lock().await.clear();
+    dc_webhook_posts.lock().await.clear();
+    clients.bridge_message(tg_tgs_sticker).await;
+    {
+        let pdus = puppet_pdus.lock().await;
+        assert_eq!(pdus.len(), 1);
+        assert_eq!(
+            pdus[0]["content"]["body"],
+            "[😀 TGS 贴纸] https://bot.test/tgsuniq/uniq-tgs "
+        );
+    }
+    {
+        let wh = dc_webhook_posts.lock().await;
+        assert_eq!(wh.len(), 1);
+        assert_eq!(
+            wh[0]["content"],
+            "[😀 TGS 贴纸] https://bot.test/tgsuniq/uniq-tgs"
+        );
+    }
+
+    // 4d. Matrix non-puppet fallback mode still keeps `Alice: [图片] ` text message after media
+    mx_fallback
+        .send_message(MessageToSend {
+            client_name: "matrix".to_string(),
+            chat_id: room_id.to_string(),
+            text: String::new(),
+            media: Some(GenericMedia {
+                media_type: MediaType::Photo,
+                url: photo_url,
+                thumbnail: None,
+                mime_type: "image/jpeg".to_string(),
+                size: 4,
+                width: Some(10),
+                height: Some(10),
+                telegram_file_id: None,
+                is_animation: None,
+                raw_data: None,
+            }),
+            media_bridging_prefix: Some("[图片] ".to_string()),
+            bridged_message: Some(Box::new(GenericMessage {
+                user_id: "101".to_string(),
+                user_display_name: Some("Alice".to_string()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+        .await?;
+    {
+        let evs = bot_events.lock().await;
+        assert_eq!(evs.len(), 2, "fallback bot should send media + text: {evs:?}");
+        assert_eq!(evs[0]["msgtype"], "m.image");
+        assert_eq!(evs[1]["msgtype"], "m.text");
+        assert_eq!(evs[1]["body"], "Alice: [图片] ");
+    }
+
+    tg_srv.abort();
+    dc_srv.abort();
+    mx_srv.abort();
+    Ok(())
+}
