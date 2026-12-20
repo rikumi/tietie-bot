@@ -145,6 +145,7 @@ async fn main() -> Result<()> {
                 server_root.clone(),
                 root.join("matrix-bot-storage.json"),
             );
+            mx.set_database(db.clone()).await;
             if let Some(fed) = &matrix_federation {
                 mx.set_federation(Arc::clone(fed)).await;
             }

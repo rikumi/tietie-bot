@@ -4417,3 +4417,553 @@ async fn telegram_bot_puppeting_command_send_edit_reaction_and_fallback() -> Res
     tg_srv.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn matrix_self_puppeting_command_send_edit_reaction_and_fallback() -> Result<()> {
+    use axum::extract::Path as AxumPath;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, post, put};
+    use axum::Router;
+    use tietie_bot::clients::matrix::federation::signing::{now_millis, SigningKeyManager};
+    use tietie_bot::clients::matrix::federation::MatrixFederationServer;
+    use tietie_bot::clients::GenericChatMember;
+    use tietie_bot::config::MatrixFederationConfig;
+    use tietie_bot::db::matrix_federation::FederationStore;
+
+    let dir = tempdir()?;
+    let http = reqwest::Client::new();
+    let db = Database::open(dir.path().join("mx_self_puppet.db"))?;
+    db.init_all().await?;
+
+    let fed = MatrixFederationServer::new(
+        MatrixFederationConfig {
+            server_name: "puppets.local".to_string(),
+            signing_key_path: dir.path().join("p_self.key").to_string_lossy().to_string(),
+            ..Default::default()
+        },
+        db.clone(),
+        http.clone(),
+    )
+    .await?;
+
+    let remote_db = Database::open(dir.path().join("rem_self.db"))?;
+    remote_db.init_all().await?;
+    let remote_store = FederationStore::new(remote_db);
+    remote_store.init().await?;
+    let remote_keys = SigningKeyManager::load_or_generate(
+        "remote.local".to_string(),
+        &dir.path().join("r_self.key"),
+        "rs1".to_string(),
+        remote_store,
+        http.clone(),
+        vec![],
+    )?;
+
+    let room_id = "!mainroom:remote.local";
+    let unjoined_room = "!otherroom:remote.local";
+    let creator = "@admin:remote.local";
+    let mut create_pdu = json!({
+        "room_id": room_id,
+        "sender": creator,
+        "type": "m.room.create",
+        "state_key": "",
+        "origin": "remote.local",
+        "origin_server_ts": now_millis() - 5000,
+        "depth": 1,
+        "auth_events": [],
+        "prev_events": [],
+        "content": { "room_version": "10", "creator": creator }
+    });
+    let create_id = remote_keys.hash_and_sign_pdu(&mut create_pdu, "10")?;
+    let mut pl_pdu = json!({
+        "room_id": room_id,
+        "sender": creator,
+        "type": "m.room.power_levels",
+        "state_key": "",
+        "origin": "remote.local",
+        "origin_server_ts": now_millis() - 4000,
+        "depth": 2,
+        "auth_events": [create_id.clone()],
+        "prev_events": [create_id.clone()],
+        "content": { "users": { creator: 100 }, "users_default": 0, "events_default": 0, "state_default": 50 }
+    });
+    let pl_id = remote_keys.hash_and_sign_pdu(&mut pl_pdu, "10")?;
+
+    // Track calls by bearer token: custom self-puppet vs main bot vs federation PDUs
+    let self_puppet_events: Arc<Mutex<Vec<(String, String, Value)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let self_puppet_redacts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let bot_events: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let fed_pdus: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let fed_joined: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let sp_ev = Arc::clone(&self_puppet_events);
+    let sp_red = Arc::clone(&self_puppet_redacts);
+    let be = Arc::clone(&bot_events);
+    let fp = Arc::clone(&fed_pdus);
+    let fj = Arc::clone(&fed_joined);
+    let c_pdu = create_pdu.clone();
+    let p_pdu = pl_pdu.clone();
+    let c_id = create_id.clone();
+    let p_id = pl_id.clone();
+
+    let mx_app = Router::new()
+        .route(
+            "/_matrix/client/v3/account/whoami",
+            get(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == "Bearer syt_rikumi_tok" {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({ "user_id": "@rikumi:remote.local" })),
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        axum::Json(json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "Invalid token" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/_matrix/client/v3/rooms/{room}/state/m.room.member/{uid}",
+            get(|AxumPath((rm, _uid)): AxumPath<(String, String)>, headers: HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == "Bearer syt_rikumi_tok" && rm == "!mainroom:remote.local" {
+                    (StatusCode::OK, axum::Json(json!({ "membership": "join" })))
+                } else {
+                    (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(json!({ "errcode": "M_FORBIDDEN", "error": "Not in room" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/_matrix/client/v3/rooms/{room}/state",
+            get(|| async {
+                (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(json!({ "errcode": "M_FORBIDDEN", "error": "Not in room" })),
+                )
+            }),
+        )
+        .route(
+            "/_matrix/client/v3/rooms/{room}/invite",
+            post(|| async { axum::Json(json!({})) }),
+        )
+        .route(
+            "/_matrix/media/v3/upload",
+            post(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let uri = if auth == "Bearer syt_rikumi_tok" {
+                    "mxc://remote.local/self-uploaded"
+                } else {
+                    "mxc://remote.local/bot-uploaded"
+                };
+                axum::Json(json!({ "content_uri": uri }))
+            }),
+        )
+        .route(
+            "/img.jpg",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
+                    vec![0xFFu8, 0xD8, 0xFF, 0xD9],
+                )
+            }),
+        )
+        .route(
+            "/_matrix/client/v3/rooms/{room}/send/{ev_type}/{txn}",
+            put(
+                move |AxumPath((rm, ev_type, _txn)): AxumPath<(String, String, String)>,
+                      headers: HeaderMap,
+                      axum::Json(body): axum::Json<Value>| {
+                    let sp_ev = Arc::clone(&sp_ev);
+                    let be = Arc::clone(&be);
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth == "Bearer syt_rikumi_tok" {
+                            let mut log = sp_ev.lock().await;
+                            log.push((rm, ev_type, body));
+                            let id = format!("$self-ev-{}", log.len());
+                            axum::Json(json!({ "event_id": id }))
+                        } else {
+                            let mut log = be.lock().await;
+                            log.push((ev_type, body));
+                            let id = format!("$bot-ev-{}", log.len());
+                            axum::Json(json!({ "event_id": id }))
+                        }
+                    }
+                },
+            ),
+        )
+        .route(
+            "/_matrix/client/v3/rooms/{room}/redact/{ev}/{txn}",
+            put(
+                move |AxumPath((_rm, ev, _txn)): AxumPath<(String, String, String)>,
+                      headers: HeaderMap| {
+                    let sp_red = Arc::clone(&sp_red);
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth == "Bearer syt_rikumi_tok" {
+                            sp_red.lock().await.push(ev);
+                        }
+                        axum::Json(json!({ "event_id": "$redact-1" }))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/_matrix/federation/v1/make_join/{room}/{user}",
+            get(move |AxumPath((rm, user)): AxumPath<(String, String)>| {
+                let c = c_id.clone();
+                let p = p_id.clone();
+                let fj = Arc::clone(&fj);
+                async move {
+                    fj.lock().await.push(user.clone());
+                    axum::Json(json!({
+                        "room_version": "10",
+                        "event": {
+                            "room_id": rm,
+                            "sender": user,
+                            "type": "m.room.member",
+                            "state_key": user,
+                            "origin": "puppets.local",
+                            "origin_server_ts": now_millis(),
+                            "depth": 3,
+                            "auth_events": [c, p],
+                            "prev_events": [p],
+                            "content": { "membership": "join" }
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/_matrix/federation/v2/send_join/{room}/{ev}",
+            put(move |axum::Json(join_pdu): axum::Json<Value>| {
+                let cp = c_pdu.clone();
+                let pp = p_pdu.clone();
+                async move {
+                    axum::Json(json!({
+                        "origin": "remote.local",
+                        "auth_chain": [cp, pp],
+                        "state": [cp, pp, join_pdu]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/_matrix/federation/v1/send/{txn}",
+            put(move |axum::Json(body): axum::Json<Value>| {
+                let fp = Arc::clone(&fp);
+                async move {
+                    if let Some(pdus) = body.get("pdus").and_then(|v| v.as_array()) {
+                        for p in pdus {
+                            if p.get("type").and_then(|v| v.as_str()) == Some("m.room.message") {
+                                fp.lock().await.push(p.clone());
+                            }
+                        }
+                    }
+                    axum::Json(json!({ "pdus": {} }))
+                }
+            }),
+        );
+
+    let mx_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mx_port = mx_listener.local_addr()?.port();
+    let mx_base = format!("http://127.0.0.1:{mx_port}");
+    let mx_srv = tokio::spawn(async move {
+        let _ = axum::serve(mx_listener, mx_app).await;
+    });
+    fed.keys
+        .set_endpoint_override("remote.local", &mx_base)
+        .await;
+
+    let mx = MatrixUserBotClient::new(
+        mx_base.clone(),
+        "bot-tok".into(),
+        "https://bot.local".into(),
+        dir.path().join("mx_self_state.json"),
+    );
+    mx.set_database(db.clone()).await;
+    mx.set_federation(Arc::clone(&fed)).await;
+
+    let mock_tg = MockClient::new("telegram");
+    db.register_bridge("telegram", "-1001", "matrix", room_id)
+        .await?;
+    let clients = ClientSet::new(db.clone(), None);
+    clients.register_client(Arc::clone(&mock_tg) as _).await;
+    clients.register_client(Arc::clone(&mx) as _).await;
+
+    let ctx = CommandContext {
+        config: Arc::new(AppConfig::default()),
+        db: db.clone(),
+        clients: Arc::clone(&clients),
+        telegram: None,
+        http: http.clone(),
+    };
+
+    // 1. Telegram user Rikumi binds real Matrix self-puppet via `/puppet matrix <token> <home_server>`
+    handle_incoming_message(
+        &ctx,
+        GenericMessage {
+            client_name: "telegram".to_string(),
+            chat_id: "-1001".to_string(),
+            message_id: "tg-cmd-1".to_string(),
+            user_id: "432451705".to_string(),
+            user_display_name: Some("Rikumi".to_string()),
+            text: format!("/puppet matrix syt_rikumi_tok {mx_base}"),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        db.get_puppet("telegram", "432451705", "matrix")
+            .await?
+            .as_deref(),
+        Some(format!("syt_rikumi_tok@{mx_base}").as_str())
+    );
+    // Token command must NEVER be bridged to Matrix
+    assert!(self_puppet_events.lock().await.is_empty());
+    assert!(fed_pdus.lock().await.is_empty());
+    assert!(bot_events.lock().await.is_empty());
+    assert!(mock_tg
+        .sent
+        .lock()
+        .await
+        .iter()
+        .any(|m| m.text.contains("@rikumi:remote.local")));
+
+    // 2. sync_chat_members skips pre-provisioning a federation puppet for Rikumi (who has a self-puppet),
+    //    while still provisioning a federation puppet for Bob.
+    mx.sync_chat_members(
+        room_id,
+        "telegram",
+        &[
+            GenericChatMember {
+                client_name: "telegram".to_string(),
+                chat_id: "-1001".to_string(),
+                user_id: "432451705".to_string(),
+                user_display_name: Some("Rikumi".to_string()),
+                ..Default::default()
+            },
+            GenericChatMember {
+                client_name: "telegram".to_string(),
+                chat_id: "-1001".to_string(),
+                user_id: "202".to_string(),
+                user_display_name: Some("Bob".to_string()),
+                ..Default::default()
+            },
+        ],
+    )
+    .await?;
+    mx.flush_puppet_sync_queue().await;
+    assert_eq!(
+        fed_joined.lock().await.as_slice(),
+        &["@_tietie_telegram_202:puppets.local".to_string()]
+    );
+
+    // 3. Rikumi sends text from Telegram -> sent via real Matrix self-puppet (NOT federation puppet), without "Rikumi: " prefix
+    let bridged = clients
+        .bridge_message(GenericMessage {
+            client_name: "telegram".to_string(),
+            chat_id: "-1001".to_string(),
+            message_id: "tg-m1".to_string(),
+            user_id: "432451705".to_string(),
+            user_display_name: Some("Rikumi".to_string()),
+            text: "hello via self-puppet".to_string(),
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(bridged.len(), 1);
+    assert_eq!(bridged[0].user_id, "@rikumi:remote.local");
+    {
+        let evs = self_puppet_events.lock().await;
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].2["body"], "hello via self-puppet");
+        assert_eq!(evs[0].2["mx.rkm.tietie-bot.message"], true);
+    }
+    assert!(fed_pdus.lock().await.is_empty());
+
+    // 4. Rikumi sends 2 photos + caption -> self-puppet sends both images first, then 1 caption without `[图片] `
+    self_puppet_events.lock().await.clear();
+    let img_url = format!("{mx_base}/img.jpg");
+    clients
+        .bridge_message(GenericMessage {
+            client_name: "telegram".to_string(),
+            chat_id: "-1001".to_string(),
+            message_id: "tg-m2".to_string(),
+            user_id: "432451705".to_string(),
+            user_display_name: Some("Rikumi".to_string()),
+            text: "两张风景".to_string(),
+            media_bridging_prefix: Some("[图片] ".to_string()),
+            media: Some(GenericMedia {
+                media_type: MediaType::Photo,
+                url: img_url.clone(),
+                thumbnail: None,
+                mime_type: "image/jpeg".to_string(),
+                size: 4,
+                width: Some(10),
+                height: Some(10),
+                telegram_file_id: None,
+                is_animation: None,
+                raw_data: None,
+            }),
+            extra_media: vec![GenericMedia {
+                media_type: MediaType::Photo,
+                url: format!("{img_url}?2"),
+                thumbnail: None,
+                mime_type: "image/jpeg".to_string(),
+                size: 4,
+                width: Some(10),
+                height: Some(10),
+                telegram_file_id: None,
+                is_animation: None,
+                raw_data: None,
+            }],
+            ..Default::default()
+        })
+        .await;
+    {
+        let evs = self_puppet_events.lock().await;
+        assert_eq!(evs.len(), 3, "expected 2 images + 1 caption: {evs:?}");
+        assert_eq!(evs[0].2["msgtype"], "m.image");
+        assert_eq!(evs[0].2["url"], "mxc://remote.local/self-uploaded");
+        assert_eq!(evs[1].2["msgtype"], "m.image");
+        assert_eq!(evs[2].2["msgtype"], "m.text");
+        assert_eq!(evs[2].2["body"], "两张风景");
+    }
+
+    // 5. Rikumi edits tg-m1 -> edited by the SAME real Matrix self-puppet
+    self_puppet_events.lock().await.clear();
+    clients
+        .bridge_edited_message(GenericMessage {
+            client_name: "telegram".to_string(),
+            chat_id: "-1001".to_string(),
+            message_id: "tg-m1".to_string(),
+            user_id: "432451705".to_string(),
+            user_display_name: Some("Rikumi".to_string()),
+            text: "edited via self-puppet".to_string(),
+            ..Default::default()
+        })
+        .await;
+    {
+        let evs = self_puppet_events.lock().await;
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].2["m.relates_to"]["rel_type"], "m.replace");
+        assert_eq!(evs[0].2["m.new_content"]["body"], "edited via self-puppet");
+    }
+
+    // 6. Rikumi reacts and retracts -> sent & redacted via real Matrix self-puppet (with echo marker)
+    self_puppet_events.lock().await.clear();
+    clients
+        .bridge_reaction(GenericMessageReaction {
+            client_name: "telegram".to_string(),
+            chat_id: "-1001".to_string(),
+            message_id: "tg-m1".to_string(),
+            user_id: Some("432451705".to_string()),
+            reaction: "❤️".to_string(),
+            ..Default::default()
+        })
+        .await;
+    {
+        let evs = self_puppet_events.lock().await;
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].1, "m.reaction");
+        assert_eq!(evs[0].2["mx.rkm.tietie-bot.message"], true);
+    }
+    clients
+        .bridge_reaction(GenericMessageReaction {
+            client_name: "telegram".to_string(),
+            chat_id: "-1001".to_string(),
+            message_id: "tg-m1".to_string(),
+            user_id: Some("432451705".to_string()),
+            reaction: "❤️".to_string(),
+            is_retracted: Some(true),
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(self_puppet_redacts.lock().await.len(), 1);
+
+    // 7. In a room where Rikumi's real Matrix account is NOT joined, falls back cleanly to federation puppet
+    self_puppet_events.lock().await.clear();
+    fed_pdus.lock().await.clear();
+    mx.send_message(MessageToSend {
+        client_name: "matrix".to_string(),
+        chat_id: unjoined_room.to_string(),
+        text: "unjoined fallback".to_string(),
+        bridged_message: Some(Box::new(GenericMessage {
+            client_name: "telegram".to_string(),
+            user_id: "432451705".to_string(),
+            user_display_name: Some("Rikumi".to_string()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+    .await?;
+    assert!(self_puppet_events.lock().await.is_empty());
+    assert_eq!(fed_pdus.lock().await.len(), 1);
+    assert_eq!(
+        fed_pdus.lock().await[0]["content"]["body"],
+        "unjoined fallback"
+    );
+
+    // 8. `/puppet clear matrix` removes self-puppet and falls back to federation puppet
+    handle_incoming_message(
+        &ctx,
+        GenericMessage {
+            client_name: "telegram".to_string(),
+            chat_id: "-1001".to_string(),
+            message_id: "tg-cmd-2".to_string(),
+            user_id: "432451705".to_string(),
+            user_display_name: Some("Rikumi".to_string()),
+            text: "/puppet clear matrix".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(db
+        .get_puppet("telegram", "432451705", "matrix")
+        .await?
+        .is_none());
+
+    self_puppet_events.lock().await.clear();
+    fed_pdus.lock().await.clear();
+    clients
+        .bridge_message(GenericMessage {
+            client_name: "telegram".to_string(),
+            chat_id: "-1001".to_string(),
+            message_id: "tg-m3".to_string(),
+            user_id: "432451705".to_string(),
+            user_display_name: Some("Rikumi".to_string()),
+            text: "after clear -> federation".to_string(),
+            ..Default::default()
+        })
+        .await;
+    assert!(self_puppet_events.lock().await.is_empty());
+    assert_eq!(fed_pdus.lock().await.len(), 1);
+    assert_eq!(
+        fed_pdus.lock().await[0]["content"]["body"],
+        "after clear -> federation"
+    );
+
+    mx_srv.abort();
+    Ok(())
+}
