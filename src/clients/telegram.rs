@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
+use base64::Engine as _;
 use reqwest::multipart::{Form, Part};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
@@ -354,15 +355,15 @@ impl TelegramBotClient {
         let user_name_replied = reply.map(|r| get_user_display_name(r.get("from")));
         let user_link_replied = reply.and_then(|r| get_user_link(r.get("from")));
 
-        let entities = msg
+        let raw_entities = msg
             .get("entities")
             .or_else(|| msg.get("caption_entities"))
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|e| transform_entity(e, &text, &self.server_root))
-                    .collect::<Vec<_>>()
-            });
+            .and_then(|v| v.as_array());
+        let entities = raw_entities.map(|arr| {
+            arr.iter()
+                .filter_map(|e| transform_entity(e, &text, &self.server_root))
+                .collect::<Vec<_>>()
+        });
 
         let mut result = GenericMessage {
             client_name: "telegram".to_string(),
@@ -384,6 +385,95 @@ impl TelegramBotClient {
             platform_message: Some(msg.clone()),
             ..Default::default()
         };
+
+        if let Some(arr) = raw_entities {
+            if arr
+                .iter()
+                .any(|e| e.get("type").and_then(|v| v.as_str()) == Some("spoiler"))
+            {
+                let mut utf16: Vec<u16> = result.text.encode_utf16().collect();
+                for e in arr {
+                    if e.get("type").and_then(|v| v.as_str()) == Some("spoiler") {
+                        if let (Some(offset), Some(length)) = (
+                            e.get("offset").and_then(|v| v.as_u64()).map(|n| n as usize),
+                            e.get("length").and_then(|v| v.as_u64()).map(|n| n as usize),
+                        ) {
+                            let end = (offset + length).min(utf16.len());
+                            for unit in utf16.iter_mut().take(end).skip(offset) {
+                                *unit = '\u{2588}' as u16;
+                            }
+                        }
+                    }
+                }
+                result.text = String::from_utf16_lossy(&utf16);
+            }
+        }
+
+        if let Some(poll) = msg.get("poll") {
+            let anon = poll
+                .get("is_anonymous")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let question = poll.get("question").and_then(|v| v.as_str()).unwrap_or("");
+            let description = poll
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let options = poll
+                .get("options")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|o| {
+                            let otext = o.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                            if anon {
+                                format!("- {otext}")
+                            } else {
+                                let count = o
+                                    .get("voter_count")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0);
+                                format!("- {otext} ({count} 人投票)")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            let total = poll
+                .get("total_voter_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let label = if anon { "匿名投票" } else { "投票" };
+            result.text =
+                format!("[{label}] {question}\n\n{description}\n\n{options}\n\n{total} 人已投票");
+        }
+
+        if raw_entities.is_some_and(|arr| {
+            arr.iter()
+                .any(|e| e.get("type").and_then(|v| v.as_str()) == Some("custom_emoji"))
+        }) {
+            prepend_bridging_prefix(
+                &mut result.bridging_prefix,
+                "[点击 emoji 查看对应自定义表情] ",
+            );
+        }
+
+        if msg.get("forward_origin").is_some()
+            || msg.get("forward_from").is_some()
+            || msg.get("forward_from_chat").is_some()
+            || msg.get("forward_sender_name").is_some()
+        {
+            prepend_bridging_prefix(
+                &mut result.bridging_prefix,
+                &format!("[转发自 {}] ", transform_forward_origin(msg)),
+            );
+        }
+
+        let has_media_spoiler = msg
+            .get("has_media_spoiler")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         // Attach photo/video/document/sticker if present
         let photo = msg
@@ -413,6 +503,7 @@ impl TelegramBotClient {
                         &mut result.bridging_prefix,
                         &format!("[{emoji} TGS 贴纸] {preview_url} "),
                     );
+                    result.sticker_preview = extract_thumbnail(st, self).await;
                 } else {
                     let is_video = st.get("is_video").and_then(|v| v.as_bool()).unwrap_or(false);
                     let mime = if is_video { "video/webm" } else { "image/jpeg" };
@@ -443,41 +534,55 @@ impl TelegramBotClient {
                     .and_then(|x| x.as_str())
                     .unwrap_or("video/mp4");
                 let url = self.file_id_to_url(fid, uniq, mime, false).await;
-                prepend_bridging_prefix(&mut result.media_bridging_prefix, "[视频] ");
-                result.media = Some(GenericMedia {
-                    media_type: MediaType::Video,
-                    url,
-                    thumbnail: extract_thumbnail(v, self).await,
-                    mime_type: mime.to_string(),
-                    size: v.get("file_size").and_then(|x| x.as_u64()).unwrap_or(0),
-                    width: v.get("width").and_then(|x| x.as_u64()).map(|w| w as u32),
-                    height: v.get("height").and_then(|x| x.as_u64()).map(|h| h as u32),
-                    telegram_file_id: None,
-                    is_animation: if msg.get("animation").is_some() {
-                        Some(true)
-                    } else {
-                        None
-                    },
-                    raw_data: None,
-                });
+                if has_media_spoiler {
+                    prepend_bridging_prefix(
+                        &mut result.bridging_prefix,
+                        &format!("[带有内容警告的媒体] {url} "),
+                    );
+                } else {
+                    prepend_bridging_prefix(&mut result.media_bridging_prefix, "[视频] ");
+                    result.media = Some(GenericMedia {
+                        media_type: MediaType::Video,
+                        url,
+                        thumbnail: extract_thumbnail(v, self).await,
+                        mime_type: mime.to_string(),
+                        size: v.get("file_size").and_then(|x| x.as_u64()).unwrap_or(0),
+                        width: v.get("width").and_then(|x| x.as_u64()).map(|w| w as u32),
+                        height: v.get("height").and_then(|x| x.as_u64()).map(|h| h as u32),
+                        telegram_file_id: None,
+                        is_animation: if msg.get("animation").is_some() {
+                            Some(true)
+                        } else {
+                            None
+                        },
+                        raw_data: None,
+                    });
+                }
             }
         } else if let Some(p) = photo {
             if let Some(fid) = p.get("file_id").and_then(|x| x.as_str()) {
                 let uniq = p.get("file_unique_id").and_then(|x| x.as_str());
                 let url = self.file_id_to_url(fid, uniq, "image/jpeg", false).await;
-                prepend_bridging_prefix(&mut result.media_bridging_prefix, "[图片] ");
-                result.media = Some(GenericMedia {
-                    media_type: MediaType::Photo,
-                    url,
-                    thumbnail: None,
-                    mime_type: "image/jpeg".to_string(),
-                    size: p.get("file_size").and_then(|x| x.as_u64()).unwrap_or(0),
-                    width: p.get("width").and_then(|x| x.as_u64()).map(|w| w as u32),
-                    height: p.get("height").and_then(|x| x.as_u64()).map(|h| h as u32),
-                    telegram_file_id: None,
-                    is_animation: None,
-                    raw_data: None,
-                });
+                if has_media_spoiler {
+                    prepend_bridging_prefix(
+                        &mut result.bridging_prefix,
+                        &format!("[带有内容警告的媒体] {url} "),
+                    );
+                } else {
+                    prepend_bridging_prefix(&mut result.media_bridging_prefix, "[图片] ");
+                    result.media = Some(GenericMedia {
+                        media_type: MediaType::Photo,
+                        url,
+                        thumbnail: None,
+                        mime_type: "image/jpeg".to_string(),
+                        size: p.get("file_size").and_then(|x| x.as_u64()).unwrap_or(0),
+                        width: p.get("width").and_then(|x| x.as_u64()).map(|w| w as u32),
+                        height: p.get("height").and_then(|x| x.as_u64()).map(|h| h as u32),
+                        telegram_file_id: None,
+                        is_animation: None,
+                        raw_data: None,
+                    });
+                }
             }
         } else if let Some(d) = document {
             if let Some(fid) = d.get("file_id").and_then(|x| x.as_str()) {
@@ -554,6 +659,49 @@ fn get_user_link(user: Option<&Value>) -> Option<String> {
         .map(|id| format!("tg://user?id={id}"))
 }
 
+fn transform_forward_origin(msg: &Value) -> String {
+    let origin = msg.get("forward_origin");
+    let non_empty = |v: Option<&Value>| {
+        v.and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    if let Some(s) = non_empty(origin.and_then(|o| o.get("sender_user_name")))
+        .or_else(|| non_empty(origin.and_then(|o| o.pointer("/sender_chat/title"))))
+        .or_else(|| non_empty(origin.and_then(|o| o.pointer("/chat/title"))))
+        .or_else(|| non_empty(msg.get("forward_sender_name")))
+        .or_else(|| non_empty(msg.pointer("/forward_from_chat/title")))
+    {
+        return s;
+    }
+    let user_candidate = origin
+        .and_then(|o| {
+            o.get("sender_user")
+                .or_else(|| o.get("chat"))
+                .or_else(|| o.get("sender_chat"))
+        })
+        .or_else(|| msg.get("forward_from"))
+        .or_else(|| msg.get("forward_from_chat"));
+    let name = get_user_display_name(user_candidate);
+    if !name.is_empty() {
+        return name;
+    }
+    "未知会话".to_string()
+}
+
+fn encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn transform_entity(
     e: &Value,
     text: &str,
@@ -606,6 +754,19 @@ fn transform_entity(
                 .map(|id| format!("{server_root}/tgmoji/{id}")),
             code_language: None,
         }),
+        "spoiler" => {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+            Some(GenericMessageEntity {
+                entity_type: "link".to_string(),
+                offset,
+                length,
+                url: Some(format!(
+                    "https://httpbin.org/base64/{}",
+                    encode_uri_component(&encoded)
+                )),
+                code_language: None,
+            })
+        }
         "url" | "mention" => {
             let utf16: Vec<u16> = text.encode_utf16().collect();
             let end = (offset + length).min(utf16.len());

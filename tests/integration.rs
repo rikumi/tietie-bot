@@ -3561,7 +3561,7 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
         .await?;
 
     let clients = ClientSet::new(db.clone(), None);
-    clients.register_client(tg as _).await;
+    clients.register_client(Arc::clone(&tg) as _).await;
     clients.register_client(dcb as _).await;
     clients.register_client(mx_puppet as _).await;
 
@@ -3607,46 +3607,153 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
         assert_eq!(tg_photos[0]["caption"], "Alice: [图片] ");
     }
 
-    // 4b. Bridge photo with caption + non-media `[转发] ` prefix
+    // 4b. Bridge Telegram forwarded photo with caption (assembled directly from Telegram forward_origin)
     puppet_pdus.lock().await.clear();
     dc_webhook_posts.lock().await.clear();
     dc_channel_posts.lock().await.clear();
     tg_sent_photos.lock().await.clear();
 
-    let mut fwd_photo_msg = tg_photo_caption.clone();
-    fwd_photo_msg.bridging_prefix = Some("[转发] ".to_string());
+    let mut fwd_photo_msg = tg
+        .transform_message(&json!({
+            "message_id": 13,
+            "date": 1700000004,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 101, "first_name": "Alice", "username": "alice_tg" },
+            "forward_origin": { "type": "channel", "chat": { "id": -1009, "title": "新闻频道" } },
+            "caption": "好看的图",
+            "photo": [{ "file_id": "fid-2", "file_unique_id": "uniq-2", "width": 100, "height": 100, "file_size": 1234 }]
+        }))
+        .await;
+    assert_eq!(
+        fwd_photo_msg.bridging_prefix.as_deref(),
+        Some("[转发自 新闻频道] ")
+    );
+    assert_eq!(
+        fwd_photo_msg.media_bridging_prefix.as_deref(),
+        Some("[图片] ")
+    );
     fwd_photo_msg.media.as_mut().unwrap().url = photo_url.clone();
     clients.bridge_message(fwd_photo_msg).await;
 
-    // Matrix puppet: m.image + m.text with `[转发] 好看的图` (NO `[图片]`)
+    // Matrix puppet: m.image + m.text with `[转发自 新闻频道] 好看的图` (keeps `[转发自 ...]`, omits `[图片]`)
     {
         let pdus = puppet_pdus.lock().await;
         assert_eq!(pdus.len(), 2, "expected media + caption PDUs, got {pdus:?}");
         assert_eq!(pdus[0]["content"]["msgtype"], "m.image");
         assert_eq!(pdus[1]["content"]["msgtype"], "m.text");
-        assert_eq!(pdus[1]["content"]["body"], "[转发] 好看的图");
+        assert_eq!(pdus[1]["content"]["body"], "[转发自 新闻频道] 好看的图");
     }
-    // Discord webhook puppet: `[转发] 好看的图 <url>` (keeps `[转发]`, omits `[图片]`)
+    // Discord webhook puppet: `[转发自 新闻频道] 好看的图 <url>` (keeps `[转发自 ...]`, omits `[图片]`)
     {
         let wh = dc_webhook_posts.lock().await;
         assert_eq!(wh.len(), 1);
-        assert_eq!(wh[0]["content"], format!("[转发] 好看的图 {photo_url}"));
+        assert_eq!(
+            wh[0]["content"],
+            format!("[转发自 新闻频道] 好看的图 {photo_url}")
+        );
     }
-    // Discord non-webhook fallback: `alice\_tg: [转发] [图片] 好看的图 <url>`
+    // Discord non-webhook fallback: `alice\_tg: [转发自 新闻频道] [图片] 好看的图 <url>`
     {
         let ch = dc_channel_posts.lock().await;
         assert_eq!(ch.len(), 1);
         assert_eq!(
             ch[0]["content"],
-            format!("alice\\_tg: [转发] [图片] 好看的图 {photo_url}")
+            format!("alice\\_tg: [转发自 新闻频道] [图片] 好看的图 {photo_url}")
         );
     }
-    // Telegram non-puppet: `Alice: [转发] [图片] 好看的图`
+    // Telegram non-puppet: `Alice: [转发自 新闻频道] [图片] 好看的图`
     {
         let tg_photos = tg_sent_photos.lock().await;
         assert_eq!(tg_photos.len(), 1);
-        assert_eq!(tg_photos[0]["caption"], "Alice: [转发] [图片] 好看的图");
+        assert_eq!(
+            tg_photos[0]["caption"],
+            "Alice: [转发自 新闻频道] [图片] 好看的图"
+        );
     }
+
+    // 4e. Verify Telegram non-native prefixes/formats: custom_emoji, has_media_spoiler, spoiler entity, poll
+    let tg_custom_fwd = tg
+        .transform_message(&json!({
+            "message_id": 14,
+            "date": 1700000005,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 101, "first_name": "Alice" },
+            "forward_from": { "id": 202, "first_name": "Bob", "last_name": "Smith" },
+            "text": "hi 😀",
+            "entities": [{ "type": "custom_emoji", "offset": 3, "length": 2, "custom_emoji_id": "999" }]
+        }))
+        .await;
+    assert_eq!(
+        tg_custom_fwd.bridging_prefix.as_deref(),
+        Some("[转发自 Bob Smith] [点击 emoji 查看对应自定义表情] ")
+    );
+    puppet_pdus.lock().await.clear();
+    clients.bridge_message(tg_custom_fwd).await;
+    {
+        let pdus = puppet_pdus.lock().await;
+        assert_eq!(pdus.len(), 1);
+        assert_eq!(
+            pdus[0]["content"]["body"],
+            "[转发自 Bob Smith] [点击 emoji 查看对应自定义表情] hi 😀"
+        );
+    }
+
+    let tg_spoiler_photo = tg
+        .transform_message(&json!({
+            "message_id": 15,
+            "date": 1700000006,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 101, "first_name": "Alice" },
+            "has_media_spoiler": true,
+            "photo": [{ "file_id": "fid-sp", "file_unique_id": "uniq-sp", "width": 100, "height": 100, "file_size": 1234 }]
+        }))
+        .await;
+    assert!(tg_spoiler_photo.media.is_none());
+    assert!(tg_spoiler_photo
+        .bridging_prefix
+        .as_deref()
+        .is_some_and(|s| s.starts_with("[带有内容警告的媒体] https://bot.test/f/uniq-sp.")));
+
+    let tg_spoiler_text = tg
+        .transform_message(&json!({
+            "message_id": 16,
+            "date": 1700000007,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 101, "first_name": "Alice" },
+            "text": "ab secret cd",
+            "entities": [{ "type": "spoiler", "offset": 3, "length": 6 }]
+        }))
+        .await;
+    assert_eq!(tg_spoiler_text.text, "ab ██████ cd");
+    assert!(tg_spoiler_text
+        .entities
+        .as_ref()
+        .and_then(|e| e.first())
+        .and_then(|e| e.url.as_deref())
+        .is_some_and(|u| u.starts_with("https://httpbin.org/base64/")));
+
+    let tg_poll = tg
+        .transform_message(&json!({
+            "message_id": 17,
+            "date": 1700000008,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 101, "first_name": "Alice" },
+            "poll": {
+                "is_anonymous": false,
+                "question": "晚饭吃啥",
+                "options": [
+                    { "text": "拉面", "voter_count": 3 },
+                    { "text": "寿司", "voter_count": 2 }
+                ],
+                "total_voter_count": 5
+            }
+        }))
+        .await;
+    assert!(tg_poll.text.starts_with("[投票] 晚饭吃啥"));
+    assert!(tg_poll.text.contains("- 拉面 (3 人投票)"));
+    assert!(tg_poll.text.contains("5 人已投票"));
+
+    let _ = tg_photo_caption;
 
     // 4c. Bridge TGS animated sticker (no media attachment): puppet still preserves the link prefix
     puppet_pdus.lock().await.clear();
