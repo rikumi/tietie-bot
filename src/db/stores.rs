@@ -605,6 +605,18 @@ impl Database {
         Ok(token)
     }
 
+    pub async fn list_puppet_tokens(&self, to_client: &str) -> Result<Vec<String>> {
+        let conn = self.lock_conn().await;
+        let mut stmt =
+            conn.prepare("SELECT to_user_token FROM puppet_v2 WHERE to_client = ?1")?;
+        let rows = stmt.query_map(params![to_client], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub async fn del_puppets(
         &self,
         from_client: &str,

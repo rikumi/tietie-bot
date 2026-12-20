@@ -4152,6 +4152,57 @@ async fn telegram_bot_puppeting_command_send_edit_reaction_and_fallback() -> Res
         assert_eq!(hc[0].1["text"], "Alice: not in group");
     }
 
+    // 8b. Incoming messages/reactions from managed puppet bots must be ignored (no echo back)
+    assert!(
+        tg.should_ignore_incoming_message(&json!({
+            "message_id": 601,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 123456, "is_bot": true, "first_name": "AlicePuppet" },
+            "text": "hello from matrix"
+        }))
+        .await
+    );
+    assert!(
+        tg.should_ignore_incoming_user(Some(&json!({
+            "id": 123456,
+            "is_bot": true,
+            "first_name": "AlicePuppet"
+        })))
+        .await
+    );
+    // Directly inserted DB puppet token is picked up dynamically when an incoming bot message arrives
+    db.set_puppet("twitter", "3184828508", "telegram", "777888:DIRECT_DB_TOK")
+        .await?;
+    assert!(
+        tg.should_ignore_incoming_message(&json!({
+            "message_id": 602,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 777888, "is_bot": true, "first_name": "AstraPuppet" },
+            "text": "echoed puppet msg"
+        }))
+        .await
+    );
+    // Human users replying to a puppet message, and unrelated third-party bots, are NOT ignored
+    assert!(
+        !tg.should_ignore_incoming_message(&json!({
+            "message_id": 603,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 101, "is_bot": false, "first_name": "Human" },
+            "reply_to_message": { "message_id": 601, "from": { "id": 123456, "is_bot": true } },
+            "text": "replying to puppet"
+        }))
+        .await
+    );
+    assert!(
+        !tg.should_ignore_incoming_message(&json!({
+            "message_id": 604,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 555666, "is_bot": true, "first_name": "OtherBot" },
+            "text": "unrelated bot"
+        }))
+        .await
+    );
+
     // 9. /puppet clear removes puppet config and restores host bot sending
     handle_incoming_message(
         &ctx,

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -53,6 +53,14 @@ pub fn to_telegram_reaction_emoji(emoji: &str) -> String {
 type PuppetChatCache = HashMap<(String, String, String), String>;
 type PuppetMessageTokens = HashMap<(String, String), String>;
 
+pub fn parse_telegram_bot_id_from_token(token: &str) -> Option<i64> {
+    let (id_part, secret_part) = token.trim().split_once(':')?;
+    if id_part.is_empty() || secret_part.is_empty() {
+        return None;
+    }
+    id_part.parse::<i64>().ok()
+}
+
 pub struct TelegramBotClient {
     token: String,
     api_root: String,
@@ -65,6 +73,8 @@ pub struct TelegramBotClient {
     puppet_chat_cache: Arc<Mutex<PuppetChatCache>>,
     /// Puppet bot token that sent `(chat_id, message_id)` so edits/deletes use the same bot.
     puppet_message_tokens: Arc<Mutex<PuppetMessageTokens>>,
+    /// Known Telegram numeric user IDs of configured puppet bots, used to ignore their echoed updates.
+    puppet_bot_ids: Arc<Mutex<HashSet<i64>>>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
@@ -94,6 +104,7 @@ impl TelegramBotClient {
             self_user_id: Arc::new(Mutex::new(None)),
             puppet_chat_cache: Arc::new(Mutex::new(HashMap::new())),
             puppet_message_tokens: Arc::new(Mutex::new(HashMap::new())),
+            puppet_bot_ids: Arc::new(Mutex::new(HashSet::new())),
             stop_tx: Mutex::new(None),
         })
     }
@@ -109,6 +120,7 @@ impl TelegramBotClient {
             self_user_id: Arc::clone(&self.self_user_id),
             puppet_chat_cache: Arc::clone(&self.puppet_chat_cache),
             puppet_message_tokens: Arc::clone(&self.puppet_message_tokens),
+            puppet_bot_ids: Arc::clone(&self.puppet_bot_ids),
             stop_tx: Mutex::new(None),
         })
     }
@@ -170,9 +182,66 @@ impl TelegramBotClient {
             .await
     }
 
+    pub async fn refresh_puppet_bot_ids(&self) {
+        if let Ok(tokens) = self.db.list_puppet_tokens("telegram").await {
+            let mut ids = self.puppet_bot_ids.lock().await;
+            ids.clear();
+            for token in tokens {
+                if let Some(id) = parse_telegram_bot_id_from_token(&token) {
+                    ids.insert(id);
+                }
+            }
+        }
+    }
+
     pub async fn invalidate_puppet_cache(&self, from_client: &str, from_user_id: &str) {
-        let mut cache = self.puppet_chat_cache.lock().await;
-        cache.retain(|(fc, uid, _), _| !(fc == from_client && uid == from_user_id));
+        {
+            let mut cache = self.puppet_chat_cache.lock().await;
+            cache.retain(|(fc, uid, _), _| !(fc == from_client && uid == from_user_id));
+        }
+        self.refresh_puppet_bot_ids().await;
+    }
+
+    pub async fn should_ignore_incoming_user(&self, user: Option<&Value>) -> bool {
+        let Some(u) = user else {
+            return false;
+        };
+        let Some(uid) = u.get("id").and_then(|v| v.as_i64()) else {
+            return false;
+        };
+        if *self.self_user_id.lock().await == Some(uid) {
+            return true;
+        }
+        if self.puppet_bot_ids.lock().await.contains(&uid) {
+            return true;
+        }
+        if u.get("is_bot").and_then(|v| v.as_bool()) == Some(true) {
+            self.refresh_puppet_bot_ids().await;
+            if self.puppet_bot_ids.lock().await.contains(&uid) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub async fn should_ignore_incoming_message(&self, msg: &Value) -> bool {
+        if self.should_ignore_incoming_user(msg.get("from")).await {
+            return true;
+        }
+        if let (Some(chat_id), Some(msg_id)) = (
+            msg.pointer("/chat/id").and_then(|v| v.as_i64()),
+            msg.get("message_id").and_then(|v| v.as_i64()),
+        ) {
+            if self
+                .puppet_message_tokens
+                .lock()
+                .await
+                .contains_key(&(chat_id.to_string(), msg_id.to_string()))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     async fn get_puppet_token_for_user(
@@ -193,6 +262,9 @@ impl TelegramBotClient {
         let token = token.trim().to_string();
         if token.is_empty() {
             return None;
+        }
+        if let Some(bot_id) = parse_telegram_bot_id_from_token(&token) {
+            self.puppet_bot_ids.lock().await.insert(bot_id);
         }
         let cache_key = (
             from_client.to_string(),
@@ -1114,6 +1186,7 @@ impl GenericClient for TelegramBotClient {
         if let Some(id) = me.get("id").and_then(|v| v.as_i64()) {
             *self.self_user_id.lock().await = Some(id);
         }
+        self.refresh_puppet_bot_ids().await;
 
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
         *self.stop_tx.lock().await = Some(stop_tx);
@@ -1150,28 +1223,49 @@ impl GenericClient for TelegramBotClient {
                                 if msg_date < now_sec - 10 {
                                     continue;
                                 }
+                                if poller_client.should_ignore_incoming_message(msg).await {
+                                    continue;
+                                }
                                 let self_id = *poller_client.self_user_id.lock().await;
-                                emit_telegram_message_member_changes(
+                                let excluded_puppets = poller_client.puppet_bot_ids.lock().await.clone();
+                                emit_telegram_message_member_changes_excluding(
                                     msg,
                                     &poller_client.server_root,
                                     self_id,
+                                    &excluded_puppets,
                                     &tx,
                                 );
                                 let gm = poller_client.transform_message(msg).await;
                                 let _ = tx.send(ClientEvent::Message(gm));
                             } else if let Some(edited) = u.get("edited_message") {
+                                if poller_client.should_ignore_incoming_message(edited).await {
+                                    continue;
+                                }
                                 let gm = poller_client.transform_message(edited).await;
                                 let _ = tx.send(ClientEvent::EditMessage(gm));
                             } else if let Some(react) = u.get("message_reaction") {
+                                if poller_client
+                                    .should_ignore_incoming_user(react.get("user"))
+                                    .await
+                                {
+                                    continue;
+                                }
                                 emit_telegram_reactions(react, &poller_client.server_root, &tx);
                             } else if let Some(cm) = u.get("chat_member") {
-                                let self_id = *poller_client.self_user_id.lock().await;
-                                emit_telegram_chat_member_membership_change(
-                                    cm,
-                                    &poller_client.server_root,
-                                    self_id,
-                                    &tx,
-                                );
+                                if !poller_client
+                                    .should_ignore_incoming_user(
+                                        cm.pointer("/new_chat_member/user"),
+                                    )
+                                    .await
+                                {
+                                    let self_id = *poller_client.self_user_id.lock().await;
+                                    emit_telegram_chat_member_membership_change(
+                                        cm,
+                                        &poller_client.server_root,
+                                        self_id,
+                                        &tx,
+                                    );
+                                }
                                 emit_telegram_chat_member_tag_change(cm, &tx);
                             }
                         }
@@ -1467,12 +1561,21 @@ impl GenericClient for TelegramBotClient {
             }
             *guard
         };
+        self.refresh_puppet_bot_ids().await;
+        let excluded_puppets = self.puppet_bot_ids.lock().await.clone();
         let Ok(admins) = self.get_chat_administrators(chat_id).await else {
             return Ok(None);
         };
         let mut out = Vec::new();
         for item in admins {
             if let Some(user) = item.get("user") {
+                if user
+                    .get("id")
+                    .and_then(|v| v.as_i64())
+                    .is_some_and(|id| excluded_puppets.contains(&id))
+                {
+                    continue;
+                }
                 if let Some(member) =
                     telegram_member_from_user(chat_id, user, &self.server_root, self_id)
                 {
@@ -1738,6 +1841,22 @@ pub fn emit_telegram_message_member_changes(
     self_user_id: Option<i64>,
     tx: &mpsc::UnboundedSender<ClientEvent>,
 ) {
+    emit_telegram_message_member_changes_excluding(
+        msg,
+        server_root,
+        self_user_id,
+        &HashSet::new(),
+        tx,
+    );
+}
+
+fn emit_telegram_message_member_changes_excluding(
+    msg: &Value,
+    server_root: &str,
+    self_user_id: Option<i64>,
+    excluded_ids: &HashSet<i64>,
+    tx: &mpsc::UnboundedSender<ClientEvent>,
+) {
     let Some(chat_id) = msg
         .pointer("/chat/id")
         .and_then(|v| v.as_i64())
@@ -1747,6 +1866,13 @@ pub fn emit_telegram_message_member_changes(
     };
     if let Some(new_members) = msg.get("new_chat_members").and_then(|v| v.as_array()) {
         for user in new_members {
+            if user
+                .get("id")
+                .and_then(|v| v.as_i64())
+                .is_some_and(|id| excluded_ids.contains(&id))
+            {
+                continue;
+            }
             if let Some(member) =
                 telegram_member_from_user(&chat_id, user, server_root, self_user_id)
             {
@@ -1758,13 +1884,19 @@ pub fn emit_telegram_message_member_changes(
         }
     }
     if let Some(left_user) = msg.get("left_chat_member") {
-        if let Some(member) =
-            telegram_member_from_user(&chat_id, left_user, server_root, self_user_id)
+        if left_user
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .is_none_or(|id| !excluded_ids.contains(&id))
         {
-            let _ = tx.send(ClientEvent::MemberChanged(GenericChatMemberEvent {
-                member,
-                action: ChatMembershipAction::Leave,
-            }));
+            if let Some(member) =
+                telegram_member_from_user(&chat_id, left_user, server_root, self_user_id)
+            {
+                let _ = tx.send(ClientEvent::MemberChanged(GenericChatMemberEvent {
+                    member,
+                    action: ChatMembershipAction::Leave,
+                }));
+            }
         }
     }
 }
