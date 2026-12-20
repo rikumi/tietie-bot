@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use axum::body::Body;
-use axum::extract::State;
 use axum::http::{Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
@@ -16,7 +15,7 @@ use crate::clients::telegram::TelegramBotClient;
 use crate::clients::ClientSet;
 use crate::config::AppConfig;
 use crate::db::Database;
-use crate::log_sink::{LogLevel, LogSink};
+use crate::log_sink::LogSink;
 use crate::clients::matrix::federation::MatrixFederationServer;
 use crate::utils::update::UpdateOptions;
 
@@ -89,34 +88,22 @@ pub fn sanitize_server_path(pathname: &str) -> String {
 }
 
 pub fn build_router(state: ServerState) -> Router {
-    let log_state = state.clone();
     routes::register_routes(Router::new())
-        .layer(middleware::from_fn_with_state(log_state, log_allowed_request))
+        .layer(middleware::from_fn(log_allowed_request))
         .with_state(state)
 }
 
-async fn log_allowed_request(
-    State(state): State<ServerState>,
-    req: Request<Body>,
-    next: Next,
-) -> Response {
+async fn log_allowed_request(req: Request<Body>, next: Next) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let res = next.run(req).await;
-    // Do not log 404 scanner hits; log sanitized allowed routes
+    // Do not log 404 scanner hits; log sanitized allowed routes at info level only
     if res.status() != StatusCode::NOT_FOUND {
-        let msg = format!(
+        tracing::info!(
             "[Server] Allowed request: {} {}",
             method,
             sanitize_server_path(&path)
         );
-        if path.starts_with("/_matrix/") || path.starts_with("/.well-known/matrix/") {
-            tracing::info!("{msg}");
-        } else if let Some(sink) = &state.log_sink {
-            sink.log(LogLevel::Warn, msg).await;
-        } else {
-            tracing::warn!("{msg}");
-        }
     }
     res
 }
