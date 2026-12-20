@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -49,6 +50,9 @@ pub fn to_telegram_reaction_emoji(emoji: &str) -> String {
     "👀".to_string()
 }
 
+type PuppetChatCache = HashMap<(String, String, String), String>;
+type PuppetMessageTokens = HashMap<(String, String), String>;
+
 pub struct TelegramBotClient {
     token: String,
     api_root: String,
@@ -57,6 +61,10 @@ pub struct TelegramBotClient {
     http: reqwest::Client,
     reactions: Arc<Mutex<ReactionStack>>,
     self_user_id: Arc<Mutex<Option<i64>>>,
+    /// Verified puppet bot token per `(from_client, from_user_id, chat_id)`.
+    puppet_chat_cache: Arc<Mutex<PuppetChatCache>>,
+    /// Puppet bot token that sent `(chat_id, message_id)` so edits/deletes use the same bot.
+    puppet_message_tokens: Arc<Mutex<PuppetMessageTokens>>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
@@ -84,6 +92,8 @@ impl TelegramBotClient {
             http,
             reactions: Arc::new(Mutex::new(ReactionStack::default())),
             self_user_id: Arc::new(Mutex::new(None)),
+            puppet_chat_cache: Arc::new(Mutex::new(HashMap::new())),
+            puppet_message_tokens: Arc::new(Mutex::new(HashMap::new())),
             stop_tx: Mutex::new(None),
         })
     }
@@ -97,19 +107,30 @@ impl TelegramBotClient {
             http: self.http.clone(),
             reactions: Arc::clone(&self.reactions),
             self_user_id: Arc::clone(&self.self_user_id),
+            puppet_chat_cache: Arc::clone(&self.puppet_chat_cache),
+            puppet_message_tokens: Arc::clone(&self.puppet_message_tokens),
             stop_tx: Mutex::new(None),
         })
     }
 
-    fn endpoint(&self, method: &str) -> String {
-        format!("{}/bot{}/{}", self.api_root, self.token, method)
+    fn endpoint_with_token(&self, token: &str, method: &str) -> String {
+        format!("{}/bot{}/{}", self.api_root, token, method)
     }
 
     pub async fn call_api(&self, method: &str, payload: &Value) -> Result<Value> {
+        self.call_api_with_token(&self.token, method, payload).await
+    }
+
+    async fn call_api_with_token(
+        &self,
+        token: &str,
+        method: &str,
+        payload: &Value,
+    ) -> Result<Value> {
         for attempt in 0..=2u8 {
             let resp = self
                 .http
-                .post(self.endpoint(method))
+                .post(self.endpoint_with_token(token, method))
                 .json(payload)
                 .send()
                 .await
@@ -142,6 +163,81 @@ impl TelegramBotClient {
             .into());
         }
         unreachable!()
+    }
+
+    pub async fn get_puppet_bot_info(&self, puppet_token: &str) -> Result<Value> {
+        self.call_api_with_token(puppet_token, "getMe", &json!({}))
+            .await
+    }
+
+    pub async fn invalidate_puppet_cache(&self, from_client: &str, from_user_id: &str) {
+        let mut cache = self.puppet_chat_cache.lock().await;
+        cache.retain(|(fc, uid, _), _| !(fc == from_client && uid == from_user_id));
+    }
+
+    async fn get_puppet_token_for_user(
+        &self,
+        from_client: &str,
+        from_user_id: &str,
+        chat_id: &str,
+    ) -> Option<String> {
+        if from_client.is_empty() || from_user_id.trim().is_empty() {
+            return None;
+        }
+        let token = self
+            .db
+            .get_puppet(from_client, from_user_id, "telegram")
+            .await
+            .ok()
+            .flatten()?;
+        let token = token.trim().to_string();
+        if token.is_empty() {
+            return None;
+        }
+        let cache_key = (
+            from_client.to_string(),
+            from_user_id.to_string(),
+            chat_id.to_string(),
+        );
+        if self
+            .puppet_chat_cache
+            .lock()
+            .await
+            .get(&cache_key)
+            .is_some_and(|cached| cached == &token)
+        {
+            return Some(token);
+        }
+        match self
+            .call_api_with_token(&token, "getChat", &json!({ "chat_id": chat_id }))
+            .await
+        {
+            Ok(_) => {
+                let mut cache = self.puppet_chat_cache.lock().await;
+                if cache.len() > 2000 {
+                    cache.clear();
+                }
+                cache.insert(cache_key, token.clone());
+                Some(token)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "[TelegramBotClient] Puppet bot for {from_client}:{from_user_id} cannot access chat {chat_id}, falling back to host bot: {err:#}"
+                );
+                None
+            }
+        }
+    }
+
+    async fn record_puppet_message_token(&self, chat_id: &str, message_id: &str, token: &str) {
+        if message_id.is_empty() {
+            return;
+        }
+        let mut map = self.puppet_message_tokens.lock().await;
+        if map.len() > 2000 {
+            map.clear();
+        }
+        map.insert((chat_id.to_string(), message_id.to_string()), token.to_string());
     }
 
     pub async fn get_file_download_url(&self, file_id: &str) -> Result<String> {
@@ -265,7 +361,11 @@ impl TelegramBotClient {
         false
     }
 
-    async fn upload_media_multipart(&self, upload: MultipartUpload<'_>) -> Result<Value> {
+    async fn upload_media_multipart_with_token(
+        &self,
+        token: &str,
+        upload: MultipartUpload<'_>,
+    ) -> Result<Value> {
         let mut form = Form::new()
             .text("chat_id", upload.chat_id.to_string())
             .text("disable_notification", "true")
@@ -273,7 +373,7 @@ impl TelegramBotClient {
                 upload.field_name.to_string(),
                 Part::bytes(upload.data).file_name(upload.filename),
             );
-        if let Some(cap) = upload.caption {
+        if let Some(cap) = upload.caption.filter(|s| !s.is_empty()) {
             form = form.text("caption", cap.to_string());
         }
         if let Some(r) = upload.reply_to {
@@ -281,7 +381,7 @@ impl TelegramBotClient {
         }
         let resp = self
             .http
-            .post(self.endpoint(upload.method))
+            .post(self.endpoint_with_token(token, upload.method))
             .multipart(form)
             .send()
             .await?;
@@ -299,6 +399,189 @@ impl TelegramBotClient {
             retry_after: body.pointer("/parameters/retry_after").and_then(|v| v.as_u64()),
         }
         .into())
+    }
+
+    async fn send_message_with_token(
+        &self,
+        token: &str,
+        is_puppet: bool,
+        mut message: MessageToSend,
+    ) -> Result<GenericMessage> {
+        let sender_prefix = if is_puppet {
+            None
+        } else {
+            message
+                .bridged_message
+                .as_ref()
+                .and_then(|b| b.user_display_name.as_deref())
+                .filter(|s| !s.is_empty())
+                .map(|name| format!("{name}: "))
+        };
+        let include_media_prefix = !is_puppet || message.media.is_none();
+        apply_outgoing_prefixes(
+            &mut message.text,
+            &mut message.entities,
+            &mut message.bridging_prefix,
+            &mut message.media_bridging_prefix,
+            sender_prefix.as_deref(),
+            include_media_prefix,
+        );
+
+        let reply_id = message
+            .message_id_replied
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok());
+        let tg_entities = to_telegram_entities(message.entities.as_deref());
+
+        let (method, field) = match message.media.as_ref() {
+            Some(m) => match m.media_type {
+                MediaType::Sticker => ("sendSticker", "sticker"),
+                MediaType::Photo if m.size < 5_000_000 => ("sendPhoto", "photo"),
+                MediaType::Photo | MediaType::File => ("sendDocument", "document"),
+                MediaType::Video => ("sendVideo", "video"),
+            },
+            None => ("sendMessage", "text"),
+        };
+
+        let mut payload = json!({
+            "chat_id": message.chat_id,
+            "disable_notification": true,
+        });
+        if let Some(r) = reply_id {
+            payload["reply_to_message_id"] = json!(r);
+        }
+        if let Some(media) = &message.media {
+            // Telegram file_ids are bound to the bot that received them; never pass the host bot's
+            // file_id to a different puppet bot to avoid cross-bot boundary errors.
+            let content = if is_puppet {
+                media.url.as_str()
+            } else {
+                media
+                    .telegram_file_id
+                    .as_deref()
+                    .unwrap_or(media.url.as_str())
+            };
+            payload[field] = json!(content);
+            if method != "sendSticker" && (!is_puppet || !message.text.is_empty()) {
+                payload["caption"] = json!(message.text);
+                if let Some(ents) = &tg_entities {
+                    payload["caption_entities"] = json!(ents);
+                }
+            }
+        } else {
+            let text_out = if message.text.trim().is_empty() {
+                "[空消息]".to_string()
+            } else {
+                message.text.clone()
+            };
+            payload["text"] = json!(text_out);
+            if let Some(ents) = &tg_entities {
+                payload["entities"] = json!(ents);
+            }
+        }
+        if let Some(Value::Object(extra)) = &message.platform_message_extra {
+            if let Some(obj) = payload.as_object_mut() {
+                for (k, v) in extra {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+
+        let mut fell_back_to_text = false;
+        let sent = match self.call_api_with_token(token, method, &payload).await {
+            Ok(v) => v,
+            Err(err) if message.media.is_some() && Self::is_remote_url_fetch_error(&err) => {
+                let media = message.media.as_ref().unwrap();
+                let mut uploaded = None;
+                if let Some(raw) = media.raw_data.clone() {
+                    let ext = mime_guess::get_mime_extensions_str(&media.mime_type)
+                        .and_then(|e| e.first().copied())
+                        .unwrap_or("bin");
+                    let caption = if method == "sendSticker" {
+                        None
+                    } else {
+                        Some(message.text.as_str())
+                    };
+                    if let Ok(v) = self
+                        .upload_media_multipart_with_token(
+                            token,
+                            MultipartUpload {
+                                method,
+                                field_name: field,
+                                chat_id: &message.chat_id,
+                                data: raw,
+                                filename: format!("media.{ext}"),
+                                caption,
+                                reply_to: reply_id,
+                            },
+                        )
+                        .await
+                    {
+                        uploaded = Some(v);
+                    }
+                }
+                match uploaded {
+                    Some(v) => v,
+                    None => {
+                        fell_back_to_text = true;
+                        let fallback_text = format!("{} {}", message.text, media.url)
+                            .trim()
+                            .to_string();
+                        let mut fb = json!({
+                            "chat_id": message.chat_id,
+                            "text": fallback_text,
+                            "disable_notification": true,
+                        });
+                        if let Some(r) = reply_id {
+                            fb["reply_to_message_id"] = json!(r);
+                        }
+                        if let Some(ents) = &tg_entities {
+                            fb["entities"] = json!(ents);
+                        }
+                        self.call_api_with_token(token, "sendMessage", &fb).await?
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        };
+
+        let mut result = self.transform_message(&sent).await;
+        if message
+            .media
+            .as_ref()
+            .is_some_and(|m| m.media_type == MediaType::Sticker)
+            && !fell_back_to_text
+        {
+            if is_puppet && message.text.trim().is_empty() {
+                // Sticker sent directly by the puppet already shows who sent it; skip extra text.
+                result.media_message_id = Some(result.message_id.clone());
+            } else {
+                let mut text_payload = json!({
+                    "chat_id": message.chat_id,
+                    "text": message.text,
+                    "disable_notification": true,
+                });
+                if let Some(r) = reply_id {
+                    text_payload["reply_to_message_id"] = json!(r);
+                }
+                let second = self
+                    .call_api_with_token(token, "sendMessage", &text_payload)
+                    .await?;
+                result.media_message_id = Some(result.message_id.clone());
+                if let Some(second_id) = second.get("message_id").and_then(|v| v.as_i64()) {
+                    result.message_id = second_id.to_string();
+                }
+            }
+        }
+        if is_puppet {
+            self.record_puppet_message_token(&message.chat_id, &result.message_id, token)
+                .await;
+            if let Some(media_id) = result.media_message_id.as_deref() {
+                self.record_puppet_message_token(&message.chat_id, media_id, token)
+                    .await;
+            }
+        }
+        Ok(result)
     }
 
     pub async fn transform_message(&self, msg: &Value) -> GenericMessage {
@@ -911,164 +1194,79 @@ impl GenericClient for TelegramBotClient {
         Ok(())
     }
 
-    async fn send_message(&self, mut message: MessageToSend) -> Result<GenericMessage> {
-        let sender_prefix = message
-            .bridged_message
-            .as_ref()
-            .and_then(|b| b.user_display_name.as_deref())
-            .filter(|s| !s.is_empty())
-            .map(|name| format!("{name}: "));
-        apply_outgoing_prefixes(
-            &mut message.text,
-            &mut message.entities,
-            &mut message.bridging_prefix,
-            &mut message.media_bridging_prefix,
-            sender_prefix.as_deref(),
-            true,
-        );
-
-        let reply_id = message
-            .message_id_replied
-            .as_deref()
-            .and_then(|s| s.parse::<i64>().ok());
-        let tg_entities = to_telegram_entities(message.entities.as_deref());
-
-        let (method, field) = match message.media.as_ref() {
-            Some(m) => match m.media_type {
-                MediaType::Sticker => ("sendSticker", "sticker"),
-                MediaType::Photo if m.size < 5_000_000 => ("sendPhoto", "photo"),
-                MediaType::Photo | MediaType::File => ("sendDocument", "document"),
-                MediaType::Video => ("sendVideo", "video"),
-            },
-            None => ("sendMessage", "text"),
-        };
-
-        let mut payload = json!({
-            "chat_id": message.chat_id,
-            "disable_notification": true,
-        });
-        if let Some(r) = reply_id {
-            payload["reply_to_message_id"] = json!(r);
-        }
-        if let Some(media) = &message.media {
-            let content = media
-                .telegram_file_id
-                .as_deref()
-                .unwrap_or(media.url.as_str());
-            payload[field] = json!(content);
-            if method != "sendSticker" {
-                payload["caption"] = json!(message.text);
-                if let Some(ents) = &tg_entities {
-                    payload["caption_entities"] = json!(ents);
-                }
+    async fn send_message(&self, message: MessageToSend) -> Result<GenericMessage> {
+        let puppet_token = if !message.is_service_message {
+            if let Some(bm) = message
+                .bridged_message
+                .as_ref()
+                .filter(|b| !b.is_service_message.unwrap_or(false))
+            {
+                self.get_puppet_token_for_user(&bm.client_name, &bm.user_id, &message.chat_id)
+                    .await
+            } else {
+                None
             }
         } else {
-            payload["text"] = json!(message.text);
-            if let Some(ents) = &tg_entities {
-                payload["entities"] = json!(ents);
-            }
-        }
-        if let Some(Value::Object(extra)) = &message.platform_message_extra {
-            if let Some(obj) = payload.as_object_mut() {
-                for (k, v) in extra {
-                    obj.insert(k.clone(), v.clone());
-                }
-            }
-        }
-
-        let mut fell_back_to_text = false;
-        let sent = match self.call_api(method, &payload).await {
-            Ok(v) => v,
-            Err(err) if message.media.is_some() && Self::is_remote_url_fetch_error(&err) => {
-                let media = message.media.as_ref().unwrap();
-                let mut uploaded = None;
-                if let Some(raw) = media.raw_data.clone() {
-                    let ext = mime_guess::get_mime_extensions_str(&media.mime_type)
-                        .and_then(|e| e.first().copied())
-                        .unwrap_or("bin");
-                    let caption = if method == "sendSticker" {
-                        None
-                    } else {
-                        Some(message.text.as_str())
-                    };
-                    if let Ok(v) = self
-                        .upload_media_multipart(MultipartUpload {
-                            method,
-                            field_name: field,
-                            chat_id: &message.chat_id,
-                            data: raw,
-                            filename: format!("media.{ext}"),
-                            caption,
-                            reply_to: reply_id,
-                        })
-                        .await
-                    {
-                        uploaded = Some(v);
-                    }
-                }
-                match uploaded {
-                    Some(v) => v,
-                    None => {
-                        fell_back_to_text = true;
-                        let fallback_text = format!("{} {}", message.text, media.url)
-                            .trim()
-                            .to_string();
-                        let mut fb = json!({
-                            "chat_id": message.chat_id,
-                            "text": fallback_text,
-                            "disable_notification": true,
-                        });
-                        if let Some(r) = reply_id {
-                            fb["reply_to_message_id"] = json!(r);
-                        }
-                        if let Some(ents) = &tg_entities {
-                            fb["entities"] = json!(ents);
-                        }
-                        self.call_api("sendMessage", &fb).await?
-                    }
-                }
-            }
-            Err(err) => return Err(err),
+            None
         };
 
-        let mut result = self.transform_message(&sent).await;
-        if message
-            .media
-            .as_ref()
-            .is_some_and(|m| m.media_type == MediaType::Sticker)
-            && !fell_back_to_text
-        {
-            let mut text_payload = json!({
-                "chat_id": message.chat_id,
-                "text": message.text,
-                "disable_notification": true,
-            });
-            if let Some(r) = reply_id {
-                text_payload["reply_to_message_id"] = json!(r);
-            }
-            let second = self.call_api("sendMessage", &text_payload).await?;
-            result.media_message_id = Some(result.message_id.clone());
-            if let Some(second_id) = second.get("message_id").and_then(|v| v.as_i64()) {
-                result.message_id = second_id.to_string();
+        if let Some(token) = puppet_token {
+            match self
+                .send_message_with_token(&token, true, message.clone())
+                .await
+            {
+                Ok(sent) => return Ok(sent),
+                Err(err) => {
+                    tracing::warn!(
+                        "[TelegramBotClient] Puppet send failed in {}, falling back to host bot: {err:#}",
+                        message.chat_id
+                    );
+                    if let Some(bm) = message.bridged_message.as_ref() {
+                        self.puppet_chat_cache.lock().await.remove(&(
+                            bm.client_name.clone(),
+                            bm.user_id.clone(),
+                            message.chat_id.clone(),
+                        ));
+                    }
+                }
             }
         }
-        Ok(result)
+
+        self.send_message_with_token(&self.token, false, message)
+            .await
     }
 
     async fn edit_message(&self, mut message: MessageToEdit) -> Result<()> {
-        let sender_prefix = message
-            .bridged_message
-            .as_ref()
-            .and_then(|b| b.user_display_name.as_deref())
-            .filter(|s| !s.is_empty())
-            .map(|name| format!("{name}: "));
+        let puppet_token = if !message.is_service_message {
+            self.puppet_message_tokens
+                .lock()
+                .await
+                .get(&(message.chat_id.clone(), message.message_id.clone()))
+                .cloned()
+        } else {
+            None
+        };
+        let is_puppet = puppet_token.is_some();
+        let token = puppet_token.as_deref().unwrap_or(&self.token);
+
+        let sender_prefix = if is_puppet {
+            None
+        } else {
+            message
+                .bridged_message
+                .as_ref()
+                .and_then(|b| b.user_display_name.as_deref())
+                .filter(|s| !s.is_empty())
+                .map(|name| format!("{name}: "))
+        };
+        let include_media_prefix = !is_puppet || message.media.is_none();
         apply_outgoing_prefixes(
             &mut message.text,
             &mut message.entities,
             &mut message.bridging_prefix,
             &mut message.media_bridging_prefix,
             sender_prefix.as_deref(),
-            true,
+            include_media_prefix,
         );
         let msg_id = message.message_id.parse::<i64>()?;
         let tg_entities = to_telegram_entities(message.entities.as_deref());
@@ -1089,7 +1287,8 @@ impl GenericClient for TelegramBotClient {
             if let Some(ents) = tg_entities {
                 media_obj["caption_entities"] = json!(ents);
             }
-            self.call_api(
+            self.call_api_with_token(
+                token,
                 "editMessageMedia",
                 &json!({
                     "chat_id": message.chat_id,
@@ -1107,7 +1306,10 @@ impl GenericClient for TelegramBotClient {
             if let Some(ents) = tg_entities {
                 payload["entities"] = json!(ents);
             }
-            if let Err(err) = self.call_api("editMessageText", &payload).await {
+            if let Err(err) = self
+                .call_api_with_token(token, "editMessageText", &payload)
+                .await
+            {
                 if let Some(tg_err) = err.downcast_ref::<TelegramApiError>() {
                     if tg_err.error_code == 400
                         && tg_err
@@ -1126,7 +1328,14 @@ impl GenericClient for TelegramBotClient {
 
     async fn delete_message(&self, chat_id: &str, message_id: &str) -> Result<()> {
         let msg_id = message_id.parse::<i64>()?;
-        self.call_api(
+        let puppet_token = self
+            .puppet_message_tokens
+            .lock()
+            .await
+            .remove(&(chat_id.to_string(), message_id.to_string()));
+        let token = puppet_token.as_deref().unwrap_or(&self.token);
+        self.call_api_with_token(
+            token,
             "deleteMessage",
             &json!({ "chat_id": chat_id, "message_id": msg_id }),
         )
@@ -1135,8 +1344,64 @@ impl GenericClient for TelegramBotClient {
     }
 
     async fn apply_reaction(&self, reaction: GenericMessageReaction) -> Result<()> {
-        let key = format!("{}|{}", reaction.chat_id, reaction.message_id);
         let msg_id = reaction.message_id.parse::<i64>()?;
+        let puppet_token = if let Some(uid) = reaction.user_id.as_deref() {
+            if reaction.client_name != "telegram" {
+                self.get_puppet_token_for_user(&reaction.client_name, uid, &reaction.chat_id)
+                    .await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(token) = puppet_token {
+            let pkey = format!(
+                "puppet:{}:{}|{}|{}",
+                reaction.client_name,
+                reaction.user_id.as_deref().unwrap_or_default(),
+                reaction.chat_id,
+                reaction.message_id
+            );
+            let reactions_payload = if reaction.is_retracted.unwrap_or(false) {
+                let last = self.reactions.lock().await.remove(&pkey, &reaction.reaction);
+                match last {
+                    Some(emoji) => {
+                        json!([{ "type": "emoji", "emoji": to_telegram_reaction_emoji(&emoji) }])
+                    }
+                    None => json!([]),
+                }
+            } else {
+                self.reactions
+                    .lock()
+                    .await
+                    .push(&pkey, &reaction.reaction, Duration::from_secs(3600));
+                json!([{ "type": "emoji", "emoji": to_telegram_reaction_emoji(&reaction.reaction) }])
+            };
+            match self
+                .call_api_with_token(
+                    &token,
+                    "setMessageReaction",
+                    &json!({
+                        "chat_id": reaction.chat_id,
+                        "message_id": msg_id,
+                        "reaction": reactions_payload,
+                    }),
+                )
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(err) => {
+                    tracing::warn!(
+                        "[TelegramBotClient] Puppet reaction failed in {}, falling back to host bot: {err:#}",
+                        reaction.chat_id
+                    );
+                }
+            }
+        }
+
+        let key = format!("{}|{}", reaction.chat_id, reaction.message_id);
         let reactions_payload = if reaction.is_retracted.unwrap_or(false) {
             let last = self.reactions.lock().await.remove(&key, &reaction.reaction);
             match last {

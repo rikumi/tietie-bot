@@ -41,6 +41,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS drinks (id INTEGER PRIMARY KEY, name TEXT NOT NULL, group_id INT NOT NULL);
             CREATE TABLE IF NOT EXISTS foods (id INTEGER PRIMARY KEY, name TEXT NOT NULL, chat_id text NOT NULL, user_id TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS paren (client_name TEXT NOT NULL, chat_id TEXT NOT NULL, enabled INT NOT NULL);
+            CREATE TABLE IF NOT EXISTS puppet_v2 (from_client TEXT NOT NULL DEFAULT 'matrix', from_user_id TEXT NOT NULL, to_client TEXT NOT NULL DEFAULT 'telegram', to_user_token TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS repeat (client_name TEXT NOT NULL, chat_id TEXT NOT NULL, enabled INT NOT NULL);
             CREATE TABLE IF NOT EXISTS short_url (id TEXT PRIMARY KEY, url TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS stickers (id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, client_name TEXT NOT NULL, name TEXT NOT NULL, telegram_file_id TEXT NOT NULL, UNIQUE(user_id, client_name, name));
@@ -555,5 +556,73 @@ impl Database {
             )
             .optional()?;
         Ok(video_id)
+    }
+
+    // --- Puppet (puppet_v2, compatible with historical TS schema) ---
+    pub async fn set_puppet(
+        &self,
+        from_client: &str,
+        from_user_id: &str,
+        to_client: &str,
+        to_user_token: &str,
+    ) -> Result<()> {
+        let conn = self.lock_conn().await;
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM puppet_v2 WHERE from_client = ?1 AND to_client = ?2 AND from_user_id = ?3",
+                params![from_client, to_client, from_user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            conn.execute(
+                "UPDATE puppet_v2 SET to_user_token = ?1 WHERE from_client = ?2 AND to_client = ?3 AND from_user_id = ?4",
+                params![to_user_token, from_client, to_client, from_user_id],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO puppet_v2 (from_client, from_user_id, to_client, to_user_token) VALUES (?1, ?2, ?3, ?4)",
+                params![from_client, from_user_id, to_client, to_user_token],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub async fn get_puppet(
+        &self,
+        from_client: &str,
+        from_user_id: &str,
+        to_client: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.lock_conn().await;
+        let token = conn
+            .query_row(
+                "SELECT to_user_token FROM puppet_v2 WHERE from_client = ?1 AND to_client = ?2 AND from_user_id = ?3",
+                params![from_client, to_client, from_user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(token)
+    }
+
+    pub async fn del_puppets(
+        &self,
+        from_client: &str,
+        from_user_id: &str,
+        to_client: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.lock_conn().await;
+        if let Some(target) = to_client {
+            conn.execute(
+                "DELETE FROM puppet_v2 WHERE from_client = ?1 AND from_user_id = ?2 AND to_client = ?3",
+                params![from_client, from_user_id, target],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM puppet_v2 WHERE from_client = ?1 AND from_user_id = ?2",
+                params![from_client, from_user_id],
+            )?;
+        }
+        Ok(())
     }
 }

@@ -432,6 +432,7 @@ async fn stores_commands_entities_log_sink_and_http_routes() -> Result<()> {
     let specs = command_specs();
     assert!(specs.iter().any(|s| s.command == "bridge"));
     assert!(specs.iter().any(|s| s.command == "isrust"));
+    assert!(specs.iter().any(|s| s.command == "puppet"));
     assert!(specs.iter().any(|s| s.command == "set_video"));
     assert!(!specs.iter().any(|s| s.command == "privacy"));
     assert!(!specs.iter().any(|s| s.command == "nbnhhsh"));
@@ -3201,7 +3202,6 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
     mx_srv.abort();
     Ok(())
 }
-
 #[tokio::test]
 async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Result<()> {
     use axum::extract::Path as AxumPath;
@@ -3814,5 +3814,376 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
     tg_srv.abort();
     dc_srv.abort();
     mx_srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_bot_puppeting_command_send_edit_reaction_and_fallback() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use axum::extract::Path as AxumPath;
+    use axum::routing::post;
+    use axum::Router;
+
+    let dir = tempdir()?;
+    let db = Database::open(dir.path().join("tg_puppet.db"))?;
+    db.init_all().await?;
+
+    let host_calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let puppet_calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let puppet_fail_send = Arc::new(AtomicBool::new(false));
+    let next_msg_id = Arc::new(AtomicI64::new(500));
+
+    let hc = Arc::clone(&host_calls);
+    let pc = Arc::clone(&puppet_calls);
+    let pfs = Arc::clone(&puppet_fail_send);
+    let mid_gen = Arc::clone(&next_msg_id);
+
+    let tg_app = Router::new().route(
+        "/bot{token}/{method}",
+        post(
+            move |AxumPath((token, method)): AxumPath<(String, String)>,
+                  axum::Json(body): axum::Json<Value>| {
+                let hc = Arc::clone(&hc);
+                let pc = Arc::clone(&pc);
+                let pfs = Arc::clone(&pfs);
+                let mid_gen = Arc::clone(&mid_gen);
+                async move {
+                    let is_puppet = token == "123456:PUPPET_TOK";
+                    if is_puppet {
+                        pc.lock().await.push((method.clone(), body.clone()));
+                    } else {
+                        hc.lock().await.push((method.clone(), body.clone()));
+                    }
+                    match method.as_str() {
+                        "getMe" => {
+                            let uname = if is_puppet {
+                                "alice_puppet_bot"
+                            } else {
+                                "tietie_host_bot"
+                            };
+                            axum::Json(json!({
+                                "ok": true,
+                                "result": { "id": if is_puppet { 123456 } else { 9999 }, "is_bot": true, "first_name": uname, "username": uname }
+                            }))
+                        }
+                        "getChat" => {
+                            let cid = body.get("chat_id").and_then(|v| v.as_str()).unwrap_or("");
+                            if is_puppet && cid == "-100999" {
+                                axum::Json(json!({
+                                    "ok": false,
+                                    "error_code": 403,
+                                    "description": "Forbidden: bot is not a member of the supergroup chat"
+                                }))
+                            } else {
+                                axum::Json(json!({
+                                    "ok": true,
+                                    "result": { "id": -1001, "type": "supergroup", "title": "Test Group" }
+                                }))
+                            }
+                        }
+                        "sendMessage" | "sendPhoto" | "sendSticker" => {
+                            if is_puppet && pfs.load(Ordering::SeqCst) {
+                                return axum::Json(json!({
+                                    "ok": false,
+                                    "error_code": 400,
+                                    "description": "Bad Request: wrong file identifier/http url specified"
+                                }));
+                            }
+                            let id = mid_gen.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(json!({
+                                "ok": true,
+                                "result": {
+                                    "message_id": id,
+                                    "chat": { "id": -1001, "type": "supergroup" },
+                                    "date": 1700000000,
+                                    "text": body.get("text").and_then(|v| v.as_str()).unwrap_or("")
+                                }
+                            }))
+                        }
+                        "editMessageText" | "editMessageMedia" | "setMessageReaction" | "deleteMessage" => {
+                            axum::Json(json!({ "ok": true, "result": true }))
+                        }
+                        _ => axum::Json(json!({ "ok": true, "result": {} })),
+                    }
+                }
+            },
+        ),
+    );
+    let tg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let tg_port = tg_listener.local_addr()?.port();
+    let tg_srv = tokio::spawn(async move {
+        let _ = axum::serve(tg_listener, tg_app).await;
+    });
+
+    let tg = TelegramBotClient::with_api_root(
+        "9999:HOST_TOK".into(),
+        format!("http://127.0.0.1:{tg_port}"),
+        "https://bot.test".into(),
+        db.clone(),
+    );
+    let mock_mx = MockClient::new("matrix");
+
+    db.register_bridge("matrix", "!room:m", "telegram", "-1001")
+        .await?;
+    let clients = ClientSet::new(db.clone(), None);
+    clients.register_client(Arc::clone(&tg) as _).await;
+    clients.register_client(Arc::clone(&mock_mx) as _).await;
+
+    let ctx = CommandContext {
+        config: Arc::new(AppConfig::default()),
+        db: db.clone(),
+        clients: Arc::clone(&clients),
+        telegram: Some(Arc::clone(&tg)),
+        http: reqwest::Client::new(),
+    };
+
+    // 1. Matrix user Alice configures Telegram puppet via /puppet <token>; command must NOT bridge token to Telegram
+    handle_incoming_message(
+        &ctx,
+        GenericMessage {
+            client_name: "matrix".to_string(),
+            chat_id: "!room:m".to_string(),
+            message_id: "mx-cmd-1".to_string(),
+            user_id: "@alice:m".to_string(),
+            user_display_name: Some("Alice".to_string()),
+            text: "/puppet 123456:PUPPET_TOK".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        db.get_puppet("matrix", "@alice:m", "telegram")
+            .await?
+            .as_deref(),
+        Some("123456:PUPPET_TOK")
+    );
+    assert!(
+        host_calls
+            .lock()
+            .await
+            .iter()
+            .all(|(m, _)| m != "sendMessage"),
+        "token command must never be bridged to Telegram"
+    );
+    assert!(mock_mx
+        .sent
+        .lock()
+        .await
+        .iter()
+        .any(|m| m.text.contains("@alice_puppet_bot")));
+
+    // 2. Alice sends a text message -> sent via puppet bot WITHOUT "Alice: " prefix
+    puppet_calls.lock().await.clear();
+    host_calls.lock().await.clear();
+    let bridged_txt = clients
+        .bridge_message(GenericMessage {
+            client_name: "matrix".to_string(),
+            chat_id: "!room:m".to_string(),
+            message_id: "mx-m1".to_string(),
+            user_id: "@alice:m".to_string(),
+            user_display_name: Some("Alice".to_string()),
+            text: "hello from matrix".to_string(),
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(bridged_txt.len(), 1);
+    {
+        let pc = puppet_calls.lock().await;
+        assert!(pc.iter().any(|(m, _)| m == "getChat"));
+        let send = pc
+            .iter()
+            .find(|(m, _)| m == "sendMessage")
+            .expect("puppet sendMessage");
+        assert_eq!(send.1["text"], "hello from matrix");
+    }
+    assert!(host_calls.lock().await.is_empty());
+
+    // 3. Alice edits her message -> edited via the SAME puppet bot WITHOUT "Alice: " prefix
+    puppet_calls.lock().await.clear();
+    clients
+        .bridge_edited_message(GenericMessage {
+            client_name: "matrix".to_string(),
+            chat_id: "!room:m".to_string(),
+            message_id: "mx-m1".to_string(),
+            user_id: "@alice:m".to_string(),
+            user_display_name: Some("Alice".to_string()),
+            text: "edited text".to_string(),
+            ..Default::default()
+        })
+        .await;
+    {
+        let pc = puppet_calls.lock().await;
+        let edit = pc
+            .iter()
+            .find(|(m, _)| m == "editMessageText")
+            .expect("puppet editMessageText");
+        assert_eq!(edit.1["text"], "edited text");
+    }
+
+    // 4. Alice reacts -> reaction applied via puppet bot
+    puppet_calls.lock().await.clear();
+    clients
+        .bridge_reaction(GenericMessageReaction {
+            client_name: "matrix".to_string(),
+            chat_id: "!room:m".to_string(),
+            message_id: "mx-m1".to_string(),
+            user_id: Some("@alice:m".to_string()),
+            reaction: "👍".to_string(),
+            ..Default::default()
+        })
+        .await;
+    {
+        let pc = puppet_calls.lock().await;
+        assert!(pc.iter().any(|(m, _)| m == "setMessageReaction"));
+    }
+
+    // 5. Alice sends photo without caption + media_bridging_prefix -> puppet sends photo WITHOUT `[图片]` caption and uses URL (not host telegram_file_id)
+    puppet_calls.lock().await.clear();
+    clients
+        .bridge_message(GenericMessage {
+            client_name: "matrix".to_string(),
+            chat_id: "!room:m".to_string(),
+            message_id: "mx-m2".to_string(),
+            user_id: "@alice:m".to_string(),
+            user_display_name: Some("Alice".to_string()),
+            text: String::new(),
+            media_bridging_prefix: Some("[图片] ".to_string()),
+            media: Some(GenericMedia {
+                media_type: MediaType::Photo,
+                url: "https://bot.test/p.jpg".to_string(),
+                thumbnail: None,
+                mime_type: "image/jpeg".to_string(),
+                size: 100,
+                width: Some(10),
+                height: Some(10),
+                telegram_file_id: Some("HOST_ONLY_FILE_ID".to_string()),
+                is_animation: None,
+                raw_data: None,
+            }),
+            ..Default::default()
+        })
+        .await;
+    {
+        let pc = puppet_calls.lock().await;
+        let send_photo = pc
+            .iter()
+            .find(|(m, _)| m == "sendPhoto")
+            .expect("puppet sendPhoto");
+        assert_eq!(send_photo.1["photo"], "https://bot.test/p.jpg");
+        assert!(send_photo.1.get("caption").is_none());
+    }
+
+    // 6. Alice sends sticker without extra text -> puppet sends ONLY sendSticker, no extra sendMessage
+    puppet_calls.lock().await.clear();
+    clients
+        .bridge_message(GenericMessage {
+            client_name: "matrix".to_string(),
+            chat_id: "!room:m".to_string(),
+            message_id: "mx-m3".to_string(),
+            user_id: "@alice:m".to_string(),
+            user_display_name: Some("Alice".to_string()),
+            text: String::new(),
+            media_bridging_prefix: Some("[😀 贴纸] ".to_string()),
+            media: Some(GenericMedia {
+                media_type: MediaType::Sticker,
+                url: "https://bot.test/s.webp".to_string(),
+                thumbnail: None,
+                mime_type: "image/webp".to_string(),
+                size: 100,
+                width: Some(512),
+                height: Some(512),
+                telegram_file_id: Some("HOST_STICKER_FID".to_string()),
+                is_animation: None,
+                raw_data: None,
+            }),
+            ..Default::default()
+        })
+        .await;
+    {
+        let pc = puppet_calls.lock().await;
+        assert_eq!(pc.len(), 1, "puppet sticker should not send extra text: {pc:?}");
+        assert_eq!(pc[0].0, "sendSticker");
+        assert_eq!(pc[0].1["sticker"], "https://bot.test/s.webp");
+    }
+
+    // 7. When puppet bot fails (cross-boundary error), automatically falls back to host bot with sender + media prefix
+    puppet_calls.lock().await.clear();
+    host_calls.lock().await.clear();
+    puppet_fail_send.store(true, Ordering::SeqCst);
+    clients
+        .bridge_message(GenericMessage {
+            client_name: "matrix".to_string(),
+            chat_id: "!room:m".to_string(),
+            message_id: "mx-m4".to_string(),
+            user_id: "@alice:m".to_string(),
+            user_display_name: Some("Alice".to_string()),
+            text: "fallback check".to_string(),
+            ..Default::default()
+        })
+        .await;
+    puppet_fail_send.store(false, Ordering::SeqCst);
+    {
+        let hc = host_calls.lock().await;
+        let send = hc
+            .iter()
+            .find(|(m, _)| m == "sendMessage")
+            .expect("host fallback sendMessage");
+        assert_eq!(send.1["text"], "Alice: fallback check");
+    }
+
+    // 8. When puppet bot is not a member of a chat (-100999), getChat fails and host bot sends directly
+    host_calls.lock().await.clear();
+    tg.send_message(MessageToSend {
+        client_name: "telegram".to_string(),
+        chat_id: "-100999".to_string(),
+        text: "not in group".to_string(),
+        bridged_message: Some(Box::new(GenericMessage {
+            client_name: "matrix".to_string(),
+            user_id: "@alice:m".to_string(),
+            user_display_name: Some("Alice".to_string()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+    .await?;
+    {
+        let hc = host_calls.lock().await;
+        assert_eq!(hc[0].0, "sendMessage");
+        assert_eq!(hc[0].1["text"], "Alice: not in group");
+    }
+
+    // 9. /puppet clear removes puppet config and restores host bot sending
+    handle_incoming_message(
+        &ctx,
+        GenericMessage {
+            client_name: "matrix".to_string(),
+            chat_id: "!room:m".to_string(),
+            message_id: "mx-cmd-2".to_string(),
+            user_id: "@alice:m".to_string(),
+            user_display_name: Some("Alice".to_string()),
+            text: "/puppet clear".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(db.get_puppet("matrix", "@alice:m", "telegram").await?.is_none());
+
+    puppet_calls.lock().await.clear();
+    host_calls.lock().await.clear();
+    clients
+        .bridge_message(GenericMessage {
+            client_name: "matrix".to_string(),
+            chat_id: "!room:m".to_string(),
+            message_id: "mx-m5".to_string(),
+            user_id: "@alice:m".to_string(),
+            user_display_name: Some("Alice".to_string()),
+            text: "after clear".to_string(),
+            ..Default::default()
+        })
+        .await;
+    assert!(puppet_calls.lock().await.is_empty());
+    assert_eq!(host_calls.lock().await[0].1["text"], "Alice: after clear");
+
+    tg_srv.abort();
     Ok(())
 }
