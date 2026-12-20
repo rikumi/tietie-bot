@@ -3571,11 +3571,13 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
     photo_only_msg.media.as_mut().unwrap().url = photo_url.clone();
     let bridged_photo_only = clients.bridge_message(photo_only_msg).await;
 
-    // Matrix puppet: ONLY sends 1 m.image event, NO extra m.text event containing `[图片]`
+    // Matrix puppet (MSC2530): ONLY sends 1 m.image event with filename == body (no caption), NO extra m.text event
     {
         let pdus = puppet_pdus.lock().await;
         assert_eq!(pdus.len(), 1, "expected only media PDU, got {pdus:?}");
         assert_eq!(pdus[0]["content"]["msgtype"], "m.image");
+        assert_eq!(pdus[0]["content"]["filename"], "mock-photo.jpg");
+        assert_eq!(pdus[0]["content"]["body"], "mock-photo.jpg");
     }
     let mx_photo_res = bridged_photo_only
         .iter()
@@ -3633,15 +3635,35 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
         Some("[图片] ")
     );
     fwd_photo_msg.media.as_mut().unwrap().url = photo_url.clone();
-    clients.bridge_message(fwd_photo_msg).await;
+    clients.bridge_message(fwd_photo_msg.clone()).await;
 
-    // Matrix puppet: m.image + m.text with `[转发自 新闻频道] 好看的图` (keeps `[转发自 ...]`, omits `[图片]`)
+    // Matrix puppet (MSC2530): SINGLE m.image event with filename != body (`[转发自 新闻频道] 好看的图`, omitting `[图片]`)
     {
         let pdus = puppet_pdus.lock().await;
-        assert_eq!(pdus.len(), 2, "expected media + caption PDUs, got {pdus:?}");
+        assert_eq!(pdus.len(), 1, "expected single MSC2530 merged media PDU, got {pdus:?}");
         assert_eq!(pdus[0]["content"]["msgtype"], "m.image");
-        assert_eq!(pdus[1]["content"]["msgtype"], "m.text");
-        assert_eq!(pdus[1]["content"]["body"], "[转发自 新闻频道] 好看的图");
+        assert_eq!(pdus[0]["content"]["filename"], "mock-photo.jpg");
+        assert_eq!(pdus[0]["content"]["body"], "[转发自 新闻频道] 好看的图");
+    }
+
+    // Editing the caption of an MSC2530 media message replaces the media event in-place while preserving m.image & filename
+    puppet_pdus.lock().await.clear();
+    let mut edited_fwd_photo = fwd_photo_msg.clone();
+    edited_fwd_photo.text = "修改后的配文".to_string();
+    clients.bridge_edited_message(edited_fwd_photo).await;
+    {
+        let pdus = puppet_pdus.lock().await;
+        assert_eq!(pdus.len(), 1, "expected single MSC2530 edit PDU, got {pdus:?}");
+        assert_eq!(pdus[0]["content"]["m.relates_to"]["rel_type"], "m.replace");
+        assert_eq!(pdus[0]["content"]["m.new_content"]["msgtype"], "m.image");
+        assert_eq!(
+            pdus[0]["content"]["m.new_content"]["filename"],
+            "mock-photo.jpg"
+        );
+        assert_eq!(
+            pdus[0]["content"]["m.new_content"]["body"],
+            "[转发自 新闻频道] 修改后的配文"
+        );
     }
     // Discord webhook puppet: `[转发自 新闻频道] 好看的图 <url>` (keeps `[转发自 ...]`, omits `[图片]`)
     {
@@ -3776,7 +3798,7 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
         );
     }
 
-    // 4d. Matrix non-puppet fallback mode still keeps `Alice: [图片] ` text message after media
+    // 4d. Matrix non-puppet fallback mode merges `Alice: [图片] ` into the m.image event via MSC2530
     mx_fallback
         .send_message(MessageToSend {
             client_name: "matrix".to_string(),
@@ -3805,10 +3827,10 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
         .await?;
     {
         let evs = bot_events.lock().await;
-        assert_eq!(evs.len(), 2, "fallback bot should send media + text: {evs:?}");
+        assert_eq!(evs.len(), 1, "fallback bot should merge media + caption via MSC2530: {evs:?}");
         assert_eq!(evs[0]["msgtype"], "m.image");
-        assert_eq!(evs[1]["msgtype"], "m.text");
-        assert_eq!(evs[1]["body"], "Alice: [图片] ");
+        assert_eq!(evs[0]["filename"], "mock-photo.jpg");
+        assert_eq!(evs[0]["body"], "Alice: [图片] ");
     }
 
     tg_srv.abort();
