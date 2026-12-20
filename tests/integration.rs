@@ -1102,6 +1102,30 @@ async fn matrix_client_reactions_429_kicked_and_mxc_proxy() -> Result<()> {
 #[tokio::test]
 async fn discord_clients_parsing_kicked_and_rest() -> Result<()> {
     assert_eq!(convert_discord_message(r"a\b"), "ab");
+    assert_eq!(
+        convert_discord_message(":arrow_left: Irumiri 跑掉喵 ~"),
+        "⬅️ Irumiri 跑掉喵 ~"
+    );
+    assert_eq!(
+        convert_discord_message(":arrow_right: lordpush 来啦喵 ~"),
+        "➡️ lordpush 来啦喵 ~"
+    );
+    assert_eq!(
+        convert_discord_message(":keyboard: AzurDream07 回来了喵"),
+        "⌨️ AzurDream07 回来了喵"
+    );
+    assert_eq!(
+        convert_discord_message(":person_walking: AzurDream07 暂时离开了..."),
+        "🚶 AzurDream07 暂时离开了..."
+    );
+    assert_eq!(
+        convert_discord_message(":medal: :sports_medal: :skull: :skeleton:"),
+        "🏅 🏅 💀 💀"
+    );
+    assert_eq!(
+        convert_discord_message("<:arrow_left:123456789> :not_a_real_emoji: :smile:"),
+        "<:arrow_left:123456789> :not_a_real_emoji: :smile:"
+    );
     let media = extract_discord_media(&[json!({
         "url": "https://cdn.discordapp.com/a.png",
         "content_type": "image/png",

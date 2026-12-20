@@ -30,12 +30,37 @@ const SPAM_MODE_COUNT: u32 = 10;
 
 pub fn convert_discord_message(text: &str) -> String {
     static RTL_RE: OnceLock<Regex> = OnceLock::new();
-    let re = RTL_RE.get_or_init(|| {
+    static EMOJI_RE: OnceLock<Regex> = OnceLock::new();
+
+    let rtl_re = RTL_RE.get_or_init(|| {
         Regex::new(r"([\u{04c7}-\u{0591}\u{05D0}-\u{05EA}\u{05F0}-\u{05F4}\u{0600}-\u{06FF}\u{FE70}-\u{FEFF}])")
             .expect("valid regex")
     });
-    let step1 = re.replace_all(text, "$1\u{202C}");
-    step1.replace('\\', "")
+    let emoji_re = EMOJI_RE.get_or_init(|| {
+        Regex::new(r"<a?:\w+:\d+>|:([A-Za-z0-9_+-]+):").expect("valid regex")
+    });
+
+    let step1 = rtl_re.replace_all(text, "$1\u{202C}");
+    let step2 = step1.replace('\\', "");
+    emoji_re
+        .replace_all(&step2, |caps: &regex::Captures| {
+            if let Some(name) = caps.get(1) {
+                let mapped = match name.as_str() {
+                    "arrow_left" => Some("⬅️"),
+                    "arrow_right" => Some("➡️"),
+                    "keyboard" => Some("⌨️"),
+                    "person_walking" => Some("🚶"),
+                    "medal" | "sports_medal" => Some("🏅"),
+                    "skull" | "skeleton" => Some("💀"),
+                    _ => None,
+                };
+                if let Some(emoji) = mapped {
+                    return emoji.to_string();
+                }
+            }
+            caps[0].to_string()
+        })
+        .into_owned()
 }
 
 pub fn extract_discord_media(attachments: &[Value]) -> Option<GenericMedia> {
