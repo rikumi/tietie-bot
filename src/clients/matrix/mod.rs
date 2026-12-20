@@ -684,7 +684,7 @@ impl MatrixUserBotClient {
         }
         let edited = content.get("m.new_content");
         let target_content = edited.unwrap_or(content);
-        let mut text = extract_matrix_body(target_content);
+        let text = extract_matrix_body(target_content);
         let (display_name, avatar_url) = self.get_user_profile(sender).await;
         let handle = sender
             .trim_start_matches('@')
@@ -733,14 +733,6 @@ impl MatrixUserBotClient {
             }
             _ => None,
         };
-        // MSC2530: if `filename` is present and matches `body`, `body` is just the filename (no caption).
-        if media.is_some() {
-            if let Some(filename) = target_content.get("filename").and_then(|v| v.as_str()) {
-                if text.trim() == filename.trim() {
-                    text.clear();
-                }
-            }
-        }
 
         let event_id = if edited.is_some() {
             content
@@ -856,89 +848,6 @@ fn escape_html(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#039;")
-}
-
-fn matrix_media_type(media: &GenericMedia) -> &'static str {
-    match media.media_type {
-        MediaType::Sticker if !media.mime_type.starts_with("image/") => "video",
-        MediaType::Sticker => "sticker",
-        MediaType::Photo => "image",
-        MediaType::Video => "video",
-        MediaType::File => "file",
-    }
-}
-
-fn derive_media_filename(media: &GenericMedia, matrix_type: &str) -> String {
-    let without_query = media
-        .url
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('/');
-    if let Some(seg) = without_query.rsplit('/').next() {
-        let valid = !seg.is_empty()
-            && seg.len() <= 120
-            && seg.contains('.')
-            && !seg.starts_with('.')
-            && !seg.ends_with('.')
-            && !seg.chars().any(char::is_whitespace);
-        if valid {
-            return seg.to_string();
-        }
-    }
-    let ext = mime_guess::get_mime_extensions_str(&media.mime_type)
-        .and_then(|exts| exts.first().copied())
-        .unwrap_or("bin");
-    format!("{matrix_type}.{ext}")
-}
-
-/// Build a Matrix media event payload, embedding optional text caption inline per Matrix v1.10 / MSC2530
-/// for `m.image`, `m.video`, and `m.file` (`filename` != `body` signals a caption; `filename` == `body`
-/// signals no caption). Stickers (`m.sticker`) do not support MSC2530 captions.
-fn build_matrix_media_content(
-    media: &GenericMedia,
-    matrix_type: &str,
-    mxc_uri: &str,
-    caption: Option<&str>,
-    entities: Option<&[GenericMessageEntity]>,
-    reply_to: Option<&str>,
-) -> Value {
-    let mut content = json!({
-        "msgtype": format!("m.{matrix_type}"),
-        "url": mxc_uri,
-        "info": {
-            "w": media.width,
-            "h": media.height,
-            "mimetype": media.mime_type,
-            "size": media.size,
-        },
-        "mx.rkm.tietie-bot.message": true,
-    });
-
-    if matrix_type == "sticker" {
-        content["body"] = json!("");
-    } else {
-        let mut filename = derive_media_filename(media, matrix_type);
-        if let Some(cap) = caption.filter(|s| !s.trim().is_empty()) {
-            if filename == cap {
-                filename = format!("media-{filename}");
-            }
-            content["filename"] = json!(filename);
-            content["body"] = json!(cap);
-            if let Some(ents) = entities.filter(|e| !e.is_empty()) {
-                content["format"] = json!("org.matrix.custom.html");
-                content["formatted_body"] = json!(render_entities_to_html(ents, cap));
-            }
-        } else {
-            content["filename"] = json!(filename);
-            content["body"] = json!(filename);
-        }
-    }
-
-    if let Some(replied) = reply_to {
-        content["m.relates_to"] = json!({ "m.in_reply_to": { "event_id": replied } });
-    }
-    content
 }
 
 fn render_entities_to_html(entities: &[GenericMessageEntity], text: &str) -> String {
@@ -1273,33 +1182,35 @@ impl GenericClient for MatrixUserBotClient {
                 let mut puppet_media_sent: Option<(String, String)> = None;
                 let mut puppet_ok = true;
                 if let Some(media) = &message.media {
-                    let matrix_type = matrix_media_type(media);
-                    let supports_msc2530 = matrix_type != "sticker";
+                    let matrix_type = match media.media_type {
+                        MediaType::Sticker if !media.mime_type.starts_with("image/") => "video",
+                        MediaType::Sticker => "sticker",
+                        MediaType::Photo => "image",
+                        MediaType::Video => "video",
+                        MediaType::File => "file",
+                    };
                     let mxc_res = fed
                         .register_proxied_media(&media.url, &media.mime_type)
                         .await;
                     if let Ok(mxc_uri) = mxc_res {
-                        let media_content = if supports_msc2530 {
-                            build_matrix_media_content(
-                                media,
-                                matrix_type,
-                                &mxc_uri,
-                                has_extra_text.then_some(puppet_text_no_media.as_str()),
-                                puppet_entities_no_media.as_deref(),
-                                message.message_id_replied.as_deref(),
-                            )
-                        } else {
-                            build_matrix_media_content(
-                                media,
-                                matrix_type,
-                                &mxc_uri,
-                                None,
-                                None,
-                                (!has_extra_text)
-                                    .then_some(message.message_id_replied.as_deref())
-                                    .flatten(),
-                            )
-                        };
+                        let mut media_content = json!({
+                            "body": "",
+                            "msgtype": format!("m.{matrix_type}"),
+                            "url": mxc_uri,
+                            "info": {
+                                "w": media.width,
+                                "h": media.height,
+                                "mimetype": media.mime_type,
+                                "size": media.size,
+                            },
+                            "mx.rkm.tietie-bot.message": true,
+                        });
+                        if !has_extra_text {
+                            if let Some(replied) = &message.message_id_replied {
+                                media_content["m.relates_to"] =
+                                    json!({ "m.in_reply_to": { "event_id": replied } });
+                            }
+                        }
                         match fed
                             .send_puppet_message(
                                 &message.chat_id,
@@ -1310,27 +1221,7 @@ impl GenericClient for MatrixUserBotClient {
                             )
                             .await
                         {
-                            Ok((ev_id, mxid)) => {
-                                if supports_msc2530 {
-                                    // MSC2530 merged media + optional caption into a single event.
-                                    let formatted_name = fed.format_puppet_displayname(
-                                        &puppet_input.source_client,
-                                        &puppet_input.displayname,
-                                    );
-                                    return Ok(GenericMessage {
-                                        client_name: "matrix".to_string(),
-                                        chat_id: message.chat_id,
-                                        message_id: ev_id.clone(),
-                                        media_message_id: Some(ev_id),
-                                        text: puppet_text_no_media,
-                                        user_id: mxid.clone(),
-                                        user_handle: Some(mxid),
-                                        user_display_name: Some(formatted_name),
-                                        ..Default::default()
-                                    });
-                                }
-                                puppet_media_sent = Some((ev_id, mxid));
-                            }
+                            Ok((ev_id, mxid)) => puppet_media_sent = Some((ev_id, mxid)),
                             Err(err) => {
                                 tracing::warn!(
                                     "[MatrixUserBotClient] Puppet media send failed in {}, falling back to bot user: {err:#}",
@@ -1450,49 +1341,33 @@ impl GenericClient for MatrixUserBotClient {
 
         let mut media_message_id = None;
         if let Some(media) = &message.media {
-            let matrix_type = matrix_media_type(media);
-            let supports_msc2530 = matrix_type != "sticker";
+            let matrix_type = match media.media_type {
+                MediaType::Sticker if !media.mime_type.starts_with("image/") => "video",
+                MediaType::Sticker => "sticker",
+                MediaType::Photo => "image",
+                MediaType::Video => "video",
+                MediaType::File => "file",
+            };
             if let Ok(mxc_uri) = self.upload_url_to_mxc(&media.url).await {
-                if supports_msc2530 {
-                    let content = build_matrix_media_content(
-                        media,
-                        matrix_type,
-                        &mxc_uri,
-                        Some(message.text.as_str()),
-                        message.entities.as_deref(),
-                        message.message_id_replied.as_deref(),
-                    );
-                    let ev_id = self
-                        .send_event_with_retry(&message.chat_id, "m.room.message", &content)
-                        .await?;
-                    let self_id = self
-                        .self_user_id
-                        .lock()
-                        .await
-                        .clone()
-                        .unwrap_or_default();
-                    return Ok(GenericMessage {
-                        client_name: "matrix".to_string(),
-                        chat_id: message.chat_id,
-                        message_id: ev_id.clone(),
-                        media_message_id: Some(ev_id),
-                        text: message.text,
-                        user_id: self_id.clone(),
-                        user_handle: Some(self_id.clone()),
-                        user_display_name: Some(self_id),
-                        ..Default::default()
-                    });
-                }
-                let content = build_matrix_media_content(
-                    media,
-                    matrix_type,
-                    &mxc_uri,
-                    None,
-                    None,
-                    None,
-                );
+                let ev_type = if matrix_type == "sticker" {
+                    "m.sticker"
+                } else {
+                    "m.room.message"
+                };
+                let content = json!({
+                    "body": "",
+                    "msgtype": format!("m.{matrix_type}"),
+                    "url": mxc_uri,
+                    "info": {
+                        "w": media.width,
+                        "h": media.height,
+                        "mimetype": media.mime_type,
+                        "size": media.size,
+                    },
+                    "mx.rkm.tietie-bot.message": true,
+                });
                 media_message_id = Some(
-                    self.send_event_with_retry(&message.chat_id, "m.sticker", &content)
+                    self.send_event_with_retry(&message.chat_id, ev_type, &content)
                         .await?,
                 );
             }
@@ -1559,46 +1434,9 @@ impl GenericClient for MatrixUserBotClient {
                     include_media_prefix,
                 );
 
-                // If the original puppet message was a single media event (MSC2530 or standalone sticker):
+                // If the original puppet message only sent a media event without a text event,
+                // avoid replacing the media event with m.text; send a reply caption if non-empty.
                 if message.media_message_id.as_deref() == Some(message.message_id.as_str()) {
-                    if let Some(media) = message.media.as_ref() {
-                        let matrix_type = matrix_media_type(media);
-                        if matrix_type != "sticker" {
-                            if let Ok(mxc_uri) = fed
-                                .register_proxied_media(&media.url, &media.mime_type)
-                                .await
-                            {
-                                let new_content = build_matrix_media_content(
-                                    media,
-                                    matrix_type,
-                                    &mxc_uri,
-                                    Some(puppet_text.as_str()),
-                                    puppet_entities.as_deref(),
-                                    None,
-                                );
-                                match fed
-                                    .edit_puppet_message(
-                                        &message.chat_id,
-                                        &puppet_input,
-                                        &message.message_id,
-                                        new_content,
-                                        via.as_deref(),
-                                        Some(self.make_invite_callback()),
-                                    )
-                                    .await
-                                {
-                                    Ok(_) => return Ok(()),
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            "[MatrixUserBotClient] Puppet MSC2530 edit failed in {}, falling back to bot user: {err:#}",
-                                            message.chat_id
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Sticker or media re-registration fallback: never overwrite media with m.text
                     if puppet_text.trim().is_empty() {
                         return Ok(());
                     }
@@ -1679,37 +1517,6 @@ impl GenericClient for MatrixUserBotClient {
             sender_prefix.as_deref(),
             true,
         );
-        if message.media_message_id.as_deref() == Some(message.message_id.as_str()) {
-            if let Some(media) = message.media.as_ref() {
-                let matrix_type = matrix_media_type(media);
-                if matrix_type != "sticker" {
-                    if let Ok(mxc_uri) = self.upload_url_to_mxc(&media.url).await {
-                        let new_content = build_matrix_media_content(
-                            media,
-                            matrix_type,
-                            &mxc_uri,
-                            Some(message.text.as_str()),
-                            message.entities.as_deref(),
-                            None,
-                        );
-                        let fallback_body = new_content
-                            .get("body")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let content = json!({
-                            "body": format!("* {fallback_body}"),
-                            "msgtype": format!("m.{matrix_type}"),
-                            "m.new_content": new_content,
-                            "m.relates_to": { "rel_type": "m.replace", "event_id": message.message_id },
-                            "mx.rkm.tietie-bot.message": true,
-                        });
-                        self.send_event_with_retry(&message.chat_id, "m.room.message", &content)
-                            .await?;
-                        return Ok(());
-                    }
-                }
-            }
-        }
         let mut new_content = json!({
             "body": message.text,
             "msgtype": "m.text",
