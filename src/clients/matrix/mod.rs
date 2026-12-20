@@ -1181,7 +1181,7 @@ impl GenericClient for MatrixUserBotClient {
 
                 let mut puppet_media_sent: Option<(String, String)> = None;
                 let mut puppet_ok = true;
-                if let Some(media) = &message.media {
+                for (idx, media) in message.all_media().into_iter().enumerate() {
                     let matrix_type = match media.media_type {
                         MediaType::Sticker if !media.mime_type.starts_with("image/") => "video",
                         MediaType::Sticker => "sticker",
@@ -1205,7 +1205,7 @@ impl GenericClient for MatrixUserBotClient {
                             },
                             "mx.rkm.tietie-bot.message": true,
                         });
-                        if !has_extra_text {
+                        if idx == 0 && !has_extra_text {
                             if let Some(replied) = &message.message_id_replied {
                                 media_content["m.relates_to"] =
                                     json!({ "m.in_reply_to": { "event_id": replied } });
@@ -1221,13 +1221,18 @@ impl GenericClient for MatrixUserBotClient {
                             )
                             .await
                         {
-                            Ok((ev_id, mxid)) => puppet_media_sent = Some((ev_id, mxid)),
+                            Ok((ev_id, mxid)) => {
+                                if puppet_media_sent.is_none() {
+                                    puppet_media_sent = Some((ev_id, mxid));
+                                }
+                            }
                             Err(err) => {
                                 tracing::warn!(
                                     "[MatrixUserBotClient] Puppet media send failed in {}, falling back to bot user: {err:#}",
                                     message.chat_id
                                 );
                                 puppet_ok = false;
+                                break;
                             }
                         }
                     }
@@ -1340,7 +1345,7 @@ impl GenericClient for MatrixUserBotClient {
         );
 
         let mut media_message_id = None;
-        if let Some(media) = &message.media {
+        for media in message.all_media() {
             let matrix_type = match media.media_type {
                 MediaType::Sticker if !media.mime_type.starts_with("image/") => "video",
                 MediaType::Sticker => "sticker",
@@ -1366,10 +1371,12 @@ impl GenericClient for MatrixUserBotClient {
                     },
                     "mx.rkm.tietie-bot.message": true,
                 });
-                media_message_id = Some(
-                    self.send_event_with_retry(&message.chat_id, ev_type, &content)
-                        .await?,
-                );
+                let ev_id = self
+                    .send_event_with_retry(&message.chat_id, ev_type, &content)
+                    .await?;
+                if media_message_id.is_none() {
+                    media_message_id = Some(ev_id);
+                }
             }
         }
 

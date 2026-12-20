@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::discord::{
     can_member_view_discord_channel, convert_discord_message, emit_discord_guild_members,
-    extract_discord_media, extract_discord_text_channels, is_discord_thread_channel,
+    extract_discord_media_list, extract_discord_text_channels, is_discord_thread_channel,
     parse_discord_guild_member, parse_discord_user_member,
 };
 use super::{
@@ -283,17 +283,15 @@ impl DiscordBotClient {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let mut text = convert_discord_message(
+        let text = convert_discord_message(
             msg.get("content").and_then(|v| v.as_str()).unwrap_or(""),
         );
-        if attachments.len() > 1 {
-            let urls = attachments
-                .iter()
-                .filter_map(|a| a.get("url").and_then(|v| v.as_str()))
-                .collect::<Vec<_>>()
-                .join(" ");
-            text = format!("{text} {urls}").trim().to_string();
-        }
+        let mut media_list = extract_discord_media_list(&attachments);
+        let first_media = if media_list.is_empty() {
+            None
+        } else {
+            Some(media_list.remove(0))
+        };
         let referenced = msg.get("referenced_message");
         GenericMessage {
             client_name: "discord-bot".to_string(),
@@ -316,7 +314,8 @@ impl DiscordBotClient {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-            media: extract_discord_media(&attachments),
+            media: first_media,
+            extra_media: media_list,
             message_id_replied: referenced
                 .and_then(|r| r.get("id"))
                 .and_then(|v| v.as_str())
@@ -591,8 +590,14 @@ impl GenericClient for DiscordBotClient {
         );
 
         let rendered = Self::render_dfm(message.entities.as_deref().unwrap_or(&[]), &message.text);
-        let media_url = message.media.as_ref().map(|m| m.url.as_str()).unwrap_or("");
-        let mut content = format!("{rendered} {media_url}").trim().to_string();
+        let media_urls = message
+            .all_media()
+            .into_iter()
+            .map(|m| m.url.as_str())
+            .filter(|u| !u.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut content = format!("{rendered} {media_urls}").trim().to_string();
         if content.is_empty() {
             content = "[空消息]".to_string();
         }
@@ -667,8 +672,15 @@ impl GenericClient for DiscordBotClient {
             include_media_prefix,
         );
         let rendered = Self::render_dfm(message.entities.as_deref().unwrap_or(&[]), &message.text);
-        let media_url = message.media.as_ref().map(|m| m.url.as_str()).unwrap_or("");
-        let content = format!("{rendered} {media_url}").trim().to_string();
+        let media_urls = message
+            .media
+            .iter()
+            .chain(message.extra_media.iter())
+            .map(|m| m.url.as_str())
+            .filter(|u| !u.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let content = format!("{rendered} {media_urls}").trim().to_string();
         if content.is_empty() {
             return Ok(());
         }

@@ -52,6 +52,12 @@ pub fn to_telegram_reaction_emoji(emoji: &str) -> String {
 
 type PuppetChatCache = HashMap<(String, String, String), String>;
 type PuppetMessageTokens = HashMap<(String, String), String>;
+type PendingMediaGroups = HashMap<(String, String), PendingMediaGroup>;
+
+struct PendingMediaGroup {
+    base: GenericMessage,
+    seq: u64,
+}
 
 pub fn parse_telegram_bot_id_from_token(token: &str) -> Option<i64> {
     let (id_part, secret_part) = token.trim().split_once(':')?;
@@ -75,6 +81,8 @@ pub struct TelegramBotClient {
     puppet_message_tokens: Arc<Mutex<PuppetMessageTokens>>,
     /// Known Telegram numeric user IDs of configured puppet bots, used to ignore their echoed updates.
     puppet_bot_ids: Arc<Mutex<HashSet<i64>>>,
+    /// Pending Telegram album messages grouped by `(chat_id, media_group_id)`.
+    pending_media_groups: Arc<Mutex<PendingMediaGroups>>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
@@ -105,6 +113,7 @@ impl TelegramBotClient {
             puppet_chat_cache: Arc::new(Mutex::new(HashMap::new())),
             puppet_message_tokens: Arc::new(Mutex::new(HashMap::new())),
             puppet_bot_ids: Arc::new(Mutex::new(HashSet::new())),
+            pending_media_groups: Arc::new(Mutex::new(HashMap::new())),
             stop_tx: Mutex::new(None),
         })
     }
@@ -121,6 +130,7 @@ impl TelegramBotClient {
             puppet_chat_cache: Arc::clone(&self.puppet_chat_cache),
             puppet_message_tokens: Arc::clone(&self.puppet_message_tokens),
             puppet_bot_ids: Arc::clone(&self.puppet_bot_ids),
+            pending_media_groups: Arc::clone(&self.pending_media_groups),
             stop_tx: Mutex::new(None),
         })
     }
@@ -505,6 +515,68 @@ impl TelegramBotClient {
             .and_then(|s| s.parse::<i64>().ok());
         let tg_entities = to_telegram_entities(message.entities.as_deref());
 
+        // If sending multiple photo/video items (2..=10), try Telegram's native sendMediaGroup first.
+        if !message.extra_media.is_empty() {
+            let all_media = message.all_media();
+            let can_media_group = all_media.len() <= 10
+                && all_media
+                    .iter()
+                    .all(|m| matches!(m.media_type, MediaType::Photo | MediaType::Video));
+            if can_media_group {
+                let mut items = Vec::with_capacity(all_media.len());
+                for (idx, media) in all_media.iter().enumerate() {
+                    let content = if is_puppet {
+                        media.url.as_str()
+                    } else {
+                        media
+                            .telegram_file_id
+                            .as_deref()
+                            .unwrap_or(media.url.as_str())
+                    };
+                    let mut item = json!({
+                        "type": if media.media_type == MediaType::Video { "video" } else { "photo" },
+                        "media": content,
+                    });
+                    if idx == 0 && (!is_puppet || !message.text.is_empty()) {
+                        item["caption"] = json!(message.text);
+                        if let Some(ents) = &tg_entities {
+                            item["caption_entities"] = json!(ents);
+                        }
+                    }
+                    items.push(item);
+                }
+                let mut mg_payload = json!({
+                    "chat_id": message.chat_id,
+                    "media": items,
+                    "disable_notification": true,
+                });
+                if let Some(r) = reply_id {
+                    mg_payload["reply_to_message_id"] = json!(r);
+                }
+                if let Ok(Value::Array(sent_list)) = self
+                    .call_api_with_token(token, "sendMediaGroup", &mg_payload)
+                    .await
+                {
+                    if let Some(first) = sent_list.first() {
+                        let result = self.transform_message(first).await;
+                        if is_puppet {
+                            for item in &sent_list {
+                                if let Some(mid) = item.get("message_id").and_then(|v| v.as_i64()) {
+                                    self.record_puppet_message_token(
+                                        &message.chat_id,
+                                        &mid.to_string(),
+                                        token,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        return Ok(result);
+                    }
+                }
+            }
+        }
+
         let (method, field) = match message.media.as_ref() {
             Some(m) => match m.media_type {
                 MediaType::Sticker => ("sendSticker", "sticker"),
@@ -653,7 +725,119 @@ impl TelegramBotClient {
                     .await;
             }
         }
+        // Fallback for any remaining extra_media when sendMediaGroup wasn't used
+        for extra in &message.extra_media {
+            let (emethod, efield) = match extra.media_type {
+                MediaType::Sticker => ("sendSticker", "sticker"),
+                MediaType::Photo if extra.size < 5_000_000 => ("sendPhoto", "photo"),
+                MediaType::Photo | MediaType::File => ("sendDocument", "document"),
+                MediaType::Video => ("sendVideo", "video"),
+            };
+            let content = if is_puppet {
+                extra.url.as_str()
+            } else {
+                extra
+                    .telegram_file_id
+                    .as_deref()
+                    .unwrap_or(extra.url.as_str())
+            };
+            let epayload = json!({
+                "chat_id": message.chat_id,
+                "disable_notification": true,
+                efield: content,
+            });
+            if let Ok(extra_sent) = self.call_api_with_token(token, emethod, &epayload).await {
+                if is_puppet {
+                    if let Some(mid) = extra_sent.get("message_id").and_then(|v| v.as_i64()) {
+                        self.record_puppet_message_token(
+                            &message.chat_id,
+                            &mid.to_string(),
+                            token,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
         Ok(result)
+    }
+
+    pub async fn dispatch_incoming_message(
+        &self,
+        msg: &Value,
+        tx: &mpsc::UnboundedSender<ClientEvent>,
+        media_group_debounce: Duration,
+    ) {
+        let gm = self.transform_message(msg).await;
+        let Some(group_id) = msg
+            .get("media_group_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            let _ = tx.send(ClientEvent::Message(gm));
+            return;
+        };
+
+        let key = (gm.chat_id.clone(), group_id);
+        let expected_seq = {
+            let mut groups = self.pending_media_groups.lock().await;
+            if let Some(entry) = groups.get_mut(&key) {
+                entry.seq += 1;
+                if let Some(m) = gm.media {
+                    if entry.base.media.is_none() {
+                        entry.base.media = Some(m);
+                    } else {
+                        entry.base.extra_media.push(m);
+                    }
+                }
+                if !gm.extra_media.is_empty() {
+                    entry.base.extra_media.extend(gm.extra_media);
+                }
+                if entry.base.text.is_empty() && !gm.text.is_empty() {
+                    entry.base.text = gm.text;
+                    entry.base.entities = gm.entities;
+                }
+                if let Some(bp) = gm.bridging_prefix {
+                    match entry.base.bridging_prefix.as_mut() {
+                        None => entry.base.bridging_prefix = Some(bp),
+                        Some(existing) if !existing.contains(&bp) => existing.push_str(&bp),
+                        _ => {}
+                    }
+                }
+                if entry.base.media_bridging_prefix.is_none() {
+                    entry.base.media_bridging_prefix = gm.media_bridging_prefix;
+                }
+                if entry.base.message_id_replied.is_none() && gm.message_id_replied.is_some() {
+                    entry.base.message_id_replied = gm.message_id_replied;
+                    entry.base.message_replied = gm.message_replied;
+                    entry.base.user_id_replied = gm.user_id_replied;
+                    entry.base.user_name_replied = gm.user_name_replied;
+                    entry.base.user_link_replied = gm.user_link_replied;
+                }
+                entry.seq
+            } else {
+                groups.insert(key.clone(), PendingMediaGroup { base: gm, seq: 1 });
+                1
+            }
+        };
+
+        let groups_arc = Arc::clone(&self.pending_media_groups);
+        let tx_clone = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(media_group_debounce).await;
+            let ready = {
+                let mut groups = groups_arc.lock().await;
+                if groups.get(&key).is_some_and(|e| e.seq == expected_seq) {
+                    groups.remove(&key).map(|e| e.base)
+                } else {
+                    None
+                }
+            };
+            if let Some(merged) = ready {
+                let _ = tx_clone.send(ClientEvent::Message(merged));
+            }
+        });
     }
 
     pub async fn transform_message(&self, msg: &Value) -> GenericMessage {
@@ -1235,8 +1419,13 @@ impl GenericClient for TelegramBotClient {
                                     &excluded_puppets,
                                     &tx,
                                 );
-                                let gm = poller_client.transform_message(msg).await;
-                                let _ = tx.send(ClientEvent::Message(gm));
+                                poller_client
+                                    .dispatch_incoming_message(
+                                        msg,
+                                        &tx,
+                                        Duration::from_millis(600),
+                                    )
+                                    .await;
                             } else if let Some(edited) = u.get("edited_message") {
                                 if poller_client.should_ignore_incoming_message(edited).await {
                                     continue;

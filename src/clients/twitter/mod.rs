@@ -797,6 +797,7 @@ impl TwitterGroupClient {
         };
 
         let first_media = media_list.first().cloned();
+        let extra_media: Vec<GenericMedia> = media_list.into_iter().skip(1).collect();
         let mut prefix_parts = Vec::new();
         if contents.forwarded_text.is_some() {
             prefix_parts.push("[转发]".to_string());
@@ -827,6 +828,7 @@ impl TwitterGroupClient {
             message_id: ev.message_id.clone(),
             unix_date: Some(ev.timestamp_ms / 1000),
             media: first_media.clone(),
+            extra_media,
             bridging_prefix: first_prefix.clone(),
             media_bridging_prefix: first_media_prefix.clone(),
             message_id_replied: reply_mid,
@@ -1563,9 +1565,10 @@ impl GenericClient for TwitterGroupClient {
         let message_id = Uuid::new_v4().to_string();
         let msg_key = derive_message_key(&c_key, &self_uid, &message_id);
         let mut attachments = Vec::new();
-        let mut attached_original = false;
+        let mut fallback_links = Vec::new();
 
-        if let Some(media) = &message.media {
+        for media in message.all_media() {
+            let mut attached_original = false;
             let max_bytes = self.cfg.max_media_bytes.unwrap_or(20 * 1024 * 1024);
             let try_upload = async |raw_bytes: Vec<u8>, gif_profiles: Option<&[GifProfile]>| -> Result<XChatOutgoingAttachment> {
                 let mut plaintext = raw_bytes;
@@ -1699,17 +1702,12 @@ impl GenericClient for TwitterGroupClient {
                     }
                 }
             }
+            if !attached_original && !media.url.is_empty() {
+                fallback_links.push(media.url.clone());
+            }
         }
 
-        let media_link = if attached_original {
-            String::new()
-        } else {
-            message
-                .media
-                .as_ref()
-                .map(|m| m.url.clone())
-                .unwrap_or_default()
-        };
+        let media_link = fallback_links.join(" ");
         let text = format!("{} {media_link}", message.text).trim().to_string();
         if text.is_empty() && attachments.is_empty() {
             return Err(anyhow!("Cannot send empty Twitter XChat message"));

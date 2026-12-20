@@ -3784,7 +3784,7 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
             text: String::new(),
             media: Some(GenericMedia {
                 media_type: MediaType::Photo,
-                url: photo_url,
+                url: photo_url.clone(),
                 thumbnail: None,
                 mime_type: "image/jpeg".to_string(),
                 size: 4,
@@ -3809,6 +3809,185 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
         assert_eq!(evs[0]["msgtype"], "m.image");
         assert_eq!(evs[1]["msgtype"], "m.text");
         assert_eq!(evs[1]["body"], "Alice: [图片] ");
+    }
+
+    // 4f. Multi-photo/video album (Telegram media_group_id) -> Matrix sends all attachments first, then caption once
+    {
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let debounce = std::time::Duration::from_millis(60);
+        tg.dispatch_incoming_message(
+            &json!({
+                "message_id": 21,
+                "date": 1700000010,
+                "chat": { "id": -1001, "type": "supergroup" },
+                "from": { "id": 101, "first_name": "Alice", "username": "alice_tg" },
+                "media_group_id": "album-99",
+                "caption": "周末出游",
+                "photo": [{ "file_id": "alb-1", "file_unique_id": "u-alb-1", "width": 100, "height": 100, "file_size": 100 }]
+            }),
+            &ev_tx,
+            debounce,
+        )
+        .await;
+        tg.dispatch_incoming_message(
+            &json!({
+                "message_id": 22,
+                "date": 1700000010,
+                "chat": { "id": -1001, "type": "supergroup" },
+                "from": { "id": 101, "first_name": "Alice", "username": "alice_tg" },
+                "media_group_id": "album-99",
+                "photo": [{ "file_id": "alb-2", "file_unique_id": "u-alb-2", "width": 100, "height": 100, "file_size": 100 }]
+            }),
+            &ev_tx,
+            debounce,
+        )
+        .await;
+        tg.dispatch_incoming_message(
+            &json!({
+                "message_id": 23,
+                "date": 1700000010,
+                "chat": { "id": -1001, "type": "supergroup" },
+                "from": { "id": 101, "first_name": "Alice", "username": "alice_tg" },
+                "media_group_id": "album-99",
+                "video": { "file_id": "alb-3", "file_unique_id": "u-alb-3", "mime_type": "video/mp4", "width": 320, "height": 240, "file_size": 500 }
+            }),
+            &ev_tx,
+            debounce,
+        )
+        .await;
+
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(2), ev_rx.recv())
+            .await?
+            .expect("merged media group event");
+        let mut album_msg = match merged {
+            ClientEvent::Message(m) => m,
+            other => panic!("expected ClientEvent::Message, got {other:?}"),
+        };
+        assert_eq!(album_msg.text, "周末出游");
+        assert!(album_msg.media.is_some());
+        assert_eq!(album_msg.extra_media.len(), 2);
+
+        album_msg.media.as_mut().unwrap().url = photo_url.clone();
+        album_msg.extra_media[0].url = format!("{photo_url}?2");
+        album_msg.extra_media[1].url = format!("{photo_url}?3");
+
+        puppet_pdus.lock().await.clear();
+        dc_webhook_posts.lock().await.clear();
+        clients.bridge_message(album_msg).await;
+
+        // Matrix puppet: m.image, m.image, m.video, then ONE m.text caption at the end!
+        let pdus = puppet_pdus.lock().await;
+        assert_eq!(pdus.len(), 4, "expected 3 media + 1 caption PDU, got {pdus:?}");
+        assert_eq!(pdus[0]["content"]["msgtype"], "m.image");
+        assert_eq!(pdus[1]["content"]["msgtype"], "m.image");
+        assert_eq!(pdus[2]["content"]["msgtype"], "m.video");
+        assert_eq!(pdus[3]["content"]["msgtype"], "m.text");
+        assert_eq!(pdus[3]["content"]["body"], "周末出游");
+
+        // Discord webhook puppet: all 3 media URLs + caption in one message without `[图片]`
+        let wh = dc_webhook_posts.lock().await;
+        assert_eq!(wh.len(), 1);
+        assert_eq!(
+            wh[0]["content"],
+            format!("周末出游 {photo_url} {photo_url}?2 {photo_url}?3")
+        );
+    }
+
+    // Captionless multi-photo album -> Matrix puppet sends only the 2 m.image events, no extra text
+    {
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let debounce = std::time::Duration::from_millis(60);
+        tg.dispatch_incoming_message(
+            &json!({
+                "message_id": 24,
+                "date": 1700000011,
+                "chat": { "id": -1001, "type": "supergroup" },
+                "from": { "id": 101, "first_name": "Alice", "username": "alice_tg" },
+                "media_group_id": "album-100",
+                "photo": [{ "file_id": "alb-4", "file_unique_id": "u-alb-4", "width": 100, "height": 100, "file_size": 100 }]
+            }),
+            &ev_tx,
+            debounce,
+        )
+        .await;
+        tg.dispatch_incoming_message(
+            &json!({
+                "message_id": 25,
+                "date": 1700000011,
+                "chat": { "id": -1001, "type": "supergroup" },
+                "from": { "id": 101, "first_name": "Alice", "username": "alice_tg" },
+                "media_group_id": "album-100",
+                "photo": [{ "file_id": "alb-5", "file_unique_id": "u-alb-5", "width": 100, "height": 100, "file_size": 100 }]
+            }),
+            &ev_tx,
+            debounce,
+        )
+        .await;
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(2), ev_rx.recv())
+            .await?
+            .expect("merged captionless album");
+        let mut album_msg = match merged {
+            ClientEvent::Message(m) => m,
+            other => panic!("expected ClientEvent::Message, got {other:?}"),
+        };
+        album_msg.media.as_mut().unwrap().url = photo_url.clone();
+        album_msg.extra_media[0].url = format!("{photo_url}?5");
+
+        puppet_pdus.lock().await.clear();
+        clients.bridge_message(album_msg).await;
+        let pdus = puppet_pdus.lock().await;
+        assert_eq!(pdus.len(), 2, "expected only 2 media PDUs, got {pdus:?}");
+        assert_eq!(pdus[0]["content"]["msgtype"], "m.image");
+        assert_eq!(pdus[1]["content"]["msgtype"], "m.image");
+    }
+
+    // Non-puppet Matrix fallback also sends all media first, then 1 caption text at the end
+    bot_events.lock().await.clear();
+    mx_fallback
+        .send_message(MessageToSend {
+            client_name: "matrix".to_string(),
+            chat_id: room_id.to_string(),
+            text: "两张图".to_string(),
+            media: Some(GenericMedia {
+                media_type: MediaType::Photo,
+                url: photo_url.clone(),
+                thumbnail: None,
+                mime_type: "image/jpeg".to_string(),
+                size: 4,
+                width: Some(10),
+                height: Some(10),
+                telegram_file_id: None,
+                is_animation: None,
+                raw_data: None,
+            }),
+            extra_media: vec![GenericMedia {
+                media_type: MediaType::Photo,
+                url: photo_url,
+                thumbnail: None,
+                mime_type: "image/jpeg".to_string(),
+                size: 4,
+                width: Some(10),
+                height: Some(10),
+                telegram_file_id: None,
+                is_animation: None,
+                raw_data: None,
+            }],
+            media_bridging_prefix: Some("[图片] ".to_string()),
+            bridged_message: Some(Box::new(GenericMessage {
+                user_id: "101".to_string(),
+                user_display_name: Some("Alice".to_string()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+        .await?;
+    {
+        let evs = bot_events.lock().await;
+        assert_eq!(evs.len(), 3, "fallback bot should send 2 media + 1 text: {evs:?}");
+        assert_eq!(evs[0]["msgtype"], "m.image");
+        assert_eq!(evs[1]["msgtype"], "m.image");
+        assert_eq!(evs[2]["msgtype"], "m.text");
+        assert_eq!(evs[2]["body"], "Alice: [图片] 两张图");
     }
 
     tg_srv.abort();

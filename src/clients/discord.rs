@@ -63,11 +63,7 @@ pub fn convert_discord_message(text: &str) -> String {
         .into_owned()
 }
 
-pub fn extract_discord_media(attachments: &[Value]) -> Option<GenericMedia> {
-    if attachments.len() != 1 {
-        return None;
-    }
-    let att = &attachments[0];
+fn extract_single_discord_media(att: &Value) -> Option<GenericMedia> {
     let content_type = att
         .get("content_type")
         .or_else(|| att.get("contentType"))
@@ -84,12 +80,26 @@ pub fn extract_discord_media(attachments: &[Value]) -> Option<GenericMedia> {
         thumbnail: None,
         mime_type: content_type.to_string(),
         size: att.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
-        width: None,
-        height: None,
+        width: att.get("width").and_then(|v| v.as_u64()).map(|n| n as u32),
+        height: att.get("height").and_then(|v| v.as_u64()).map(|n| n as u32),
         telegram_file_id: None,
         is_animation: None,
         raw_data: None,
     })
+}
+
+pub fn extract_discord_media(attachments: &[Value]) -> Option<GenericMedia> {
+    if attachments.len() != 1 {
+        return None;
+    }
+    extract_single_discord_media(&attachments[0])
+}
+
+pub fn extract_discord_media_list(attachments: &[Value]) -> Vec<GenericMedia> {
+    attachments
+        .iter()
+        .filter_map(extract_single_discord_media)
+        .collect()
 }
 
 fn generate_snowflake_nonce() -> String {
@@ -243,17 +253,15 @@ impl DiscordUserBotClient {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let mut text = convert_discord_message(
+        let text = convert_discord_message(
             msg.get("content").and_then(|v| v.as_str()).unwrap_or(""),
         );
-        if attachments.len() > 1 {
-            let urls = attachments
-                .iter()
-                .filter_map(|a| a.get("url").and_then(|v| v.as_str()))
-                .collect::<Vec<_>>()
-                .join(" ");
-            text = format!("{text} {urls}").trim().to_string();
-        }
+        let mut media_list = extract_discord_media_list(&attachments);
+        let first_media = if media_list.is_empty() {
+            None
+        } else {
+            Some(media_list.remove(0))
+        };
         let referenced = msg.get("referenced_message");
         GenericMessage {
             client_name: "discord".to_string(),
@@ -275,7 +283,8 @@ impl DiscordUserBotClient {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-            media: extract_discord_media(&attachments),
+            media: first_media,
+            extra_media: media_list,
             message_id_replied: referenced
                 .and_then(|r| r.get("id"))
                 .and_then(|v| v.as_str())
@@ -637,8 +646,14 @@ impl GenericClient for DiscordUserBotClient {
             sender_prefix.as_deref(),
             true,
         );
-        let media_url = message.media.as_ref().map(|m| m.url.as_str()).unwrap_or("");
-        let mut content = format!("{} {media_url}", message.text).trim().to_string();
+        let media_urls = message
+            .all_media()
+            .into_iter()
+            .map(|m| m.url.as_str())
+            .filter(|u| !u.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut content = format!("{} {media_urls}", message.text).trim().to_string();
         if content.is_empty() {
             content = "[空消息]".to_string();
         }
@@ -680,8 +695,15 @@ impl GenericClient for DiscordUserBotClient {
             sender_prefix.as_deref(),
             true,
         );
-        let media_url = message.media.as_ref().map(|m| m.url.as_str()).unwrap_or("");
-        let content = format!("{} {media_url}", message.text).trim().to_string();
+        let media_urls = message
+            .media
+            .iter()
+            .chain(message.extra_media.iter())
+            .map(|m| m.url.as_str())
+            .filter(|u| !u.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let content = format!("{} {media_urls}", message.text).trim().to_string();
         if content.is_empty() {
             return Ok(());
         }

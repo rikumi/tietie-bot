@@ -92,6 +92,8 @@ pub struct GenericMessage {
     pub unix_date: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<GenericMedia>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_media: Vec<GenericMedia>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entities: Option<Vec<GenericMessageEntity>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -143,6 +145,7 @@ pub struct MessageToSend {
     pub text: String,
     pub chat_id: String,
     pub media: Option<GenericMedia>,
+    pub extra_media: Vec<GenericMedia>,
     pub message_id_replied: Option<String>,
     pub platform_message_extra: Option<serde_json::Value>,
     pub bridged_message: Option<Box<GenericMessage>>,
@@ -153,6 +156,12 @@ pub struct MessageToSend {
     pub is_service_message: bool,
 }
 
+impl MessageToSend {
+    pub fn all_media(&self) -> Vec<&GenericMedia> {
+        self.media.iter().chain(self.extra_media.iter()).collect()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MessageToEdit {
     pub client_name: String,
@@ -161,6 +170,7 @@ pub struct MessageToEdit {
     pub media_message_id: Option<String>,
     pub text: String,
     pub media: Option<GenericMedia>,
+    pub extra_media: Vec<GenericMedia>,
     pub entities: Option<Vec<GenericMessageEntity>>,
     pub bridging_prefix: Option<String>,
     pub media_bridging_prefix: Option<String>,
@@ -560,6 +570,7 @@ impl ClientSet {
                 chat_id: peer.chat_id.clone(),
                 text: from_message.text.clone(),
                 media: from_message.media.clone(),
+                extra_media: from_message.extra_media.clone(),
                 message_id_replied: to_reply,
                 entities: from_message.entities.clone(),
                 bridging_prefix: from_message.bridging_prefix.clone(),
@@ -654,6 +665,7 @@ impl ClientSet {
                 media_message_id: to_media_id,
                 text: from_message.text.clone(),
                 media: from_message.media.clone(),
+                extra_media: from_message.extra_media.clone(),
                 entities: from_message.entities.clone(),
                 bridging_prefix: from_message.bridging_prefix.clone(),
                 media_bridging_prefix: from_message.media_bridging_prefix.clone(),
