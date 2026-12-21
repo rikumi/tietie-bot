@@ -586,7 +586,12 @@ impl ClientSet {
                 ..Default::default()
             };
 
-            let was_command = from_message.text.starts_with('/');
+            // Same shape as the TypeScript client: a slash followed by a word
+            // character, so `/中文` is not taken for a bot command.
+            let was_command = from_message
+                .text
+                .strip_prefix('/')
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
             match to_client.send_message(to_send).await {
                 Ok(to_msg) => {
                     let group = match group_arc.as_ref() {
