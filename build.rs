@@ -33,7 +33,7 @@ fn path_literal(path: &Path) -> String {
 
 fn generate_commands_registry(manifest_dir: &Path, out_dir: &Path) {
     let commands_dir = manifest_dir.join("src").join("commands");
-    let modules = scan_rs_modules(&commands_dir, &["mod", "helpers"]);
+    let modules = scan_rs_modules(&commands_dir, &["mod", "helpers", "js_runtime"]);
 
     let mut code = String::new();
     for (name, path, _) in &modules {
@@ -73,7 +73,7 @@ fn generate_commands_registry(manifest_dir: &Path, out_dir: &Path) {
     code.push_str("        _ => CommandOutcome::NotFound,\n    }\n}\n");
 
     code.push_str(
-        "\npub async fn dispatch_all_message_handlers(\n    ctx: &CommandContext,\n    message: &crate::clients::GenericMessage,\n) {\n",
+        "\n#[allow(unused_variables)]\npub async fn dispatch_all_message_handlers(\n    ctx: &CommandContext,\n    message: &crate::clients::GenericMessage,\n) {\n",
     );
     for (name, _, src) in &modules {
         if src.contains("pub async fn handle_all_messages") {
@@ -83,7 +83,7 @@ fn generate_commands_registry(manifest_dir: &Path, out_dir: &Path) {
     code.push_str("}\n");
 
     code.push_str(
-        "\npub async fn dispatch_general_handlers(\n    ctx: &CommandContext,\n    message: &crate::clients::GenericMessage,\n) {\n",
+        "\n#[allow(unused_variables)]\npub async fn dispatch_general_handlers(\n    ctx: &CommandContext,\n    message: &crate::clients::GenericMessage,\n) {\n",
     );
     for (name, _, src) in &modules {
         if src.contains("pub async fn handle_message") {
@@ -93,7 +93,7 @@ fn generate_commands_registry(manifest_dir: &Path, out_dir: &Path) {
     code.push_str("}\n");
 
     code.push_str(
-        "\npub async fn dispatch_unknown_slash_handlers(\n    ctx: &CommandContext,\n    cmd: &str,\n    message: &crate::clients::GenericMessage,\n) -> bool {\n",
+        "\n#[allow(unused_variables)]\npub async fn dispatch_unknown_slash_handlers(\n    ctx: &CommandContext,\n    cmd: &str,\n    message: &crate::clients::GenericMessage,\n) -> bool {\n",
     );
     for (name, _, src) in &modules {
         if src.contains("pub async fn handle_unknown_slash") {

@@ -38,12 +38,9 @@ use tietie_bot::clients::{
     GenericClient, GenericMedia, GenericMessage, GenericMessageEntity, GenericMessageReaction,
     MediaType, MessageToEdit, MessageToSend, ReactionStack,
 };
-use tietie_bot::commands::count::eval_mc_count;
-use tietie_bot::commands::expand::expand_braces;
-use tietie_bot::commands::jieba::run_jieba;
-use tietie_bot::commands::pk::run_pk;
+use tietie_bot::commands::js_runtime::{resolve_commands_dir, JsCommandRuntime};
 use tietie_bot::commands::{
-    bridge as bridge_cmd, command_specs, handle_incoming_message, CommandContext,
+    all_command_specs, bridge as bridge_cmd, command_specs, handle_incoming_message, CommandContext,
 };
 use tietie_bot::config::{AppConfig, TwitterConfig, TwitterConversationKey};
 use tietie_bot::db::bridge::format_bridge_migration_report;
@@ -51,8 +48,8 @@ use tietie_bot::db::Database;
 use tietie_bot::log_sink::{LogLevel, LogSink, LogSinkOptions};
 use tietie_bot::server::{build_router, sanitize_server_path, ServerState};
 use tietie_bot::utils::update::{
-    branch_slug, parse_github_repo_slug, run_update_pipeline, UpdateOptions, UpdateOutcome,
-    UpdateTarget,
+    branch_slug, has_git_repo, parse_github_repo_slug, resolve_update_branch, run_update_pipeline,
+    UpdateOptions, UpdateOutcome, UpdateTarget,
 };
 
 mod tower_compat {
@@ -350,6 +347,7 @@ async fn client_set_transitive_group_and_kicked_chat_handling() -> Result<()> {
         clients: clients.clone(),
         telegram: None,
         http: reqwest::Client::new(),
+        js_commands: None,
     };
     let mut list_msg = GenericMessage {
         client_name: "mockA".to_string(),
@@ -371,13 +369,11 @@ async fn stores_commands_entities_log_sink_and_http_routes() -> Result<()> {
     let db = Database::open(dir.path().join("stores.db"))?;
     db.init_all().await?;
 
-    // Database stores roundtrip
-    db.set_my_foods(&["ramen".to_string()], "c1", "u1").await?;
-    assert_eq!(db.get_my_foods("c1", "u1").await?.len(), 1);
-    db.add_drinks(&["tea".to_string()], "c1").await?;
-    assert_eq!(db.pick_drink("c1").await?, Some("tea".to_string()));
-    db.set_autoreact("tg", "c1", "kw", "👍").await?;
-    assert_eq!(db.get_autoreact("tg", "c1").await?.len(), 1);
+    // Core database stores roundtrip
+    db.set_discord_webhook_enabled("c1", false).await?;
+    assert!(!db.is_discord_webhook_enabled("c1").await?);
+    db.set_update_receiver_enabled("matrix", "!r:m", true).await?;
+    assert!(db.is_update_receiver_enabled("matrix", "!r:m").await?);
     db.set_telegram_file_id("uniq-1", "file-v2").await?;
     assert_eq!(
         db.get_telegram_file_id("uniq-1").await?,
@@ -430,27 +426,10 @@ async fn stores_commands_entities_log_sink_and_http_routes() -> Result<()> {
     assert_eq!(stack.remove("k", "🔥").as_deref(), Some("👍"));
     assert_eq!(stack.remove("k", "👍"), None);
 
-    // Built-in commands + compile-time auto-discovery registry check
+    // Only built-in /bridge and /puppet remain in Rust compile-time command registry
     let specs = command_specs();
-    assert!(specs.iter().any(|s| s.command == "bridge"));
-    assert!(specs.iter().any(|s| s.command == "isrust"));
-    assert!(specs.iter().any(|s| s.command == "puppet"));
-    assert!(specs.iter().any(|s| s.command == "set_video"));
-    assert!(!specs.iter().any(|s| s.command == "privacy"));
-    assert!(!specs.iter().any(|s| s.command == "nbnhhsh"));
-    assert_eq!(expand_braces("a{b,c{d,e}}f"), vec!["abf", "acdf", "acef"]);
-    assert_eq!(eval_mc_count("/count 64*27+1").as_deref(), Some("1盒 零1个"));
-    assert!(run_pk(&GenericMessage {
-        text: "/pk a b".to_string(),
-        ..Default::default()
-    })
-    .is_some());
-    assert!(run_jieba(&GenericMessage {
-        text: "/jieba 我爱北京天安门".to_string(),
-        ..Default::default()
-    })
-    .unwrap()
-    .contains("北京"));
+    let names: Vec<&str> = specs.iter().map(|s| s.command.as_str()).collect();
+    assert_eq!(names, vec!["bridge", "puppet"]);
     assert_eq!(to_telegram_reaction_emoji("❤️"), "❤");
     assert_eq!(sanitize_server_path("/f/AgACAgIAAxkBA123456.jpg"), "/f/AgA…56.jpg");
     assert_eq!(
@@ -1284,15 +1263,163 @@ async fn remaining_five_commands_and_github_webhook() -> Result<()> {
     clients.register_client(mock_mx.clone()).await;
     clients.register_client(mock_tg_sink.clone()).await;
 
+    // Create a temporary JS commands directory with custom schemas, npm-style local package,
+    // slash commands, aliases, general message hooks, all-message hooks, and unknown-slash (non-ASCII tietie) hooks.
+    let js_dir = dir.path().join("custom_commands");
+    std::fs::create_dir_all(js_dir.join("node_modules/fake-pkg"))?;
+    std::fs::write(
+        js_dir.join("node_modules/fake-pkg/index.js"),
+        "exports.double = (n) => n * 2;\n",
+    )?;
+    std::fs::write(
+        js_dir.join("s.js"),
+        r#"
+exports.USAGE = 'save/send sticker';
+exports.schema = 'CREATE TABLE IF NOT EXISTS stickers (id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, client_name TEXT NOT NULL, name TEXT NOT NULL, telegram_file_id TEXT NOT NULL, UNIQUE(user_id, client_name, name));';
+exports.handleSlashCommand = async (ctx, message) => {
+  const name = message.text.trim().split(/\s+/).slice(1).join(' ').trim();
+  message.disableBridging = true;
+  const media = (message.messageReplied?.bridgedMessage ?? message.messageReplied)?.media;
+  if (media?.type === 'sticker' && media.telegramFileId) {
+    ctx.db.run('INSERT OR REPLACE INTO stickers (user_id, client_name, name, telegram_file_id) VALUES (?, ?, ?, ?)', message.userId, message.clientName, name, media.telegramFileId);
+    return `saved ${name}`;
+  }
+  const row = ctx.db.get('SELECT telegram_file_id FROM stickers WHERE user_id = ? AND client_name = ? AND name = ?', message.userId, message.clientName, name);
+  if (!row) return 'not found';
+  await ctx.sendBotMessage({
+    clientName: message.clientName, chatId: message.chatId, text: 'Alice', disableBridging: true,
+    media: { type: 'sticker', url: '', thumbnail: null, mimeType: 'image/jpeg', size: 0, width: null, height: null, telegramFileId: row.telegram_file_id, isAnimation: null },
+  });
+};
+"#,
+    )?;
+    std::fs::write(
+        js_dir.join("set_video.js"),
+        r#"
+exports.USAGE = 'bind video command';
+exports.schema = 'CREATE TABLE IF NOT EXISTS video_reply (id INTEGER PRIMARY KEY, group_id TEXT NOT NULL, command TEXT NOT NULL, video_id TEXT NOT NULL, client_name TEXT NOT NULL);';
+exports.handleUnknownSlash = async (ctx, cmd, message) => {
+  const row = ctx.db.get('SELECT video_id FROM video_reply WHERE client_name = ? AND group_id = ? AND command = ?', message.clientName, message.chatId, cmd);
+  if (!row) return false;
+  await ctx.sendBotMessage({
+    clientName: message.clientName, chatId: message.chatId, text: '', messageIdReplied: message.messageId,
+    media: { type: 'video', url: row.video_id, thumbnail: null, mimeType: 'video/mp4', size: 0, width: null, height: null, telegramFileId: null, isAnimation: null },
+  });
+  return true;
+};
+exports.handleSlashCommand = async (ctx, message) => {
+  const cmd = message.text.trim().split(/\s+/)[1];
+  if (!cmd || message.messageReplied?.media?.type !== 'video') return 'bad';
+  ctx.db.run('INSERT INTO video_reply (client_name, group_id, command, video_id) VALUES (?, ?, ?, ?)', message.clientName, message.chatId, cmd, message.messageReplied.media.url);
+  return 'OK';
+};
+"#,
+    )?;
+    std::fs::write(
+        js_dir.join("update.js"),
+        r#"
+exports.USAGE = 'toggle update notifications';
+exports.aliases = ['update_receiver'];
+exports.handleSlashCommand = async (ctx, message) => {
+  const val = message.text.trim().split(/\s+/)[1] === 'on' ? 1 : 0;
+  ctx.db.run('INSERT INTO update_receiver (client_name, chat_id, enabled) VALUES (?, ?, ?)', message.clientName, message.chatId, val);
+  return 'updated';
+};
+"#,
+    )?;
+    std::fs::write(
+        js_dir.join("isrust.js"),
+        r#"
+const pkg = require('fake-pkg');
+exports.USAGE = 'probe rust engine';
+exports.handleSlashCommand = async () => `Yes, I am on Rust. (${pkg.double(21)})`;
+"#,
+    )?;
+    std::fs::write(
+        js_dir.join("live.js"),
+        r#"
+exports.USAGE = 'view telegram live photo';
+exports.handleSlashCommand = async (ctx, message) => {
+  const live = message.messageReplied?.platformMessage?.live_photo;
+  const photoId = live?.photo?.slice(-1)[0]?.file_id;
+  if (!live || !photoId || !live.file_id) return 'no live';
+  await ctx.telegram.callApi('sendMediaGroup', {
+    chat_id: message.chatId,
+    media: [{ type: 'photo', media: photoId }, { type: 'video', media: live.file_id }],
+  });
+};
+"#,
+    )?;
+    std::fs::write(
+        js_dir.join("tag.js"),
+        r#"
+exports.USAGE = 'view or set member tag';
+exports.handleSlashCommand = async (ctx, message) => {
+  const newTag = message.text.trim().replace(/^\S*\s*/, '');
+  const uid = Number(message.userIdReplied || message.userId);
+  const isSelf = String(uid) === String(message.userId);
+  if (newTag) {
+    if (!isSelf) {
+      const admins = await ctx.telegram.callApi('getChatAdministrators', { chat_id: message.chatId });
+      if (!admins.some((a) => String(a.user.id) === String(message.userId))) return '只有管理员可以更改别人的头衔。';
+    }
+    await ctx.telegram.callApi('setChatMemberTag', { chat_id: message.chatId, user_id: uid, tag: newTag });
+    return;
+  }
+  const m = await ctx.telegram.callApi('getChatMember', { chat_id: message.chatId, user_id: uid });
+  return `目前的头衔是 ${m.tag || m.custom_title}。`;
+};
+"#,
+    )?;
+    std::fs::write(
+        js_dir.join("tietie.js"),
+        r#"
+exports.USAGE = 'non-ASCII tietie';
+exports.handleUnknownSlash = async (ctx, cmd, message) => {
+  if (!/[\u2E00-\uFFFF]/.test(cmd)) return false;
+  await ctx.sendBotMessage({
+    clientName: message.clientName, chatId: message.chatId,
+    text: `${message.userDisplayName || 'Someone'} ${cmd}了 自己！`,
+  });
+  return true;
+};
+"#,
+    )?;
+    // Verify CLI override resolution
+    assert_eq!(
+        resolve_commands_dir(&["--commands-dir".to_string(), js_dir.to_string_lossy().to_string()], dir.path()),
+        js_dir
+    );
+    assert_eq!(resolve_commands_dir(&[], dir.path()), dir.path().join("commands"));
+
+    let config = Arc::new(AppConfig::default());
+    let js_runtime = JsCommandRuntime::start(
+        &js_dir,
+        db.clone(),
+        Arc::clone(&config),
+        clients.clone(),
+        Some(Arc::clone(&tg)),
+    )
+    .await?
+    .expect("JS command runtime should start");
+
+    let combined_specs = all_command_specs(Some(&js_runtime));
+    assert!(combined_specs.iter().any(|s| s.command == "bridge"));
+    assert!(combined_specs.iter().any(|s| s.command == "puppet"));
+    assert!(combined_specs.iter().any(|s| s.command == "isrust"));
+    assert!(combined_specs.iter().any(|s| s.command == "tietie"));
+    assert!(!combined_specs.iter().any(|s| s.command == "eat"));
+
     let ctx = CommandContext {
-        config: Arc::new(AppConfig::default()),
+        config,
         db: db.clone(),
         clients: clients.clone(),
         telegram: Some(tg),
         http: reqwest::Client::new(),
+        js_commands: Some(js_runtime),
     };
 
-    // 1. /s save & send on matrix (with disable_bridging)
+    // 1. JS /s save & send on matrix (custom DB schema + disableBridging)
     handle_incoming_message(
         &ctx,
         GenericMessage {
@@ -1322,13 +1449,7 @@ async fn remaining_five_commands_and_github_webhook() -> Result<()> {
         },
     )
     .await;
-    assert_eq!(
-        db.get_sticker("u1", "matrix", "cat")
-            .await?
-            .map(|s| s.telegram_file_id)
-            .as_deref(),
-        Some("tg-sticker-42")
-    );
+    assert!(mock_mx.sent.lock().await.iter().any(|m| m.text == "saved cat"));
 
     handle_incoming_message(
         &ctx,
@@ -1350,7 +1471,7 @@ async fn remaining_five_commands_and_github_webhook() -> Result<()> {
         .iter()
         .any(|m| m.media.as_ref().and_then(|x| x.telegram_file_id.as_deref()) == Some("tg-sticker-42")));
 
-    // 2. /set_video & trigger custom /dance video reply
+    // 2. JS /set_video & unknown-slash /dance + non-ASCII /贴贴
     handle_incoming_message(
         &ctx,
         GenericMessage {
@@ -1398,7 +1519,27 @@ async fn remaining_five_commands_and_github_webhook() -> Result<()> {
         .iter()
         .any(|m| m.media.as_ref().map(|x| x.url.as_str()) == Some("https://bot.test/v.mp4")));
 
-    // 3. /update on & /isrust probe
+    handle_incoming_message(
+        &ctx,
+        GenericMessage {
+            client_name: "matrix".to_string(),
+            chat_id: "!r:m".to_string(),
+            message_id: "m4b".to_string(),
+            user_id: "u1".to_string(),
+            user_display_name: Some("Alice".to_string()),
+            text: "/贴贴".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(mock_mx
+        .sent
+        .lock()
+        .await
+        .iter()
+        .any(|m| m.text == "Alice 贴贴了 自己！"));
+
+    // 3. JS /update_receiver alias -> shared SQLite update_receiver table & /isrust using npm package
     handle_incoming_message(
         &ctx,
         GenericMessage {
@@ -1406,7 +1547,7 @@ async fn remaining_five_commands_and_github_webhook() -> Result<()> {
             chat_id: "!r:m".to_string(),
             message_id: "m5".to_string(),
             user_id: "u1".to_string(),
-            text: "/update on".to_string(),
+            text: "/update_receiver on".to_string(),
             ..Default::default()
         },
     )
@@ -1430,7 +1571,7 @@ async fn remaining_five_commands_and_github_webhook() -> Result<()> {
         .lock()
         .await
         .iter()
-        .any(|m| m.text == "Yes, I am on Rust."));
+        .any(|m| m.text == "Yes, I am on Rust. (42)"));
 
     // 4. /live sends Telegram sendMediaGroup
     handle_incoming_message(
@@ -1911,6 +2052,12 @@ async fn update_pipeline_stops_without_restart_on_pull_or_build_failure() -> Res
     assert!(!target_bin.with_extension("new").exists());
 
     // Case 4: GitHub API returns 403 rate limit -> transparently falls back to release metadata polling & succeeds
+    // Also verifies binary-only deployment (no .git directory, empty pull_cmd) defaults to branch "main".
+    assert!(!has_git_repo(dir.path()));
+    assert_eq!(
+        resolve_update_branch(dir.path()).await.as_deref(),
+        Some("main")
+    );
     let o4 = run_update_pipeline(
         clients.clone(),
         "tietie-bot 正在接收更新：".to_string(),
@@ -1920,7 +2067,7 @@ async fn update_pipeline_stops_without_restart_on_pull_or_build_failure() -> Res
             branch: "rl".to_string(),
             head_sha: "sha-ratelimit".to_string(),
         },
-        base_opts(vec!["true".to_string()]),
+        base_opts(Vec::new()),
     )
     .await;
     assert_eq!(o4, UpdateOutcome::Succeeded);
@@ -4175,6 +4322,7 @@ async fn telegram_bot_puppeting_command_send_edit_reaction_and_fallback() -> Res
         clients: Arc::clone(&clients),
         telegram: Some(Arc::clone(&tg)),
         http: reqwest::Client::new(),
+        js_commands: None,
     };
 
     // 1. Matrix user Alice configures Telegram puppet via /puppet <token>; command must NOT bridge token to Telegram
@@ -4781,6 +4929,7 @@ async fn matrix_self_puppeting_command_send_edit_reaction_and_fallback() -> Resu
         clients: Arc::clone(&clients),
         telegram: None,
         http: http.clone(),
+        js_commands: None,
     };
 
     // 1. Telegram user Rikumi binds real Matrix self-puppet via `/puppet matrix <token> <home_server>`

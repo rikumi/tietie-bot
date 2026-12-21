@@ -12,8 +12,9 @@ use tietie_bot::clients::matrix::MatrixUserBotClient;
 use tietie_bot::clients::telegram::TelegramBotClient;
 use tietie_bot::clients::twitter::TwitterGroupClient;
 use tietie_bot::clients::{ClientEvent, ClientSet};
+use tietie_bot::commands::js_runtime::{resolve_commands_dir, JsCommandRuntime};
 use tietie_bot::commands::{
-    command_specs, dispatch_all_message_handlers, handle_incoming_message, CommandContext,
+    all_command_specs, handle_incoming_message, handle_sent_message, CommandContext,
 };
 use tietie_bot::config::{AppConfig, MatrixFederationConfig};
 use tietie_bot::db::bridge::format_bridge_migration_report;
@@ -41,6 +42,9 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let commands_dir = resolve_commands_dir(&cli_args, &cwd);
     let root = resolve_repo_root();
     let config_path = std::env::var("TIETIE_CONFIG")
         .map(PathBuf::from)
@@ -208,7 +212,23 @@ async fn main() -> Result<()> {
         }
     }
 
-    let specs = command_specs();
+    let js_commands = match JsCommandRuntime::start(
+        &commands_dir,
+        db.clone(),
+        Arc::clone(&config),
+        Arc::clone(&clients),
+        telegram_client.clone(),
+    )
+    .await
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            tracing::error!("[JsCommands] Failed to start JS command runtime: {err:#}");
+            None
+        }
+    };
+
+    let specs = all_command_specs(js_commands.as_ref());
     clients.set_command_list(&specs).await;
 
     let server_state = ServerState {
@@ -244,6 +264,7 @@ async fn main() -> Result<()> {
         clients: Arc::clone(&clients),
         telegram: telegram_client,
         http,
+        js_commands,
     };
 
     while let Some(ev) = event_rx.recv().await {
@@ -268,7 +289,7 @@ async fn main() -> Result<()> {
                 ClientEvent::BotMessage(msg) => {
                     let _ = ctx.clients.send_bot_message(msg).await;
                 }
-                ClientEvent::SentMessage(msg) => dispatch_all_message_handlers(&ctx, &msg).await,
+                ClientEvent::SentMessage(msg) => handle_sent_message(&ctx, &msg).await,
             }
         });
     }

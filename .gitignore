@@ -10,5 +10,6 @@ package-lock.json
 matrix-bot-storage.json
 matrix-federation.key
 cache
+/commands
 target
 .scriptc

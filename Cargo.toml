@@ -13,19 +13,17 @@ base64 = "0.22"
 bytes = "1"
 chacha20 = "0.9"
 crypto_secretbox = "0.1"
-fastrand = "2"
 futures-util = "0.3"
 hex = "0.4"
 hkdf = "0.12"
 imagesize = "0.13"
-jieba-rs = "0.7"
 mime_guess = "2"
-numbat = { version = "1.24", default-features = false }
 p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "jwk"] }
 poly1305 = "0.8"
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
+rquickjs = { version = "0.9", features = ["futures", "loader", "parallel"] }
 ruma-common = { version = "0.21", features = ["rand", "compat-server-signing-key-version"] }
 ruma-events = "0.36"
 ruma-signatures = "0.23"
