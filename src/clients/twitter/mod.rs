@@ -2352,22 +2352,7 @@ impl GenericClient for TwitterGroupClient {
                 .get(&users_key)
                 .is_some_and(|set| set.len() > usize::from(held));
             if others_hold {
-                let mut emptied = false;
-                if is_removal {
-                    if let Some(set) = guard.outgoing_reactions.get_mut(&users_key) {
-                        set.remove(&user);
-                        emptied = set.is_empty();
-                    }
-                    if emptied {
-                        guard.outgoing_reactions.remove(&users_key);
-                    }
-                } else {
-                    guard
-                        .outgoing_reactions
-                        .entry(users_key.clone())
-                        .or_default()
-                        .insert(user.clone());
-                }
+                set_reaction_held(&mut guard, &users_key, &user, !is_removal);
                 return Ok(());
             }
             // Apply the ledger change before sending, as the TypeScript
@@ -2375,22 +2360,7 @@ impl GenericClient for TwitterGroupClient {
             // this change, otherwise an add/remove pair arriving together
             // both read the old ledger and the removal is taken for a no-op.
             // The change is undone if X rejects the send.
-            if is_removal {
-                let mut emptied = false;
-                if let Some(set) = guard.outgoing_reactions.get_mut(&users_key) {
-                    set.remove(&user);
-                    emptied = set.is_empty();
-                }
-                if emptied {
-                    guard.outgoing_reactions.remove(&users_key);
-                }
-            } else {
-                guard
-                    .outgoing_reactions
-                    .entry(users_key.clone())
-                    .or_default()
-                    .insert(user.clone());
-            }
+            set_reaction_held(&mut guard, &users_key, &user, !is_removal);
             (seq, users_key, key_pair, !is_removal && !is_group)
         };
 
@@ -2423,18 +2393,7 @@ impl GenericClient for TwitterGroupClient {
             // Undo the ledger change so a later reaction from the same user
             // is sent again instead of being taken for already applied.
             let mut guard = self.inner.lock().await;
-            if is_removal {
-                guard
-                    .outgoing_reactions
-                    .entry(users_key)
-                    .or_default()
-                    .insert(user);
-            } else if let Some(set) = guard.outgoing_reactions.get_mut(&users_key) {
-                set.remove(&user);
-                if set.is_empty() {
-                    guard.outgoing_reactions.remove(&users_key);
-                }
-            }
+            set_reaction_held(&mut guard, &users_key, &user, is_removal);
         }
         sent?;
         Ok(())
@@ -2585,6 +2544,27 @@ fn mark_event_processed(guard: &mut InnerState, ev: &DecodedXChatEvent) {
     mark_processed(guard, &key);
     if !ev.message_id.is_empty() {
         mark_processed(guard, &ev.message_id);
+    }
+}
+
+/// Record that `user` holds (or no longer holds) the reaction identified by
+/// `users_key`; an empty holder set is dropped so the map stays bounded.
+fn set_reaction_held(guard: &mut InnerState, users_key: &str, user: &str, held: bool) {
+    if held {
+        guard
+            .outgoing_reactions
+            .entry(users_key.to_string())
+            .or_default()
+            .insert(user.to_string());
+        return;
+    }
+    let mut emptied = false;
+    if let Some(set) = guard.outgoing_reactions.get_mut(users_key) {
+        set.remove(user);
+        emptied = set.is_empty();
+    }
+    if emptied {
+        guard.outgoing_reactions.remove(users_key);
     }
 }
 
