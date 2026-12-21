@@ -6257,3 +6257,280 @@ async fn telegram_attachment_preserves_filename_and_mime_in_matrix() -> Result<(
     tg_srv.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn twitter_unencrypted_dm_bridging_send_receive_and_id_normalization() -> Result<()> {
+    use base64::Engine as _;
+    use tietie_bot::clients::twitter::crypto::{
+        decode_edit_contents, decode_plaintext_message_contents, decode_reaction_contents,
+        decode_thrift_struct, encode_plaintext_message_contents,
+        encode_unencrypted_message_create_event, ThriftValue, ThriftWriter,
+    };
+    use tietie_bot::clients::twitter::{normalize_xchat_conversation_id, TwitterGroupClient};
+    use tietie_bot::clients::{
+        ClientEvent, GenericClient, GenericMedia, GenericMessage, GenericMessageReaction,
+        MediaType, MessageToEdit, MessageToSend,
+    };
+    use tietie_bot::config::TwitterConfig;
+
+    assert_eq!(
+        normalize_xchat_conversation_id("3184828508-2133942871216816128"),
+        "3184828508:2133942871216816128"
+    );
+    assert_eq!(
+        normalize_xchat_conversation_id("g2128923746451026315"),
+        "g2128923746451026315"
+    );
+
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(dir.path().join("tw_unenc.db"))?;
+    db.init_all().await?;
+
+    // 1. Register bridge using hyphenated Twitter DM URL ID -> stored & queryable under colon ID
+    db.register_bridge("telegram", "-1009", "twitter", "3184828508-2133942871216816128")
+        .await?;
+    let peers_from_colon = db
+        .get_bridged_chats("twitter", "3184828508:2133942871216816128")
+        .await?;
+    assert_eq!(peers_from_colon.len(), 1);
+    assert_eq!(peers_from_colon[0].chat_id, "-1009");
+    let peers_from_tg = db.get_bridged_chats("telegram", "-1009").await?;
+    assert_eq!(peers_from_tg[0].chat_id, "3184828508:2133942871216816128");
+
+    // Helper to build an unencrypted incoming XChat encoded event (matching real server wire format)
+    let build_incoming_unencrypted_event = |seq: &str, mid: &str, sender: &str, conv: &str, text: &str| {
+        let pt = encode_plaintext_message_contents(text, &[], None, &[]);
+        let mut w = ThriftWriter::new();
+        w.write_string_field(1, seq)
+            .write_string_field(2, mid)
+            .write_string_field(3, sender)
+            .write_string_field(4, conv)
+            .write_string_field(6, "1797844667061")
+            .write_struct_field(7, |p| {
+                p.write_struct_field(1, |c| {
+                    c.write_binary_field(100, &pt).write_bool_field(102, true);
+                });
+            })
+            .write_stop();
+        base64::engine::general_purpose::STANDARD.encode(w.into_bytes())
+    };
+
+    let conv_id = "3184828508:2133942871216816128";
+    let init_ev = build_incoming_unencrypted_event("100", "init-m1", "3184828508", conv_id, "old");
+    let new_ev = build_incoming_unencrypted_event("101", "new-m2", "3184828508", conv_id, "hello unencrypted");
+
+    let poll_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let poll_idx_c = Arc::clone(&poll_idx);
+    let sent_mutations: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent_mutations_c = Arc::clone(&sent_mutations);
+    let seq_counter = Arc::new(std::sync::atomic::AtomicU64::new(200));
+
+    let init_ev_c = init_ev.clone();
+    let new_ev_c = new_ev.clone();
+    let app = axum::Router::new()
+        .route(
+            "/YAfk8zGqRyZoqxfpotxgLA/GetInitialXChatPageQuery",
+            axum::routing::get(move || {
+                let idx = poll_idx_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let ev = if idx == 0 {
+                    init_ev_c.clone()
+                } else {
+                    new_ev_c.clone()
+                };
+                async move {
+                    axum::Json(json!({
+                        "data": {
+                            "get_initial_chat_page": {
+                                "max_user_sequence_id": if idx == 0 { "100" } else { "101" },
+                                "message_pull_version": 1,
+                                "items": [{
+                                    "conversation_detail": {
+                                        "__typename": "XChatDirectConversationDetail",
+                                        "conversation_id": conv_id,
+                                        "participants_results": [
+                                            { "rest_id": "2133942871216816128", "result": { "rest_id": "2133942871216816128", "core": { "screen_name": "bot_acc", "name": "Bot" } } },
+                                            { "rest_id": "3184828508", "result": { "rest_id": "3184828508", "core": { "screen_name": "astraorsa", "name": "Astra" } } }
+                                        ]
+                                    },
+                                    "latest_conversation_key_change_events": [],
+                                    "latest_message_events": [ev]
+                                }]
+                            }
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/TWRPP7gnKwV_R8-tE-Dd3Q/SendMessageCreateMutation",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let muts = Arc::clone(&sent_mutations_c);
+                let seq_c = Arc::clone(&seq_counter);
+                async move {
+                    let vars_str = body["variables"].as_str().unwrap_or("{}");
+                    let vars: Value = serde_json::from_str(vars_str).unwrap_or_else(|_| json!({}));
+                    let mid = vars["message_id"].as_str().unwrap_or("m").to_string();
+                    let cid = vars["conversation_id"].as_str().unwrap_or("").to_string();
+                    muts.lock().await.push(vars);
+                    let seq = seq_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst).to_string();
+                    let mut w = ThriftWriter::new();
+                    w.write_string_field(1, &seq)
+                        .write_string_field(2, &mid)
+                        .write_string_field(3, "2133942871216816128")
+                        .write_string_field(4, &cid)
+                        .write_string_field(6, "1797844668000")
+                        .write_stop();
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(w.into_bytes());
+                    axum::Json(json!({
+                        "data": {
+                            "xchat_send_create_message_event": {
+                                "encoded_message_event": encoded
+                            }
+                        }
+                    }))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg = TwitterConfig {
+        auth_token: "tok".to_string(),
+        ct0: "ct0".to_string(),
+        username: "bot_acc".to_string(),
+        ..Default::default()
+    };
+    let tw = TwitterGroupClient::with_endpoints(
+        cfg,
+        "Bot".to_string(),
+        "https://bot.test".to_string(),
+        dir.path().join("xmedia"),
+        format!("http://127.0.0.1:{port}"),
+        format!("http://127.0.0.1:{port}"),
+        format!("http://127.0.0.1:{port}"),
+    );
+    tw.attach_database(db.clone());
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tw.initialize_session(Some(&tx)).await?;
+
+    // 2. Poll receives unencrypted 1:1 DM because it is bridged in bridge_v2
+    tw.poll_once(&tx).await?;
+    let mut received_msg = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let ClientEvent::Message(m) = ev {
+            received_msg = Some(m);
+        }
+    }
+    let received_msg = received_msg.expect("expected incoming unencrypted DM");
+    assert_eq!(received_msg.chat_id, conv_id);
+    assert_eq!(received_msg.text, "hello unencrypted");
+    assert_eq!(received_msg.user_display_name.as_deref(), Some("Astra"));
+
+    // 3. Send message (with hyphenated chat_id & fallback media URL) -> unencrypted SendMessageCreateMutation
+    let sent = tw
+        .send_message(MessageToSend {
+            client_name: "twitter".to_string(),
+            chat_id: "3184828508-2133942871216816128".to_string(),
+            text: "hi from tg".to_string(),
+            media: Some(GenericMedia {
+                media_type: MediaType::Photo,
+                url: "https://bot.test/f/pic.jpg".to_string(),
+                thumbnail: None,
+                mime_type: "image/jpeg".to_string(),
+                filename: Some("pic.jpg".to_string()),
+                size: 100,
+                width: None,
+                height: None,
+                telegram_file_id: None,
+                is_animation: None,
+                raw_data: None,
+            }),
+            bridged_message: Some(Box::new(GenericMessage {
+                user_display_name: Some("Rikumi".to_string()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+        .await?;
+
+    // 4. Edit & react on the unencrypted DM
+    tw.edit_message(MessageToEdit {
+        client_name: "twitter".to_string(),
+        chat_id: "3184828508-2133942871216816128".to_string(),
+        message_id: sent.message_id.clone(),
+        text: "edited text".to_string(),
+        bridged_message: Some(Box::new(GenericMessage {
+            user_display_name: Some("Rikumi".to_string()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+    .await?;
+
+    tw.apply_reaction(GenericMessageReaction {
+        client_name: "twitter".to_string(),
+        chat_id: "3184828508-2133942871216816128".to_string(),
+        message_id: sent.message_id.clone(),
+        user_id: Some("u1".to_string()),
+        reaction: "👍".to_string(),
+        ..Default::default()
+    })
+    .await?;
+
+    let muts = sent_mutations.lock().await;
+    assert_eq!(muts.len(), 3, "expected send + edit + reaction mutations");
+    for m in muts.iter() {
+        assert_eq!(m["conversation_id"], conv_id);
+        assert!(
+            m.get("encoded_message_event_signature").is_none(),
+            "unencrypted mutation must not include signature"
+        );
+    }
+
+    // Verify send payload thrift structure
+    let raw_ev0 = base64::engine::general_purpose::STANDARD
+        .decode(muts[0]["encoded_message_create_event"].as_str().unwrap())?;
+    let ev0_fields = decode_thrift_struct(&raw_ev0)?;
+    assert!(!ev0_fields.contains_key(&101), "unencrypted event must omit field 101");
+    assert!(!ev0_fields.contains_key(&112), "unencrypted event must omit field 112");
+    let pt0 = ev0_fields.get(&100).and_then(ThriftValue::as_bytes).unwrap();
+    let decoded0 = decode_plaintext_message_contents(pt0)?;
+    assert_eq!(decoded0.text, "Rikumi: hi from tg https://bot.test/f/pic.jpg");
+
+    // Verify edit payload
+    let raw_ev1 = base64::engine::general_purpose::STANDARD
+        .decode(muts[1]["encoded_message_create_event"].as_str().unwrap())?;
+    let pt1 = decode_thrift_struct(&raw_ev1)?
+        .get(&100)
+        .and_then(ThriftValue::as_bytes)
+        .unwrap()
+        .to_vec();
+    let decoded_edit = decode_edit_contents(&pt1).expect("edit contents");
+    assert_eq!(
+        decoded_edit.updated_text,
+        "Rikumi: edited text https://bot.test/f/pic.jpg"
+    );
+
+    // Verify reaction payload
+    let raw_ev2 = base64::engine::general_purpose::STANDARD
+        .decode(muts[2]["encoded_message_create_event"].as_str().unwrap())?;
+    let pt2 = decode_thrift_struct(&raw_ev2)?
+        .get(&100)
+        .and_then(ThriftValue::as_bytes)
+        .unwrap()
+        .to_vec();
+    let decoded_react = decode_reaction_contents(&pt2).expect("reaction contents");
+    assert_eq!(decoded_react.emoji, "👍");
+    assert!(!decoded_react.is_removal);
+
+    // Quick sanity check on helper export
+    assert!(!encode_unencrypted_message_create_event(b"x", true).is_empty());
+
+    srv.abort();
+    Ok(())
+}

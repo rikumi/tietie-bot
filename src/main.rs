@@ -173,6 +173,7 @@ async fn main() -> Result<()> {
                 server_root.clone(),
                 xchat_cache_dir.clone(),
             );
+            tw.attach_database(db.clone());
             if let Some(sink) = &log_sink {
                 tw.attach_log_sink(Arc::clone(sink));
             }

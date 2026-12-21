@@ -1051,6 +1051,20 @@ pub fn encode_message_create_event(
     base64::engine::general_purpose::STANDARD.encode(w.into_bytes())
 }
 
+/// Encode an unencrypted XChat `MessageCreateEvent` (omitting `conversation_key_version`,
+/// `franking_data`, and `contents_encryption_version`), where field 100 directly carries the
+/// plaintext Thrift `MessageEntryHolder`.
+pub fn encode_unencrypted_message_create_event(
+    plaintext_contents: &[u8],
+    should_notify: bool,
+) -> String {
+    let mut w = ThriftWriter::new();
+    w.write_binary_field(100, plaintext_contents)
+        .write_bool_field(102, should_notify)
+        .write_stop();
+    base64::engine::general_purpose::STANDARD.encode(w.into_bytes())
+}
+
 pub fn sign_and_encode_message_event_signature(
     message_id: &str,
     sender_user_id: &str,

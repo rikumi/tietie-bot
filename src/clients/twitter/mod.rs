@@ -22,6 +22,8 @@ use crate::clients::{
     MediaType, MessageToEdit, MessageToSend,
 };
 use crate::config::TwitterConfig;
+use crate::db::bridge::canonicalize_bridge_chat_id;
+use crate::db::Database;
 use crate::log_sink::{LogLevel, LogSink};
 use crate::utils::ffmpeg::{probe_ffmpeg, transcode_to_gif, FfmpegInfo, GifProfile};
 use crypto::{
@@ -29,13 +31,17 @@ use crypto::{
     decode_reaction_contents, decode_xchat_encoded_event, decrypt_secret_stream,
     decrypt_with_secretbox, derive_attachment_key, derive_message_key, encode_edit_contents,
     encode_message_create_event, encode_plaintext_message_contents, encode_reaction_contents,
-    encrypt_secret_stream, encrypt_with_secretbox, extract_url_entities, import_p256_secret_key,
-    is_private_ip, is_private_or_local_host, parse_raw_key_bytes, probe_image_size,
-    sign_and_encode_message_event_signature, sniff_media_mime, store_xchat_media,
-    unwrap_conversation_key, DecodedXChatEvent, XChatEditContents, XChatMediaAttachment,
-    XChatOutgoingAttachment, XChatOutgoingUrlImage, XChatReactionContents, XChatReplyTarget,
-    XCHAT_MEDIA_TYPE_GIF, XCHAT_MEDIA_TYPE_IMAGE,
+    encode_unencrypted_message_create_event, encrypt_secret_stream, encrypt_with_secretbox,
+    extract_url_entities, import_p256_secret_key, is_private_ip, is_private_or_local_host,
+    parse_raw_key_bytes, probe_image_size, sign_and_encode_message_event_signature,
+    sniff_media_mime, store_xchat_media, unwrap_conversation_key, DecodedXChatEvent,
+    XChatEditContents, XChatMediaAttachment, XChatOutgoingAttachment, XChatOutgoingUrlImage,
+    XChatReactionContents, XChatReplyTarget, XCHAT_MEDIA_TYPE_GIF, XCHAT_MEDIA_TYPE_IMAGE,
 };
+
+pub fn normalize_xchat_conversation_id(chat_id: &str) -> String {
+    canonicalize_bridge_chat_id("twitter", chat_id)
+}
 
 const TWITTER_BEARER: &str = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
 const XCHAT_GRAPHQL_BASE: &str = "https://api.x.com/graphql";
@@ -79,6 +85,7 @@ struct XChatUser {
 #[derive(Debug, Clone, Default)]
 struct ConversationState {
     is_group: bool,
+    is_unencrypted: bool,
     name: Option<String>,
     conversation_token: Option<String>,
     participant_ids: Vec<String>,
@@ -177,6 +184,8 @@ pub struct TwitterGroupClient {
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     /// Shared with the background poller, so the sink can be attached at any time.
     log_sink: Arc<OnceLock<Arc<LogSink>>>,
+    /// Optional bridge database so bridged 1:1 DMs are handled even when `groupOnly` defaults to true.
+    db: Arc<OnceLock<Database>>,
 }
 
 impl TwitterGroupClient {
@@ -260,6 +269,7 @@ impl TwitterGroupClient {
             inner: Arc::new(Mutex::new(inner)),
             stop_tx: Mutex::new(None),
             log_sink: Arc::new(OnceLock::new()),
+            db: Arc::new(OnceLock::new()),
         })
     }
 
@@ -267,6 +277,11 @@ impl TwitterGroupClient {
     /// Takes effect for the background poller too, whenever it is called.
     pub fn attach_log_sink(&self, sink: Arc<LogSink>) {
         let _ = self.log_sink.set(sink);
+    }
+
+    /// Attach the bridge database so bridged 1:1 DMs are accepted during polling.
+    pub fn attach_database(&self, db: Database) {
+        let _ = self.db.set(db);
     }
 
     async fn log(&self, level: LogLevel, message: impl AsRef<str>) {
@@ -771,6 +786,14 @@ impl TwitterGroupClient {
                 }
             }
 
+            let is_plaintext_event = ev.is_message_create
+                && ev.encrypted_contents.is_some()
+                && ev.conversation_key_version.is_none()
+                && ev.contents_encryption_version == 0;
+            if is_plaintext_event && conv.keys.is_empty() {
+                conv.is_unencrypted = true;
+            }
+
             let dedupe_key = if !ev.sequence_id.is_empty() {
                 ev.sequence_id.clone()
             } else {
@@ -787,13 +810,15 @@ impl TwitterGroupClient {
                 mark_event_processed(&mut guard, &ev);
                 return EventOutcome::Handled;
             }
-            let (should_handle, c_key) = {
+            let (mut should_handle, is_group, c_key) = {
                 let conv = guard.conversations.get(conv_id).unwrap();
                 let should_handle = if let Some(ids) = &self.cfg.conversation_ids {
                     if !ids.is_empty() {
-                        ids.iter().any(|i| i == conv_id)
+                        let norm = normalize_xchat_conversation_id(conv_id);
+                        ids.iter()
+                            .any(|i| normalize_xchat_conversation_id(i) == norm)
                     } else {
-                        self.cfg.group_only.unwrap_or(true) && conv.is_group || !self.cfg.group_only.unwrap_or(true)
+                        !self.cfg.group_only.unwrap_or(true) || conv.is_group
                     }
                 } else {
                     !self.cfg.group_only.unwrap_or(true) || conv.is_group
@@ -808,14 +833,31 @@ impl TwitterGroupClient {
                             .and_then(|v| conv.keys.get(v).copied())
                     })
                     .or_else(|| conv.keys.values().next().copied());
-                (should_handle, c_key)
+                (should_handle, conv.is_group, c_key)
             };
+            let explicit_ids = self
+                .cfg
+                .conversation_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty());
+            if !should_handle && !explicit_ids && !is_group {
+                if let Some(db) = self.db.get() {
+                    if db
+                        .get_bridged_chats("twitter", conv_id)
+                        .await
+                        .is_ok_and(|peers| !peers.is_empty())
+                    {
+                        should_handle = true;
+                    }
+                }
+            }
             if !should_handle {
                 mark_event_processed(&mut guard, &ev);
                 return EventOutcome::Handled;
             }
             match (ev.encrypted_contents.clone(), c_key) {
-                (Some(enc), Some(ck)) => Some((enc, ck)),
+                (Some(raw), _) if is_plaintext_event => Some((raw, None)),
+                (Some(enc), Some(ck)) => Some((enc, Some(ck))),
                 // Key changes and other event kinds carry no message contents.
                 (None, _) if !ev.is_message_create => {
                     mark_event_processed(&mut guard, &ev);
@@ -827,28 +869,34 @@ impl TwitterGroupClient {
             }
         };
 
-        let Some((enc, c_key)) = maybe_encrypted else {
+        let Some((payload_bytes, maybe_c_key)) = maybe_encrypted else {
             return EventOutcome::Retry;
         };
-        let msg_key = derive_message_key(&c_key, &ev.sender_id, &ev.message_id);
-        let declares_msg_key = ev.contents_encryption_version >= 1;
-        let (decrypted, uses_msg_key) = if declares_msg_key {
-            match decrypt_with_secretbox(&enc, &msg_key) {
-                Some(pt) => (pt, true),
-                None => match decrypt_with_secretbox(&enc, &c_key) {
-                    Some(pt) => (pt, false),
-                    None => return EventOutcome::Retry,
-                },
-            }
-        } else {
-            match decrypt_with_secretbox(&enc, &c_key) {
-                Some(pt) => (pt, false),
-                None => match decrypt_with_secretbox(&enc, &msg_key) {
-                    Some(pt) => (pt, true),
-                    None => return EventOutcome::Retry,
-                },
-            }
-        };
+        let (decrypted, media_keys) = match maybe_c_key {
+                Some(c_key) => {
+                    let msg_key = derive_message_key(&c_key, &ev.sender_id, &ev.message_id);
+                    let declares_msg_key = ev.contents_encryption_version >= 1;
+                    let (pt, uses_msg_key) = if declares_msg_key {
+                        match decrypt_with_secretbox(&payload_bytes, &msg_key) {
+                            Some(pt) => (pt, true),
+                            None => match decrypt_with_secretbox(&payload_bytes, &c_key) {
+                                Some(pt) => (pt, false),
+                                None => return EventOutcome::Retry,
+                            },
+                        }
+                    } else {
+                        match decrypt_with_secretbox(&payload_bytes, &c_key) {
+                            Some(pt) => (pt, false),
+                            None => match decrypt_with_secretbox(&payload_bytes, &msg_key) {
+                                Some(pt) => (pt, true),
+                                None => return EventOutcome::Retry,
+                            },
+                        }
+                    };
+                    (pt, Some((c_key, uses_msg_key.then_some(msg_key))))
+                }
+                None => (payload_bytes, None),
+            };
 
         // The contents are open, so the event is settled: whatever happens next
         // (edit, reaction, message) must not be delivered a second time.
@@ -923,8 +971,8 @@ impl TwitterGroupClient {
                     conv_id,
                     &ev.message_id,
                     att,
-                    &c_key,
-                    if uses_msg_key { Some(&msg_key) } else { None },
+                    media_keys.as_ref().map(|(ck, _)| ck),
+                    media_keys.as_ref().and_then(|(_, mk)| mk.as_ref()),
                 )
                 .await
             {
@@ -1097,7 +1145,7 @@ impl TwitterGroupClient {
         conv_id: &str,
         message_id: &str,
         att: &XChatMediaAttachment,
-        c_key: &[u8; 32],
+        c_key: Option<&[u8; 32]>,
         message_key: Option<&[u8; 32]>,
     ) -> Result<GenericMedia> {
         let max_bytes = self.cfg.max_media_bytes.unwrap_or(20 * 1024 * 1024);
@@ -1120,8 +1168,8 @@ impl TwitterGroupClient {
         if !resp.status().is_success() {
             return Err(anyhow!("media download failed HTTP {}", resp.status()));
         }
-        let encrypted = resp.bytes().await?;
-        if encrypted.len() > max_bytes + 1024 * 512 {
+        let downloaded = resp.bytes().await?;
+        if downloaded.len() > max_bytes + 1024 * 512 {
             return Err(anyhow!("media exceeds limit"));
         }
 
@@ -1135,10 +1183,14 @@ impl TwitterGroupClient {
                     message_id.to_string()
                 }
             });
-        let plaintext = message_key
-            .and_then(|mk| decrypt_secret_stream(&encrypted, &derive_attachment_key(mk, &att_id)))
-            .or_else(|| decrypt_secret_stream(&encrypted, c_key))
-            .ok_or_else(|| anyhow!("media decryption failed"))?;
+        let plaintext = if let Some(ck) = c_key {
+            message_key
+                .and_then(|mk| decrypt_secret_stream(&downloaded, &derive_attachment_key(mk, &att_id)))
+                .or_else(|| decrypt_secret_stream(&downloaded, ck))
+                .ok_or_else(|| anyhow!("media decryption failed"))?
+        } else {
+            downloaded.to_vec()
+        };
 
         if let Some(expected_sha) = &att.plaintext_sha256 {
             let mut h = Sha256::new();
@@ -1563,6 +1615,62 @@ impl TwitterGroupClient {
         }
         Ok(decoded)
     }
+
+    async fn send_unencrypted_contents(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        plaintext: &[u8],
+        should_notify: bool,
+    ) -> Result<Option<DecodedXChatEvent>> {
+        let conv_token = {
+            let guard = self.inner.lock().await;
+            guard
+                .conversations
+                .get(chat_id)
+                .and_then(|c| c.conversation_token.clone())
+        };
+        let encoded_event = encode_unencrypted_message_create_event(plaintext, should_notify);
+        let mut vars = json!({
+            "conversation_id": chat_id,
+            "message_id": message_id,
+            "encoded_message_create_event": encoded_event,
+        });
+        if let Some(tok) = conv_token {
+            vars["conversation_token"] = json!(tok);
+        }
+        let body = json!({ "variables": vars.to_string() }).to_string();
+        let res = self
+            .xchat_request_json(
+                reqwest::Method::POST,
+                &format!("{}/{}/SendMessageCreateMutation", self.graphql_base, QUERY_SEND_MESSAGE),
+                Some(body),
+            )
+            .await?;
+        let decoded = res
+            .pointer("/data/xchat_send_create_message_event/encoded_message_event")
+            .and_then(|v| v.as_str())
+            .and_then(decode_xchat_encoded_event);
+        {
+            let mut guard = self.inner.lock().await;
+            let returned_id = decoded
+                .as_ref()
+                .map(|d| d.message_id.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| message_id.to_string());
+            if let Some(seq) = decoded
+                .as_ref()
+                .map(|d| d.sequence_id.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                mark_processed(&mut guard, seq);
+                guard.seq_by_msg.insert(returned_id.clone(), seq.to_string());
+                guard.msg_by_seq.insert(seq.to_string(), returned_id.clone());
+            }
+            mark_processed(&mut guard, &returned_id);
+        }
+        Ok(decoded)
+    }
 }
 
 #[async_trait]
@@ -1584,13 +1692,14 @@ impl GenericClient for TwitterGroupClient {
                 guard.signing_key = Some(import_p256_secret_key(&self.cfg.signing_private_key)?);
             }
             for (conv_id, entry) in &self.cfg.conversation_keys {
+                let norm_id = normalize_xchat_conversation_id(conv_id);
                 if let Ok(raw) = parse_raw_key_bytes(&entry.key) {
                     if let Ok(k32) = <[u8; 32]>::try_from(raw.as_slice()) {
                         let conv = guard
                             .conversations
-                            .entry(conv_id.clone())
+                            .entry(norm_id.clone())
                             .or_insert_with(|| ConversationState {
-                                is_group: conv_id.starts_with('g'),
+                                is_group: norm_id.starts_with('g'),
                                 ..Default::default()
                             });
                         conv.keys.insert(entry.version.clone(), k32);
@@ -1636,6 +1745,7 @@ impl GenericClient for TwitterGroupClient {
             inner: Arc::clone(&self.inner),
             stop_tx: Mutex::new(None),
             log_sink: Arc::clone(&self.log_sink),
+            db: Arc::clone(&self.db),
         });
 
         tokio::spawn(async move {
@@ -1709,22 +1819,27 @@ impl GenericClient for TwitterGroupClient {
             true,
         );
 
-        let (key_ver, c_key, self_uid, self_screen, self_display, reply_target, ffmpeg) = {
+        let api_chat_id = normalize_xchat_conversation_id(&message.chat_id);
+        let (key_pair, self_uid, self_screen, self_display, reply_target, ffmpeg) = {
             let guard = self.inner.lock().await;
-            let conv = guard.conversations.get(&message.chat_id);
+            let conv = guard.conversations.get(&api_chat_id);
             let key_pair = conv.and_then(|c| {
                 c.latest_key_version
                     .as_ref()
                     .and_then(|v| c.keys.get(v).map(|k| (v.clone(), *k)))
                     .or_else(|| c.keys.iter().next().map(|(v, k)| (v.clone(), *k)))
             });
-            let Some((kv, ck)) = key_pair else {
+            let can_send_unencrypted = key_pair.is_none()
+                && guard.initialized
+                && (conv.is_some_and(|c| c.keys.is_empty())
+                    || (!api_chat_id.starts_with('g') && api_chat_id.contains(':')));
+            if key_pair.is_none() && !can_send_unencrypted {
                 return Err(anyhow!(if guard.initialized {
                     format!("No decrypted conversation key (cKey) available for XChat conversation {}", message.chat_id)
                 } else {
                     format!("TwitterGroupClient session is not initialized yet (waiting for recovery) for XChat conversation {}", message.chat_id)
                 }));
-            };
+            }
             let reply_target = message.message_id_replied.as_deref().and_then(|mid| {
                 let clean = mid.split('#').next().unwrap_or(mid);
                 let seq = guard.seq_by_msg.get(clean)?.clone();
@@ -1748,8 +1863,7 @@ impl GenericClient for TwitterGroupClient {
                 })
             });
             (
-                kv,
-                ck,
+                key_pair,
                 guard.self_user_id.clone(),
                 guard.self_screen_name.clone(),
                 guard.self_display_name.clone(),
@@ -1759,147 +1873,155 @@ impl GenericClient for TwitterGroupClient {
         };
 
         let message_id = Uuid::new_v4().to_string();
-        let msg_key = derive_message_key(&c_key, &self_uid, &message_id);
         let mut attachments = Vec::new();
         let mut fallback_links = Vec::new();
 
-        for media in message.all_media() {
-            let mut attached_original = false;
-            let max_bytes = self.cfg.max_media_bytes.unwrap_or(20 * 1024 * 1024);
-            let try_upload = async |raw_bytes: Vec<u8>, gif_profiles: Option<&[GifProfile]>| -> Result<XChatOutgoingAttachment> {
-                let mut plaintext = raw_bytes;
-                if let Some(profiles) = gif_profiles {
-                    if sniff_media_mime(&plaintext, None) != "image/gif" {
-                        let ff = ffmpeg.as_ref().ok_or_else(|| anyhow!("ffmpeg unavailable"))?;
-                        let target = self
-                            .cfg
-                            .gif_target_bytes
-                            .unwrap_or(DEFAULT_GIF_TARGET_BYTES)
-                            .min(MAX_GIF_BYTES)
-                            .min(max_bytes);
-                        let mut smallest: Option<Vec<u8>> = None;
-                        let mut last_err: Option<anyhow::Error> = None;
-                        for &p in profiles {
-                            match transcode_to_gif(ff, &plaintext, p, Duration::from_secs(60)).await {
-                                Ok(gif) => {
-                                    if gif.len() <= target {
-                                        smallest = Some(gif);
-                                        break;
+        if let Some((_, c_key)) = &key_pair {
+            let msg_key = derive_message_key(c_key, &self_uid, &message_id);
+            for media in message.all_media() {
+                let mut attached_original = false;
+                let max_bytes = self.cfg.max_media_bytes.unwrap_or(20 * 1024 * 1024);
+                let try_upload = async |raw_bytes: Vec<u8>, gif_profiles: Option<&[GifProfile]>| -> Result<XChatOutgoingAttachment> {
+                    let mut plaintext = raw_bytes;
+                    if let Some(profiles) = gif_profiles {
+                        if sniff_media_mime(&plaintext, None) != "image/gif" {
+                            let ff = ffmpeg.as_ref().ok_or_else(|| anyhow!("ffmpeg unavailable"))?;
+                            let target = self
+                                .cfg
+                                .gif_target_bytes
+                                .unwrap_or(DEFAULT_GIF_TARGET_BYTES)
+                                .min(MAX_GIF_BYTES)
+                                .min(max_bytes);
+                            let mut smallest: Option<Vec<u8>> = None;
+                            let mut last_err: Option<anyhow::Error> = None;
+                            for &p in profiles {
+                                match transcode_to_gif(ff, &plaintext, p, Duration::from_secs(60)).await {
+                                    Ok(gif) => {
+                                        if gif.len() <= target {
+                                            smallest = Some(gif);
+                                            break;
+                                        }
+                                        if smallest.as_ref().is_none_or(|s| gif.len() < s.len()) {
+                                            smallest = Some(gif);
+                                        }
                                     }
-                                    if smallest.as_ref().is_none_or(|s| gif.len() < s.len()) {
-                                        smallest = Some(gif);
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "[TwitterGroupClient] ffmpeg GIF transcode failed (max_width={}, fps={}): {err:#}",
+                                            p.max_width,
+                                            p.fps
+                                        );
+                                        last_err = Some(err);
                                     }
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        "[TwitterGroupClient] ffmpeg GIF transcode failed (max_width={}, fps={}): {err:#}",
-                                        p.max_width,
-                                        p.fps
-                                    );
-                                    last_err = Some(err);
                                 }
                             }
+                            plaintext = smallest.ok_or_else(|| {
+                                last_err.unwrap_or_else(|| anyhow!("gif conversion failed"))
+                            })?;
                         }
-                        plaintext = smallest.ok_or_else(|| {
-                            last_err.unwrap_or_else(|| anyhow!("gif conversion failed"))
-                        })?;
                     }
-                }
-                let mime = sniff_media_mime(&plaintext, None);
-                if !UPLOADABLE_MIMES.contains(&mime.as_str()) {
-                    return Err(anyhow!("unsupported image mime {mime}"));
-                }
-                let (w, h) = probe_image_size(&plaintext).ok_or_else(|| anyhow!("invalid image dims"))?;
-                let encrypted = encrypt_secret_stream(&plaintext, &derive_attachment_key(&msg_key, &message_id));
-                let media_hash_key = self.upload_xchat_media(&message.chat_id, &message_id, &encrypted).await?;
-                let mut sha = Sha256::new();
-                sha.update(&plaintext);
-                let ext = mime_guess::get_mime_extensions_str(&mime).and_then(|e| e.first().copied()).unwrap_or("bin");
-                Ok(XChatOutgoingAttachment::Media {
-                    media_hash_key,
-                    attachment_id: message_id.clone(),
-                    media_type: if mime == "image/gif" { XCHAT_MEDIA_TYPE_GIF } else { XCHAT_MEDIA_TYPE_IMAGE },
-                    width: w as i64,
-                    height: h as i64,
-                    filesize_bytes: encrypted.len() as i64,
-                    filename: format!("image.{ext}"),
-                    plaintext_sha256: sha.finalize().to_vec(),
-                })
-            };
+                    let mime = sniff_media_mime(&plaintext, None);
+                    if !UPLOADABLE_MIMES.contains(&mime.as_str()) {
+                        return Err(anyhow!("unsupported image mime {mime}"));
+                    }
+                    let (w, h) = probe_image_size(&plaintext).ok_or_else(|| anyhow!("invalid image dims"))?;
+                    let encrypted = encrypt_secret_stream(&plaintext, &derive_attachment_key(&msg_key, &message_id));
+                    let media_hash_key = self.upload_xchat_media(&api_chat_id, &message_id, &encrypted).await?;
+                    let mut sha = Sha256::new();
+                    sha.update(&plaintext);
+                    let ext = mime_guess::get_mime_extensions_str(&mime).and_then(|e| e.first().copied()).unwrap_or("bin");
+                    Ok(XChatOutgoingAttachment::Media {
+                        media_hash_key,
+                        attachment_id: message_id.clone(),
+                        media_type: if mime == "image/gif" { XCHAT_MEDIA_TYPE_GIF } else { XCHAT_MEDIA_TYPE_IMAGE },
+                        width: w as i64,
+                        height: h as i64,
+                        filesize_bytes: encrypted.len() as i64,
+                        filename: format!("image.{ext}"),
+                        plaintext_sha256: sha.finalize().to_vec(),
+                    })
+                };
 
-            let mut candidates: Vec<(Option<Vec<u8>>, String, Option<&[GifProfile]>, bool)> =
-                Vec::new();
-            match media.media_type {
-                MediaType::Photo => {
-                    candidates.push((media.raw_data.clone(), media.url.clone(), None, true));
-                }
-                MediaType::Sticker => {
-                    let is_video = media.mime_type.starts_with("video/");
-                    if !is_video {
+                let mut candidates: Vec<(Option<Vec<u8>>, String, Option<&[GifProfile]>, bool)> =
+                    Vec::new();
+                match media.media_type {
+                    MediaType::Photo => {
                         candidates.push((media.raw_data.clone(), media.url.clone(), None, true));
-                    } else if ffmpeg.is_some() {
+                    }
+                    MediaType::Sticker => {
+                        let is_video = media.mime_type.starts_with("video/");
+                        if !is_video {
+                            candidates.push((media.raw_data.clone(), media.url.clone(), None, true));
+                        } else if ffmpeg.is_some() {
+                            candidates.push((
+                                media.raw_data.clone(),
+                                media.url.clone(),
+                                Some(STICKER_GIF_PROFILES),
+                                true,
+                            ));
+                        }
+                        if let Some(thumb) = &media.thumbnail {
+                            candidates.push((thumb.raw_data.clone(), thumb.url.clone(), None, false));
+                        }
+                    }
+                    MediaType::Video
+                        if media.is_animation == Some(true)
+                            && (ffmpeg.is_some() || media.mime_type == "image/gif") =>
+                    {
                         candidates.push((
                             media.raw_data.clone(),
                             media.url.clone(),
-                            Some(STICKER_GIF_PROFILES),
+                            Some(ANIMATION_GIF_PROFILES),
                             true,
                         ));
                     }
-                    if let Some(thumb) = &media.thumbnail {
-                        candidates.push((thumb.raw_data.clone(), thumb.url.clone(), None, false));
-                    }
+                    _ => {}
                 }
-                MediaType::Video
-                    if media.is_animation == Some(true)
-                        && (ffmpeg.is_some() || media.mime_type == "image/gif") =>
-                {
-                    candidates.push((
-                        media.raw_data.clone(),
-                        media.url.clone(),
-                        Some(ANIMATION_GIF_PROFILES),
-                        true,
-                    ));
-                }
-                _ => {}
-            }
 
-            for (raw_opt, url, gif_profiles, is_original) in candidates {
-                let fetched = match raw_opt {
-                    Some(b) => Ok(b),
-                    None => match self.media_http.get(&url).send().await {
-                        Ok(r) if r.status().is_success() => r
-                            .bytes()
-                            .await
-                            .map(|b| b.to_vec())
-                            .map_err(anyhow::Error::from),
-                        Ok(r) => Err(anyhow!("HTTP {} fetching media", r.status())),
-                        Err(e) => Err(anyhow!("request error fetching media: {e}")),
-                    },
-                };
-                match fetched {
-                    Ok(bytes) => match try_upload(bytes, gif_profiles).await {
-                        Ok(att) => {
-                            attachments.push(att);
-                            attached_original = is_original;
-                            break;
-                        }
+                for (raw_opt, url, gif_profiles, is_original) in candidates {
+                    let fetched = match raw_opt {
+                        Some(b) => Ok(b),
+                        None => match self.media_http.get(&url).send().await {
+                            Ok(r) if r.status().is_success() => r
+                                .bytes()
+                                .await
+                                .map(|b| b.to_vec())
+                                .map_err(anyhow::Error::from),
+                            Ok(r) => Err(anyhow!("HTTP {} fetching media", r.status())),
+                            Err(e) => Err(anyhow!("request error fetching media: {e}")),
+                        },
+                    };
+                    match fetched {
+                        Ok(bytes) => match try_upload(bytes, gif_profiles).await {
+                            Ok(att) => {
+                                attachments.push(att);
+                                attached_original = is_original;
+                                break;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "[TwitterGroupClient] Upload of outgoing {} failed: {err:#}",
+                                    if is_original { "media" } else { "thumbnail" }
+                                );
+                            }
+                        },
                         Err(err) => {
                             tracing::warn!(
-                                "[TwitterGroupClient] Upload of outgoing {} failed: {err:#}",
+                                "[TwitterGroupClient] Fetch of outgoing {} failed: {err:#}",
                                 if is_original { "media" } else { "thumbnail" }
                             );
                         }
-                    },
-                    Err(err) => {
-                        tracing::warn!(
-                            "[TwitterGroupClient] Fetch of outgoing {} failed: {err:#}",
-                            if is_original { "media" } else { "thumbnail" }
-                        );
                     }
                 }
+                if !attached_original && !media.url.is_empty() {
+                    fallback_links.push(media.url.clone());
+                }
             }
-            if !attached_original && !media.url.is_empty() {
-                fallback_links.push(media.url.clone());
+        } else {
+            for media in message.all_media() {
+                if !media.url.is_empty() {
+                    fallback_links.push(media.url.clone());
+                }
             }
         }
 
@@ -1910,16 +2032,19 @@ impl GenericClient for TwitterGroupClient {
         }
 
         let url_entities = extract_url_entities(&text);
-        if attachments.is_empty() && !url_entities.is_empty() {
-            if let Some(preview_url) = url_entities
-                .iter()
-                .find(|e| media_link.is_empty() || e.url != media_link)
-                .map(|e| e.url.clone())
-            {
-                let link_att = self
-                    .build_link_attachment(&preview_url, &message.chat_id, &message_id, &msg_key)
-                    .await;
-                attachments.push(link_att);
+        if let Some((_, c_key)) = &key_pair {
+            let msg_key = derive_message_key(c_key, &self_uid, &message_id);
+            if attachments.is_empty() && !url_entities.is_empty() {
+                if let Some(preview_url) = url_entities
+                    .iter()
+                    .find(|e| media_link.is_empty() || e.url != media_link)
+                    .map(|e| e.url.clone())
+                {
+                    let link_att = self
+                        .build_link_attachment(&preview_url, &api_chat_id, &message_id, &msg_key)
+                        .await;
+                    attachments.push(link_att);
+                }
             }
         }
 
@@ -1929,17 +2054,24 @@ impl GenericClient for TwitterGroupClient {
             reply_target.as_ref(),
             &url_entities,
         );
-        let decoded = self
-            .send_encrypted_contents(SendEncryptedParams {
-                chat_id: &message.chat_id,
-                message_id: &message_id,
-                plaintext: &plaintext,
-                key_version: &key_ver,
-                c_key: &c_key,
-                with_franking: attachments.is_empty(),
-                should_notify: true,
-            })
-            .await?;
+        let decoded = match key_pair {
+            Some((key_ver, c_key)) => {
+                self.send_encrypted_contents(SendEncryptedParams {
+                    chat_id: &api_chat_id,
+                    message_id: &message_id,
+                    plaintext: &plaintext,
+                    key_version: &key_ver,
+                    c_key: &c_key,
+                    with_franking: attachments.is_empty(),
+                    should_notify: true,
+                })
+                .await?
+            }
+            None => {
+                self.send_unencrypted_contents(&api_chat_id, &message_id, &plaintext, true)
+                    .await?
+            }
+        };
         let returned_id = decoded
             .as_ref()
             .map(|d| d.message_id.clone())
@@ -1983,7 +2115,8 @@ impl GenericClient for TwitterGroupClient {
     }
 
     async fn edit_message(&self, mut message: MessageToEdit) -> Result<()> {
-        let (target_seq, ctx, key_ver, c_key) = {
+        let api_chat_id = normalize_xchat_conversation_id(&message.chat_id);
+        let (target_seq, ctx, key_pair) = {
             let guard = self.inner.lock().await;
             let Some(seq) = guard.seq_by_msg.get(&message.message_id).cloned() else {
                 return Ok(());
@@ -1994,15 +2127,21 @@ impl GenericClient for TwitterGroupClient {
             if ctx.sender_id != guard.self_user_id {
                 return Ok(());
             }
-            let conv = guard.conversations.get(&message.chat_id);
-            let Some((kv, ck)) = conv.and_then(|c| {
+            let conv = guard.conversations.get(&api_chat_id);
+            let key_pair = conv.and_then(|c| {
                 c.latest_key_version
                     .as_ref()
                     .and_then(|v| c.keys.get(v).map(|k| (v.clone(), *k)))
-            }) else {
+                    .or_else(|| c.keys.iter().next().map(|(v, k)| (v.clone(), *k)))
+            });
+            let can_unencrypted = key_pair.is_none()
+                && guard.initialized
+                && (conv.is_some_and(|c| c.keys.is_empty())
+                    || (!api_chat_id.starts_with('g') && api_chat_id.contains(':')));
+            if key_pair.is_none() && !can_unencrypted {
                 return Ok(());
-            };
-            (seq, ctx, kv, ck)
+            }
+            (seq, ctx, key_pair)
         };
         if message.bridging_prefix.is_none() {
             if let Some(bp) = message
@@ -2048,40 +2187,54 @@ impl GenericClient for TwitterGroupClient {
             updated_text,
         });
         let edit_msg_id = Uuid::new_v4().to_string();
-        let _ = self
-            .send_encrypted_contents(SendEncryptedParams {
-                chat_id: &message.chat_id,
-                message_id: &edit_msg_id,
-                plaintext: &plaintext,
-                key_version: &key_ver,
-                c_key: &c_key,
-                with_franking: false,
-                should_notify: false,
-            })
-            .await;
+        match key_pair {
+            Some((key_ver, c_key)) => {
+                let _ = self
+                    .send_encrypted_contents(SendEncryptedParams {
+                        chat_id: &api_chat_id,
+                        message_id: &edit_msg_id,
+                        plaintext: &plaintext,
+                        key_version: &key_ver,
+                        c_key: &c_key,
+                        with_franking: false,
+                        should_notify: false,
+                    })
+                    .await;
+            }
+            None => {
+                let _ = self
+                    .send_unencrypted_contents(&api_chat_id, &edit_msg_id, &plaintext, false)
+                    .await;
+            }
+        }
         Ok(())
     }
 
     async fn apply_reaction(&self, reaction: GenericMessageReaction) -> Result<()> {
+        let api_chat_id = normalize_xchat_conversation_id(&reaction.chat_id);
         let is_removal = reaction.is_retracted.unwrap_or(false);
         let user = reaction.user_id.unwrap_or_default();
-        let (target_seq, key_ver, c_key, should_notify) = {
+        let (target_seq, key_pair, should_notify) = {
             let mut guard = self.inner.lock().await;
             let clean_mid = reaction.message_id.split('#').next().unwrap_or("");
             let Some(seq) = guard.seq_by_msg.get(clean_mid).cloned() else {
                 return Ok(());
             };
-            let (kv, ck, is_group) = match guard.conversations.get(&reaction.chat_id) {
-                Some(c) => match c
-                    .latest_key_version
+            let conv = guard.conversations.get(&api_chat_id);
+            let is_group = conv.map(|c| c.is_group).unwrap_or_else(|| api_chat_id.starts_with('g'));
+            let key_pair = conv.and_then(|c| {
+                c.latest_key_version
                     .as_ref()
                     .and_then(|v| c.keys.get(v).map(|k| (v.clone(), *k)))
-                {
-                    Some((v, k)) => (v, k, c.is_group),
-                    None => return Ok(()),
-                },
-                None => return Ok(()),
-            };
+                    .or_else(|| c.keys.iter().next().map(|(v, k)| (v.clone(), *k)))
+            });
+            let can_unencrypted = key_pair.is_none()
+                && guard.initialized
+                && (conv.is_some_and(|c| c.keys.is_empty())
+                    || (!api_chat_id.starts_with('g') && api_chat_id.contains(':')));
+            if key_pair.is_none() && !can_unencrypted {
+                return Ok(());
+            }
             let users_key = format!("{seq}|{}", reaction.reaction);
             let set = guard.outgoing_reactions.entry(users_key.clone()).or_default();
             let held = set.contains(&user);
@@ -2097,7 +2250,7 @@ impl GenericClient for TwitterGroupClient {
             if held == !is_removal || others_hold {
                 return Ok(());
             }
-            (seq, kv, ck, !is_removal && !is_group)
+            (seq, key_pair, !is_removal && !is_group)
         };
 
         let plaintext = encode_reaction_contents(&XChatReactionContents {
@@ -2106,23 +2259,33 @@ impl GenericClient for TwitterGroupClient {
             is_removal,
         });
         let react_msg_id = Uuid::new_v4().to_string();
-        let _ = self
-            .send_encrypted_contents(SendEncryptedParams {
-                chat_id: &reaction.chat_id,
-                message_id: &react_msg_id,
-                plaintext: &plaintext,
-                key_version: &key_ver,
-                c_key: &c_key,
-                with_franking: false,
-                should_notify,
-            })
-            .await;
+        match key_pair {
+            Some((key_ver, c_key)) => {
+                let _ = self
+                    .send_encrypted_contents(SendEncryptedParams {
+                        chat_id: &api_chat_id,
+                        message_id: &react_msg_id,
+                        plaintext: &plaintext,
+                        key_version: &key_ver,
+                        c_key: &c_key,
+                        with_franking: false,
+                        should_notify,
+                    })
+                    .await;
+            }
+            None => {
+                let _ = self
+                    .send_unencrypted_contents(&api_chat_id, &react_msg_id, &plaintext, should_notify)
+                    .await;
+            }
+        }
         Ok(())
     }
 
     async fn get_chat_title(&self, chat_id: &str) -> Result<Option<String>> {
+        let api_chat_id = normalize_xchat_conversation_id(chat_id);
         let guard = self.inner.lock().await;
-        let Some(conv) = guard.conversations.get(chat_id) else {
+        let Some(conv) = guard.conversations.get(&api_chat_id) else {
             return Ok(None);
         };
         if let Some(name) = conv.name.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -2138,15 +2301,16 @@ impl GenericClient for TwitterGroupClient {
     }
 
     async fn get_chat_members(&self, chat_id: &str) -> Result<Option<Vec<GenericChatMember>>> {
+        let api_chat_id = normalize_xchat_conversation_id(chat_id);
         let guard = self.inner.lock().await;
-        let Some(conv) = guard.conversations.get(chat_id) else {
+        let Some(conv) = guard.conversations.get(&api_chat_id) else {
             return Ok(None);
         };
         let list: Vec<GenericChatMember> = conv
             .participant_ids
             .iter()
             .filter(|id| *id != &guard.self_user_id)
-            .map(|id| xchat_member_from_cache(chat_id, id, guard.users.get(id)))
+            .map(|id| xchat_member_from_cache(&api_chat_id, id, guard.users.get(id)))
             .collect();
         if list.is_empty() {
             Ok(None)

@@ -39,6 +39,24 @@ pub struct BridgeMigrationReport {
     pub groups: Vec<BridgeGroup>,
 }
 
+/// Canonicalize platform-specific chat IDs stored in `bridge_v2`.
+/// Twitter 1:1 DM URLs use `<uid1>-<uid2>` while the XChat API uses `<uid1>:<uid2>`.
+pub fn canonicalize_bridge_chat_id(client_name: &str, chat_id: &str) -> String {
+    let trimmed = chat_id.trim();
+    if client_name == "twitter" {
+        if let Some((a, b)) = trimmed.split_once('-') {
+            if !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit())
+            {
+                return format!("{a}:{b}");
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 fn query_group_members(conn: &rusqlite::Connection, group_id: &str) -> Result<Vec<BridgedChat>> {
     let mut stmt = conn.prepare(
         "SELECT client_name, chat_id FROM bridge_v2 WHERE group_id = ?1 ORDER BY client_name, chat_id",
@@ -245,6 +263,54 @@ impl Database {
                 None
             };
 
+            // Normalize any existing Twitter 1:1 DM chat IDs from `<uid1>-<uid2>` to `<uid1>:<uid2>`.
+            let twitter_rows: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT group_id, chat_id FROM bridge_v2 WHERE client_name = 'twitter'",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+            for (gid, old_id) in twitter_rows {
+                let canonical = canonicalize_bridge_chat_id("twitter", &old_id);
+                if canonical == old_id {
+                    continue;
+                }
+                let existing_gid: Option<String> = tx
+                    .query_row(
+                        "SELECT group_id FROM bridge_v2 WHERE client_name = 'twitter' AND chat_id = ?1",
+                        params![canonical],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match existing_gid {
+                    None => {
+                        tx.execute(
+                            "UPDATE bridge_v2 SET chat_id = ?1 WHERE client_name = 'twitter' AND chat_id = ?2",
+                            params![canonical, old_id],
+                        )?;
+                    }
+                    Some(target_gid) if target_gid == gid => {
+                        tx.execute(
+                            "DELETE FROM bridge_v2 WHERE client_name = 'twitter' AND chat_id = ?1",
+                            params![old_id],
+                        )?;
+                    }
+                    Some(target_gid) => {
+                        tx.execute(
+                            "DELETE FROM bridge_v2 WHERE client_name = 'twitter' AND chat_id = ?1",
+                            params![old_id],
+                        )?;
+                        tx.execute(
+                            "UPDATE bridge_v2 SET group_id = ?1 WHERE group_id = ?2",
+                            params![target_gid, gid],
+                        )?;
+                    }
+                }
+            }
+
             tx.commit()?;
             report
         };
@@ -264,6 +330,7 @@ impl Database {
         client_name: &str,
         chat_id: &str,
     ) -> Result<Vec<BridgedChat>> {
+        let chat_id = canonicalize_bridge_chat_id(client_name, chat_id);
         let conn = self.lock_conn().await;
         let mut stmt = conn.prepare(
             "SELECT b2.client_name, b2.chat_id
@@ -289,6 +356,7 @@ impl Database {
         client_name: &str,
         chat_id: &str,
     ) -> Result<Option<BridgeGroup>> {
+        let chat_id = canonicalize_bridge_chat_id(client_name, chat_id);
         let conn = self.lock_conn().await;
         let group_id: Option<String> = conn
             .query_row(
@@ -337,6 +405,8 @@ impl Database {
         b_client: &str,
         b_chat_id: &str,
     ) -> Result<Option<RegisterBridgeResult>> {
+        let a_chat_id = canonicalize_bridge_chat_id(a_client, a_chat_id);
+        let b_chat_id = canonicalize_bridge_chat_id(b_client, b_chat_id);
         if a_client == b_client && a_chat_id == b_chat_id {
             return Ok(None);
         }
@@ -409,6 +479,7 @@ impl Database {
         client_name: &str,
         chat_id: &str,
     ) -> Result<RemoveBridgeResult> {
+        let chat_id = canonicalize_bridge_chat_id(client_name, chat_id);
         let mut conn = self.lock_conn().await;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let group_id: Option<String> = tx
