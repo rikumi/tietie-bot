@@ -167,6 +167,9 @@ pub struct DiscordUserBotClient {
     super_properties_b64: Arc<Mutex<String>>,
     guilds: Arc<Mutex<HashMap<String, Value>>>,
     spam_state: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
+    /// Gateway session id; Discord routes an interaction back to the gateway
+    /// connection that created it, so the interaction POST sends this when set.
+    session_id: Arc<Mutex<Option<String>>>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
@@ -192,6 +195,7 @@ impl DiscordUserBotClient {
             super_properties_b64: Arc::new(Mutex::new(b64)),
             guilds: Arc::new(Mutex::new(HashMap::new())),
             spam_state: Arc::new(Mutex::new(HashMap::new())),
+            session_id: Arc::new(Mutex::new(None)),
             stop_tx: Mutex::new(None),
         })
     }
@@ -206,6 +210,7 @@ impl DiscordUserBotClient {
             super_properties_b64: Arc::clone(&self.super_properties_b64),
             guilds: Arc::clone(&self.guilds),
             spam_state: Arc::clone(&self.spam_state),
+            session_id: Arc::clone(&self.session_id),
             stop_tx: Mutex::new(None),
         })
     }
@@ -447,6 +452,7 @@ impl GenericClient for DiscordUserBotClient {
                                         9 => {
                                             if payload.get("d").and_then(|v| v.as_bool()) != Some(true) {
                                                 session_id = None;
+                                                *runner.session_id.lock().await = None;
                                                 resume_url = None;
                                                 seq = None;
                                             }
@@ -462,6 +468,7 @@ impl GenericClient for DiscordUserBotClient {
                                                         *runner.self_user_id.lock().await = uid.to_string();
                                                     }
                                                     session_id = d.get("session_id").and_then(|v| v.as_str()).map(ToOwned::to_owned);
+                                                    *runner.session_id.lock().await = session_id.clone();
                                                     resume_url = d.get("resume_gateway_url").and_then(|v| v.as_str()).map(ToOwned::to_owned);
                                                     let self_uid = runner.self_user_id.lock().await.clone();
                                                     let self_opt = if self_uid.is_empty() { None } else { Some(self_uid.as_str()) };
@@ -945,7 +952,12 @@ impl GenericClient for DiscordUserBotClient {
             "application_id": command.get("application_id"),
             "guild_id": guild_id,
             "channel_id": chat_id,
-            "session_id": generate_snowflake_nonce(),
+            "session_id": self
+                .session_id
+                .lock()
+                .await
+                .clone()
+                .unwrap_or_else(generate_snowflake_nonce),
             "data": {
                 "version": command.get("version"),
                 "id": command.get("id"),
