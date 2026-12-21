@@ -31,7 +31,8 @@ use crypto::{
     encode_message_create_event, encode_plaintext_message_contents, encode_reaction_contents,
     encrypt_secret_stream, encrypt_with_secretbox, extract_url_entities, import_p256_secret_key,
     is_private_ip, is_private_or_local_host, parse_raw_key_bytes, probe_image_size,
-    sign_and_encode_message_event_signature, sniff_media_mime, store_xchat_media,
+    prune_xchat_media, sign_and_encode_message_event_signature, sniff_media_mime,
+    store_xchat_media,
     unwrap_conversation_key, DecodedXChatEvent, XChatEditContents, XChatMediaAttachment,
     XChatOutgoingAttachment, XChatOutgoingUrlImage, XChatReactionContents, XChatReplyTarget,
     XCHAT_MEDIA_TYPE_GIF, XCHAT_MEDIA_TYPE_IMAGE,
@@ -55,6 +56,10 @@ const MAX_GIF_BYTES: usize = 15 * 1024 * 1024;
 const DEFAULT_GIF_TARGET_BYTES: usize = 1_572_864;
 const LINK_PREVIEW_MAX_HTML_BYTES: usize = 512 * 1024;
 const LINK_PREVIEW_MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Cached media is served by URL to the other platforms, so it has to outlive
+/// the moment it was bridged; after that the cache is only disk.
+const DEFAULT_MEDIA_CACHE_TTL_HOURS: u64 = 72;
+const MEDIA_CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const MAX_PENDING_EVENTS: usize = 256;
 const MAX_EVENT_RETRIES: u32 = 12;
 
@@ -267,6 +272,22 @@ impl TwitterGroupClient {
     /// Takes effect for the background poller too, whenever it is called.
     pub fn attach_log_sink(&self, sink: Arc<LogSink>) {
         let _ = self.log_sink.set(sink);
+    }
+
+    async fn prune_media_cache(&self) {
+        let ttl_hours = self
+            .cfg
+            .media_cache_ttl_hours
+            .unwrap_or(DEFAULT_MEDIA_CACHE_TTL_HOURS);
+        if ttl_hours == 0 {
+            return;
+        }
+        let removed = prune_xchat_media(&self.cache_dir, Duration::from_secs(ttl_hours * 60 * 60)).await;
+        if removed > 0 {
+            tracing::info!(
+                "[TwitterGroupClient] Pruned {removed} cached media file(s) older than {ttl_hours}h"
+            );
+        }
     }
 
     async fn log(&self, level: LogLevel, message: impl AsRef<str>) {
@@ -1635,6 +1656,21 @@ impl GenericClient for TwitterGroupClient {
             inner: Arc::clone(&self.inner),
             stop_tx: Mutex::new(None),
             log_sink: Arc::clone(&self.log_sink),
+        });
+
+        let prune_ctx = Arc::clone(&poller);
+        let mut prune_stop = stop_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = prune_stop.changed() => break,
+                    _ = tokio::time::sleep(MEDIA_CACHE_PRUNE_INTERVAL) => {}
+                }
+                if *prune_stop.borrow() {
+                    break;
+                }
+                prune_ctx.prune_media_cache().await;
+            }
         });
 
         tokio::spawn(async move {

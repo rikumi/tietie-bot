@@ -1272,6 +1272,39 @@ pub fn probe_image_size(data: &[u8]) -> Option<(u32, u32)> {
         .map(|s| (s.width as u32, s.height as u32))
 }
 
+/// Delete cached media older than `max_age`; returns how many files went away.
+/// Only files named by a media token are touched, so anything else an operator
+/// put in the directory is left alone.
+pub async fn prune_xchat_media(cache_dir: &Path, max_age: std::time::Duration) -> usize {
+    let Ok(mut entries) = tokio::fs::read_dir(cache_dir).await else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let old = now
+            .duration_since(modified)
+            .is_ok_and(|age| age > max_age);
+        if old && tokio::fs::remove_file(entry.path()).await.is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub async fn store_xchat_media(cache_dir: &Path, data: &[u8]) -> Result<String> {
     tokio::fs::create_dir_all(cache_dir).await?;
     let mut raw = [0u8; 16];

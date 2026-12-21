@@ -5476,3 +5476,40 @@ mod xchat_receive {
         Ok(())
     }
 }
+
+/// Cached XChat media is served to the other platforms by URL; old files must
+/// not pile up on disk.
+mod xchat_media_cache {
+    use super::*;
+    use tietie_bot::clients::twitter::crypto::prune_xchat_media;
+
+    #[tokio::test]
+    async fn prune_removes_expired_media_and_keeps_the_rest() -> Result<()> {
+        let dir = tempdir()?;
+        let old = dir.path().join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let fresh = dir.path().join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let unrelated = dir.path().join("notes.txt");
+        std::fs::write(&old, b"old")?;
+        std::fs::write(&fresh, b"fresh")?;
+        std::fs::write(&unrelated, b"keep")?;
+
+        let now = std::time::SystemTime::now();
+        let two_days = std::time::Duration::from_secs(48 * 60 * 60);
+        // Age the old media and the unrelated file, so only the name filter
+        // can keep the latter.
+        let old_time = now - two_days;
+        for path in [&old, &unrelated] {
+            let f = std::fs::OpenOptions::new().write(true).open(path)?;
+            f.set_modified(old_time)?;
+            drop(f);
+        }
+
+        let removed = prune_xchat_media(dir.path(), std::time::Duration::from_secs(60 * 60)).await;
+
+        assert_eq!(removed, 1, "only the expired media file is removed");
+        assert!(!old.exists(), "expired media is gone");
+        assert!(fresh.exists(), "recent media is kept");
+        assert!(unrelated.exists(), "files that are not media tokens are kept");
+        Ok(())
+    }
+}
