@@ -2776,6 +2776,59 @@ async fn chat_members_query_and_matrix_puppet_preprovisioning_and_removal() -> R
         other => panic!("expected MemberChanged(Leave), got {other:?}"),
     }
 
+    // Whitelist filter: membership join/leave and all other Telegram service messages must NEVER be dispatched
+    for service_msg in [
+        json!({
+            "message_id": 901,
+            "date": 1700000100,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 101, "first_name": "Alice" },
+            "new_chat_members": [{ "id": 202, "first_name": "Bob" }]
+        }),
+        json!({
+            "message_id": 902,
+            "date": 1700000101,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 101, "first_name": "Alice" },
+            "left_chat_member": { "id": 202, "first_name": "Bob" }
+        }),
+        json!({
+            "message_id": 903,
+            "date": 1700000102,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 101, "first_name": "Alice" },
+            "new_chat_title": "Renamed Group"
+        }),
+        json!({
+            "message_id": 904,
+            "date": 1700000103,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 101, "first_name": "Alice" },
+            "pinned_message": { "message_id": 1, "text": "old msg" }
+        }),
+        json!({
+            "message_id": 905,
+            "date": 1700000104,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 101, "first_name": "Alice" },
+            "video_chat_started": {}
+        }),
+        json!({
+            "message_id": 906,
+            "date": 1700000105,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 101, "first_name": "Alice" },
+            "forum_topic_created": { "name": "General", "icon_color": 7322096 }
+        }),
+    ] {
+        tg.dispatch_incoming_message(&service_msg, &ev_tx, Duration::from_millis(20))
+            .await;
+    }
+    assert!(
+        ev_rx.try_recv().is_err(),
+        "Telegram service messages must not emit ClientEvent::Message"
+    );
+
     // 2. Mock Discord Bot REST (channels/{id} + guilds/{gid} + guilds/{gid}/members) with private channel overwrites
     let dc_router = axum::Router::new()
         .route(

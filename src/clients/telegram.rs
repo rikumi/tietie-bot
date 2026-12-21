@@ -59,6 +59,34 @@ struct PendingMediaGroup {
     seq: u64,
 }
 
+/// Whitelist check for Telegram `Message` objects that contain actual user content
+/// worth bridging. All service notifications (member joins/leaves, pinned messages,
+/// title/photo changes, video chats, topic events, future service updates, etc.) are
+/// excluded by default.
+pub fn is_bridgable_telegram_message(msg: &Value) -> bool {
+    let has_non_empty_str = |k: &str| {
+        msg.get(k)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    let has_photo = msg
+        .get("photo")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty());
+    let has_media_or_poll = [
+        "poll",
+        "sticker",
+        "video",
+        "animation",
+        "document",
+        "audio",
+    ]
+    .iter()
+    .any(|k| msg.get(*k).is_some_and(|v| !v.is_null()));
+
+    has_non_empty_str("text") || has_non_empty_str("caption") || has_photo || has_media_or_poll
+}
+
 pub fn parse_telegram_bot_id_from_token(token: &str) -> Option<i64> {
     let (id_part, secret_part) = token.trim().split_once(':')?;
     if id_part.is_empty() || secret_part.is_empty() {
@@ -768,6 +796,9 @@ impl TelegramBotClient {
         tx: &mpsc::UnboundedSender<ClientEvent>,
         media_group_debounce: Duration,
     ) {
+        if !is_bridgable_telegram_message(msg) {
+            return;
+        }
         let gm = self.transform_message(msg).await;
         let Some(group_id) = msg
             .get("media_group_id")
@@ -1407,11 +1438,9 @@ impl GenericClient for TelegramBotClient {
                                 if msg_date < now_sec - 10 {
                                     continue;
                                 }
-                                if poller_client.should_ignore_incoming_message(msg).await {
-                                    continue;
-                                }
                                 let self_id = *poller_client.self_user_id.lock().await;
-                                let excluded_puppets = poller_client.puppet_bot_ids.lock().await.clone();
+                                let excluded_puppets =
+                                    poller_client.puppet_bot_ids.lock().await.clone();
                                 emit_telegram_message_member_changes_excluding(
                                     msg,
                                     &poller_client.server_root,
@@ -1419,6 +1448,12 @@ impl GenericClient for TelegramBotClient {
                                     &excluded_puppets,
                                     &tx,
                                 );
+                                if !is_bridgable_telegram_message(msg) {
+                                    continue;
+                                }
+                                if poller_client.should_ignore_incoming_message(msg).await {
+                                    continue;
+                                }
                                 poller_client
                                     .dispatch_incoming_message(
                                         msg,
@@ -1427,7 +1462,9 @@ impl GenericClient for TelegramBotClient {
                                     )
                                     .await;
                             } else if let Some(edited) = u.get("edited_message") {
-                                if poller_client.should_ignore_incoming_message(edited).await {
+                                if !is_bridgable_telegram_message(edited)
+                                    || poller_client.should_ignore_incoming_message(edited).await
+                                {
                                     continue;
                                 }
                                 let gm = poller_client.transform_message(edited).await;
