@@ -1827,6 +1827,9 @@ impl GenericClient for TwitterGroupClient {
         let prune_ctx = Arc::clone(&poller);
         let mut prune_stop = stop_rx.clone();
         tokio::spawn(async move {
+            // Prune once at startup, like the TypeScript client did, so media
+            // that expired while the bot was down does not linger for an hour.
+            prune_ctx.prune_media_cache().await;
             loop {
                 tokio::select! {
                     _ = prune_stop.changed() => break,
