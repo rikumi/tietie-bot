@@ -157,3 +157,84 @@ fn bridged_command_detection_matches_the_typescript_shape() {
     assert!(!is_bridged_command("/"));
     assert!(!is_bridged_command(" /echo"));
 }
+
+#[tokio::test]
+async fn matrix_reply_carries_the_replied_user() -> Result<()> {
+    use tietie_bot::clients::matrix::MatrixUserBotClient;
+
+    let mock = axum::Router::new()
+        .route(
+            "/_matrix/client/v3/profile/{user}",
+            axum::routing::get(
+                |axum::extract::Path(user): axum::extract::Path<String>| async move {
+                    axum::Json(json!({ "displayname": format!("{user}-name") }))
+                },
+            ),
+        )
+        .route(
+            "/_matrix/client/v3/rooms/{room}/event/{event}",
+            axum::routing::get(
+                |axum::extract::Path((_room, event)): axum::extract::Path<(String, String)>| async move {
+                    if event == "$orig" {
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "event_id": "$orig",
+                                "sender": "@bob:example.org",
+                                "type": "m.room.message",
+                                "origin_server_ts": 1700000000000i64,
+                                "content": { "msgtype": "m.text", "body": "the original" }
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::NOT_FOUND,
+                            axum::Json(json!({ "errcode": "M_NOT_FOUND" })),
+                        )
+                    }
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock).await;
+    });
+    let dir = tempdir()?;
+    let mx = MatrixUserBotClient::new(
+        format!("http://127.0.0.1:{port}"),
+        "mx-token".to_string(),
+        "https://bot.test".to_string(),
+        dir.path().join("mx.json"),
+    );
+    let reply = json!({
+        "event_id": "$reply",
+        "sender": "@alice:example.org",
+        "type": "m.room.message",
+        "origin_server_ts": 1700000001000i64,
+        "content": {
+            "msgtype": "m.text",
+            "body": "answer",
+            "m.relates_to": { "m.in_reply_to": { "event_id": "$orig" } }
+        }
+    });
+    let msg = mx
+        .transform_event("!room:example.org", &reply)
+        .await
+        .expect("reply message");
+    assert_eq!(msg.message_id_replied.as_deref(), Some("$orig"));
+    let replied = msg.message_replied.expect("replied message");
+    assert_eq!(replied.text, "the original");
+    assert_eq!(
+        msg.user_id_replied.as_deref(),
+        Some("@bob:example.org"),
+        "/tag reads user_id_replied"
+    );
+    assert_eq!(
+        msg.user_name_replied.as_deref(),
+        Some("@bob:example.org-name"),
+        "/tietie reads user_name_replied"
+    );
+    srv.abort();
+    Ok(())
+}

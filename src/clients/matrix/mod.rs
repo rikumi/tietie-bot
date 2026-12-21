@@ -1161,6 +1161,15 @@ impl MatrixUserBotClient {
             Some(id) if resolve_reply => self.fetch_event(room_id, id).await,
             _ => None,
         };
+        // /tag reads user_id_replied and /tietie reads user_name_replied; the
+        // replied message already carries both, so no extra profile lookup.
+        let user_id_replied = message_replied
+            .as_ref()
+            .map(|m| m.user_id.clone())
+            .filter(|id| !id.is_empty());
+        let user_name_replied = message_replied
+            .as_ref()
+            .and_then(|m| m.user_display_name.clone());
 
         Some(GenericMessage {
             client_name: "matrix".to_string(),
@@ -1176,6 +1185,8 @@ impl MatrixUserBotClient {
             media,
             message_id_replied: replied_id,
             message_replied,
+            user_id_replied,
+            user_name_replied,
             unix_date: ev
                 .get("origin_server_ts")
                 .and_then(|v| v.as_i64())
