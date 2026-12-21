@@ -89,7 +89,18 @@ async fn main() -> Result<()> {
     let mut telegram_client: Option<Arc<TelegramBotClient>> = None;
     if let Some(tg_cfg) = &config.telegram {
         if !tg_cfg.token.trim().is_empty() {
-            let tg = TelegramBotClient::new(tg_cfg.token.clone(), server_root.clone(), db.clone());
+            let ffmpeg_path = config
+                .twitter
+                .as_ref()
+                .and_then(|t| t.ffmpeg_path.clone())
+                .unwrap_or_else(|| "ffmpeg".to_string());
+            let tg = TelegramBotClient::with_api_root_and_ffmpeg(
+                tg_cfg.token.clone(),
+                "https://api.telegram.org".to_string(),
+                server_root.clone(),
+                db.clone(),
+                ffmpeg_path,
+            );
             clients.register_client(Arc::clone(&tg) as _).await;
             telegram_client = Some(tg);
         }

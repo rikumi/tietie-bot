@@ -921,7 +921,7 @@ impl MatrixUserBotClient {
         }
     }
 
-    async fn transform_event(&self, room_id: &str, ev: &Value) -> Option<GenericMessage> {
+    pub async fn transform_event(&self, room_id: &str, ev: &Value) -> Option<GenericMessage> {
         let content = ev.get("content")?;
         if content.get("mx.rkm.tietie-bot.message").is_some() {
             return None;
@@ -945,7 +945,9 @@ impl MatrixUserBotClient {
         }
         let edited = content.get("m.new_content");
         let target_content = edited.unwrap_or(content);
-        let text = extract_matrix_body(target_content);
+        let is_sticker = ev.get("type").and_then(|v| v.as_str()) == Some("m.sticker")
+            || target_content.get("msgtype").and_then(|v| v.as_str()) == Some("m.sticker");
+        let raw_text = extract_matrix_body(target_content);
         let (display_name, avatar_url) = self.get_user_profile(sender).await;
         let handle = sender
             .trim_start_matches('@')
@@ -954,45 +956,117 @@ impl MatrixUserBotClient {
             .unwrap_or(sender)
             .to_string();
 
-        let mime_type = target_content
+        let declared_mime = target_content
             .pointer("/info/mimetype")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let media = match (
-            mime_type,
-            target_content.get("url").and_then(|v| v.as_str()),
-        ) {
-            (Some(mt), Some(mxc)) => {
-                let media_type = if mt.starts_with("image/") {
-                    MediaType::Photo
-                } else if mt.starts_with("video/") {
-                    MediaType::Video
-                } else {
-                    MediaType::File
-                };
-                Some(GenericMedia {
-                    media_type,
-                    url: self.mxc_to_url(mxc),
-                    thumbnail: None,
-                    mime_type: mt,
-                    size: target_content
-                        .pointer("/info/size")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    width: target_content
-                        .pointer("/info/w")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as u32),
-                    height: target_content
-                        .pointer("/info/h")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as u32),
-                    telegram_file_id: None,
-                    is_animation: None,
-                    raw_data: None,
-                })
+        let mxc_url = target_content.get("url").and_then(|v| v.as_str());
+
+        let (text, media_bridging_prefix, media) = if is_sticker {
+            if let Some(mxc) = mxc_url {
+                let mut raw_data: Option<Vec<u8>> = None;
+                let mut downloaded_mime: Option<String> = None;
+                if let Some((srv, media_id)) = mxc.strip_prefix("mxc://").and_then(|s| s.split_once('/')) {
+                    if !srv.is_empty() && !media_id.is_empty() {
+                        match self.download_media(srv, media_id).await {
+                            Ok((ct, bytes)) => {
+                                if bytes.len() <= 10 * 1024 * 1024 {
+                                    raw_data = Some(bytes.to_vec());
+                                }
+                                let ct_clean = ct.split(';').next().unwrap_or("").trim().to_string();
+                                if !ct_clean.is_empty() && ct_clean != "application/octet-stream" {
+                                    downloaded_mime = Some(ct_clean);
+                                }
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    "[MatrixUserBotClient] Failed to prefetch sticker media {mxc}: {err:#}"
+                                );
+                            }
+                        }
+                    }
+                }
+                let sniffed_mime = raw_data
+                    .as_deref()
+                    .and_then(crate::utils::ffmpeg::sniff_media_mime)
+                    .map(ToOwned::to_owned);
+                let guessed_mime = mime_guess::from_path(raw_text.trim())
+                    .first_raw()
+                    .map(ToOwned::to_owned);
+                let mime_type = sniffed_mime
+                    .or(declared_mime.filter(|m| m != "application/octet-stream"))
+                    .or(downloaded_mime)
+                    .or(guessed_mime)
+                    .unwrap_or_else(|| "application/octet-stream".to_string());
+                let size = target_content
+                    .pointer("/info/size")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&s| s > 0)
+                    .or_else(|| raw_data.as_ref().map(|b| b.len() as u64))
+                    .unwrap_or(0);
+                let sticker_emoji = extract_sticker_emoji(&raw_text).unwrap_or("🖼️");
+                (
+                    String::new(),
+                    Some(format!("[{sticker_emoji} 贴纸] ")),
+                    Some(GenericMedia {
+                        media_type: MediaType::Sticker,
+                        url: self.mxc_to_url(mxc),
+                        thumbnail: None,
+                        mime_type,
+                        size,
+                        width: target_content
+                            .pointer("/info/w")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as u32),
+                        height: target_content
+                            .pointer("/info/h")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as u32),
+                        telegram_file_id: None,
+                        is_animation: None,
+                        raw_data,
+                    }),
+                )
+            } else {
+                (raw_text, None, None)
             }
-            _ => None,
+        } else {
+            let media = match (declared_mime, mxc_url) {
+                (Some(mt), Some(mxc)) => {
+                    let media_type = if mt.starts_with("image/") {
+                        MediaType::Photo
+                    } else if mt.starts_with("video/") {
+                        MediaType::Video
+                    } else {
+                        MediaType::File
+                    };
+                    Some(GenericMedia {
+                        media_type,
+                        url: self.mxc_to_url(mxc),
+                        thumbnail: None,
+                        mime_type: mt,
+                        size: target_content
+                            .pointer("/info/size")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        width: target_content
+                            .pointer("/info/w")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as u32),
+                        height: target_content
+                            .pointer("/info/h")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as u32),
+                        telegram_file_id: None,
+                        is_animation: None,
+                        raw_data: None,
+                    })
+                }
+                _ => None,
+            };
+            (raw_text, None, media)
         };
 
         let event_id = if edited.is_some() {
@@ -1015,6 +1089,7 @@ impl MatrixUserBotClient {
         Some(GenericMessage {
             client_name: "matrix".to_string(),
             text,
+            media_bridging_prefix,
             user_id: sender.to_string(),
             user_handle: Some(handle.clone()),
             user_display_name: Some(display_name.unwrap_or(handle)),
@@ -1032,6 +1107,17 @@ impl MatrixUserBotClient {
             ..Default::default()
         })
     }
+}
+
+fn extract_sticker_emoji(body: &str) -> Option<&str> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 4 {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_ascii()) {
+        return None;
+    }
+    Some(trimmed)
 }
 
 fn extract_matrix_429_delay(err: &anyhow::Error, attempts: u8) -> Option<Duration> {

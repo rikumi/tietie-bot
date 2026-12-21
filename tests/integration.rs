@@ -5529,3 +5529,421 @@ mod xchat_receive {
         Ok(())
     }
 }
+
+#[tokio::test]
+async fn matrix_stickers_webm_and_image_convert_and_send_as_telegram_stickers() -> Result<()> {
+    use axum::body::Bytes;
+    use axum::http::HeaderMap;
+    use tietie_bot::clients::matrix::MatrixUserBotClient;
+    use tietie_bot::clients::telegram::TelegramBotClient;
+    use tietie_bot::clients::{GenericClient, MediaType, MessageToSend};
+    use tietie_bot::utils::ffmpeg::{
+        probe_ffmpeg, sniff_media_mime, TELEGRAM_STATIC_STICKER_MAX_BYTES,
+        TELEGRAM_VIDEO_STICKER_MAX_BYTES,
+    };
+
+    let Some(ffmpeg) = probe_ffmpeg("ffmpeg").await else {
+        eprintln!("skipping sticker conversion test because ffmpeg is unavailable");
+        return Ok(());
+    };
+    assert!(
+        ffmpeg.has_libvpx_vp9_encoder && ffmpeg.has_libwebp_encoder,
+        "ffmpeg must support libvpx-vp9 and libwebp encoders"
+    );
+
+    let dir = tempfile::tempdir()?;
+    // 1. Generate a 200x100 4-second WebM with audio track (violates size, duration, audio, dimensions)
+    let src_webm_path = dir.path().join("src.webm");
+    let webm_gen = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue@0.5:s=200x100:d=4,format=rgba",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=mono",
+            "-t",
+            "4",
+            "-c:v",
+            "libvpx-vp9",
+            "-pix_fmt",
+            "yuva420p",
+            "-auto-alt-ref",
+            "0",
+            "-c:a",
+            "libopus",
+            "-f",
+            "webm",
+        ])
+        .arg(&src_webm_path)
+        .output()
+        .await?;
+    assert!(
+        webm_gen.status.success(),
+        "failed to generate sample webm: {}",
+        String::from_utf8_lossy(&webm_gen.stderr)
+    );
+    let src_webm = std::fs::read(&src_webm_path)?;
+
+    // 2. Generate a 200x100 RGBA PNG sticker
+    let src_png_path = dir.path().join("src.png");
+    let png_gen = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red@0.5:s=200x100:d=1,format=rgba",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2",
+        ])
+        .arg(&src_png_path)
+        .output()
+        .await?;
+    assert!(
+        png_gen.status.success(),
+        "failed to generate sample png: {}",
+        String::from_utf8_lossy(&png_gen.stderr)
+    );
+    let src_png = std::fs::read(&src_png_path)?;
+
+    // 3. Mock Matrix homeserver serving profile & mxc media downloads
+    let webm_for_mx = src_webm.clone();
+    let png_for_mx = src_png.clone();
+    let png_for_http = src_png.clone();
+    let mx_app = axum::Router::new()
+        .route(
+            "/_matrix/client/v3/profile/{user_id}",
+            axum::routing::get(|| async { axum::Json(json!({ "displayname": "Alice" })) }),
+        )
+        .route(
+            "/_matrix/client/v1/media/download/{server}/{media_id}",
+            axum::routing::get(
+                move |axum::extract::Path((_srv, media_id)): axum::extract::Path<(String, String)>| {
+                    let webm = webm_for_mx.clone();
+                    let png = png_for_mx.clone();
+                    async move {
+                        if media_id == "webm1" {
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "video/webm")],
+                                webm,
+                            )
+                        } else {
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "image/png")],
+                                png,
+                            )
+                        }
+                    }
+                },
+            ),
+        )
+        .route(
+            "/mxc/matrix.example/png_url_only",
+            axum::routing::get(move || {
+                let png = png_for_http.clone();
+                async move { ([(axum::http::header::CONTENT_TYPE, "image/png")], png) }
+            }),
+        );
+    let mx_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mx_port = mx_listener.local_addr()?.port();
+    let mx_srv = tokio::spawn(async move {
+        let _ = axum::serve(mx_listener, mx_app).await;
+    });
+
+    // 4. Mock Telegram Bot API recording all requests (JSON + multipart)
+    #[derive(Clone, Debug)]
+    struct RecordedTgCall {
+        token: String,
+        method: String,
+        content_type: String,
+        body: Vec<u8>,
+    }
+    let tg_calls: Arc<Mutex<Vec<RecordedTgCall>>> = Arc::new(Mutex::new(Vec::new()));
+    let tg_calls_c = Arc::clone(&tg_calls);
+    let msg_seq = Arc::new(std::sync::atomic::AtomicI64::new(100));
+    let tg_app = axum::Router::new().route(
+        "/{bot_token}/{method}",
+        axum::routing::post(
+            move |axum::extract::Path((bot_token, method)): axum::extract::Path<(String, String)>,
+                  headers: HeaderMap,
+                  body: Bytes| {
+                let calls = Arc::clone(&tg_calls_c);
+                let seq = Arc::clone(&msg_seq);
+                async move {
+                    let ct = headers
+                        .get(axum::http::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    calls.lock().await.push(RecordedTgCall {
+                        token: bot_token.trim_start_matches("bot").to_string(),
+                        method: method.clone(),
+                        content_type: ct,
+                        body: body.to_vec(),
+                    });
+                    if method == "getChat" {
+                        return axum::Json(json!({ "ok": true, "result": { "id": -1001, "type": "supergroup" } }));
+                    }
+                    let id = seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(json!({
+                        "ok": true,
+                        "result": {
+                            "message_id": id,
+                            "chat": { "id": -1001, "type": "supergroup" },
+                            "date": 1700000000,
+                            "text": ""
+                        }
+                    }))
+                }
+            },
+        ),
+    );
+    let tg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let tg_port = tg_listener.local_addr()?.port();
+    let tg_srv = tokio::spawn(async move {
+        let _ = axum::serve(tg_listener, tg_app).await;
+    });
+
+    // Helper to extract the uploaded binary file part from a multipart/form-data body.
+    fn extract_multipart_file(body: &[u8], expected_filename: &str, expected_mime: &str) -> Vec<u8> {
+        let needle_hdr = format!("name=\"sticker\"; filename=\"{expected_filename}\"");
+        let body_lossy = String::from_utf8_lossy(body);
+        assert!(
+            body_lossy.contains(&needle_hdr),
+            "multipart missing expected disposition `{needle_hdr}`"
+        );
+        let mime_needle = format!("content-type: {expected_mime}");
+        assert!(
+            body_lossy.to_ascii_lowercase().contains(&mime_needle),
+            "multipart missing expected content-type `{expected_mime}`"
+        );
+        // Locate the file header and skip past `\r\n\r\n` to the raw payload, stopping at `\r\n--`
+        let hdr_pos = body
+            .windows(needle_hdr.len())
+            .position(|w| w == needle_hdr.as_bytes())
+            .expect("disposition bytes");
+        let after_hdr = &body[hdr_pos..];
+        let payload_rel = after_hdr
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("multipart header terminator")
+            + 4;
+        let payload_start = &after_hdr[payload_rel..];
+        let payload_end = payload_start
+            .windows(4)
+            .position(|w| w == b"\r\n--")
+            .expect("multipart boundary end");
+        payload_start[..payload_end].to_vec()
+    }
+
+    let db = Database::open(dir.path().join("stickers.db"))?;
+    db.init_all().await?;
+
+    let mx = MatrixUserBotClient::new(
+        format!("http://127.0.0.1:{mx_port}"),
+        "mx-token".to_string(),
+        format!("http://127.0.0.1:{mx_port}"),
+        dir.path().join("mx-storage.json"),
+    );
+    let tg = TelegramBotClient::with_api_root(
+        "10000:HOST_TOKEN".to_string(),
+        format!("http://127.0.0.1:{tg_port}"),
+        format!("http://127.0.0.1:{mx_port}"),
+        db.clone(),
+    );
+
+    // 5. Matrix incoming WebM m.sticker -> MediaType::Sticker -> Telegram sendSticker (sticker.webm)
+    let webm_event = json!({
+        "type": "m.sticker",
+        "event_id": "$ev_webm",
+        "sender": "@alice:matrix.example",
+        "origin_server_ts": 1700000001000i64,
+        "content": {
+            "body": "cat.webm",
+            "url": "mxc://matrix.example/webm1",
+            "info": {
+                "mimetype": "video/webm",
+                "size": src_webm.len(),
+                "w": 200,
+                "h": 100
+            }
+        }
+    });
+    let gm_webm = mx
+        .transform_event("!room:matrix.example", &webm_event)
+        .await
+        .expect("transform webm m.sticker");
+    assert_eq!(gm_webm.text, "");
+    assert_eq!(gm_webm.media_bridging_prefix.as_deref(), Some("[🖼️ 贴纸] "));
+    let webm_media = gm_webm.media.clone().expect("webm sticker media");
+    assert_eq!(webm_media.media_type, MediaType::Sticker);
+    assert_eq!(webm_media.mime_type, "video/webm");
+    assert!(webm_media.raw_data.is_some());
+
+    tg.send_message(MessageToSend {
+        client_name: "telegram".to_string(),
+        chat_id: "-1001".to_string(),
+        text: gm_webm.text.clone(),
+        media_bridging_prefix: gm_webm.media_bridging_prefix.clone(),
+        media: Some(webm_media),
+        bridged_message: Some(Box::new(gm_webm.clone())),
+        ..Default::default()
+    })
+    .await?;
+
+    {
+        let calls = tg_calls.lock().await;
+        assert_eq!(calls.len(), 2, "host bot should sendSticker + sender label sendMessage");
+        assert_eq!(calls[0].method, "sendSticker");
+        assert!(calls[0].content_type.starts_with("multipart/form-data"));
+        let uploaded_webm = extract_multipart_file(&calls[0].body, "sticker.webm", "video/webm");
+        assert_eq!(sniff_media_mime(&uploaded_webm), Some("video/webm"));
+        assert!(
+            uploaded_webm.len() <= TELEGRAM_VIDEO_STICKER_MAX_BYTES,
+            "converted webm sticker must be <= 256 KB, got {}",
+            uploaded_webm.len()
+        );
+        // Verify with ffprobe: VP9, 512x256, no audio stream, duration <= 3.05s
+        let out_webm_path = dir.path().join("uploaded.webm");
+        std::fs::write(&out_webm_path, &uploaded_webm)?;
+        let probe = tokio::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name,width,height",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
+            ])
+            .arg(&out_webm_path)
+            .output()
+            .await?;
+        assert!(probe.status.success());
+        let probe_json: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+        let streams = probe_json["streams"].as_array().expect("streams");
+        assert_eq!(streams.len(), 1, "video sticker must have no audio stream");
+        assert_eq!(streams[0]["codec_type"], "video");
+        assert_eq!(streams[0]["codec_name"], "vp9");
+        assert_eq!(streams[0]["width"], 512);
+        assert_eq!(streams[0]["height"], 256);
+        let dur: f64 = probe_json["format"]["duration"]
+            .as_str()
+            .unwrap_or("99")
+            .parse()
+            .unwrap_or(99.0);
+        assert!(dur <= 3.05, "video sticker duration must be <= 3s, got {dur}");
+
+        assert_eq!(calls[1].method, "sendMessage");
+        let second_json: serde_json::Value = serde_json::from_slice(&calls[1].body)?;
+        assert!(second_json["text"].as_str().unwrap_or("").contains("Alice: [🖼️ 贴纸]"));
+    }
+
+    // 6. Matrix incoming PNG m.sticker -> MediaType::Sticker -> Telegram sendSticker (sticker.webp)
+    tg_calls.lock().await.clear();
+    let png_event = json!({
+        "type": "m.sticker",
+        "event_id": "$ev_png",
+        "sender": "@alice:matrix.example",
+        "origin_server_ts": 1700000002000i64,
+        "content": {
+            "body": "smile.png",
+            "url": "mxc://matrix.example/png1",
+            "info": {
+                "mimetype": "image/png",
+                "size": src_png.len(),
+                "w": 200,
+                "h": 100
+            }
+        }
+    });
+    let gm_png = mx
+        .transform_event("!room:matrix.example", &png_event)
+        .await
+        .expect("transform png m.sticker");
+    assert_eq!(gm_png.text, "");
+    let png_media = gm_png.media.clone().expect("png sticker media");
+    assert_eq!(png_media.media_type, MediaType::Sticker);
+    assert_eq!(png_media.mime_type, "image/png");
+
+    tg.send_message(MessageToSend {
+        client_name: "telegram".to_string(),
+        chat_id: "-1001".to_string(),
+        text: gm_png.text.clone(),
+        media_bridging_prefix: gm_png.media_bridging_prefix.clone(),
+        media: Some(png_media),
+        bridged_message: Some(Box::new(gm_png.clone())),
+        ..Default::default()
+    })
+    .await?;
+
+    {
+        let calls = tg_calls.lock().await;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].method, "sendSticker");
+        assert!(calls[0].content_type.starts_with("multipart/form-data"));
+        let uploaded_webp = extract_multipart_file(&calls[0].body, "sticker.webp", "image/webp");
+        assert_eq!(sniff_media_mime(&uploaded_webp), Some("image/webp"));
+        assert!(uploaded_webp.len() <= TELEGRAM_STATIC_STICKER_MAX_BYTES);
+        let dim = imagesize::blob_size(&uploaded_webp)?;
+        assert_eq!((dim.width, dim.height), (512, 256));
+    }
+
+    // 7. Puppet bot sends URL-only image sticker -> downloads, converts to 512x256 WEBP,
+    //    uploads via puppet token sendSticker, and does NOT emit extra text sendMessage.
+    tg_calls.lock().await.clear();
+    db.set_puppet(
+        "matrix",
+        "@alice:matrix.example",
+        "telegram",
+        "20000:PUPPET_TOKEN",
+    )
+    .await?;
+    let mut url_only_media = gm_png.media.clone().unwrap();
+    url_only_media.raw_data = None;
+    url_only_media.url = format!("http://127.0.0.1:{mx_port}/mxc/matrix.example/png_url_only");
+
+    tg.send_message(MessageToSend {
+        client_name: "telegram".to_string(),
+        chat_id: "-1001".to_string(),
+        text: String::new(),
+        media_bridging_prefix: Some("[🖼️ 贴纸] ".to_string()),
+        media: Some(url_only_media),
+        bridged_message: Some(Box::new(gm_png)),
+        ..Default::default()
+    })
+    .await?;
+
+    {
+        let calls = tg_calls.lock().await;
+        let send_calls: Vec<_> = calls.iter().filter(|c| c.method != "getChat").collect();
+        assert_eq!(
+            send_calls.len(),
+            1,
+            "puppet bot should send only sendSticker without extra text message"
+        );
+        assert_eq!(send_calls[0].token, "20000:PUPPET_TOKEN");
+        assert_eq!(send_calls[0].method, "sendSticker");
+        let uploaded_webp =
+            extract_multipart_file(&send_calls[0].body, "sticker.webp", "image/webp");
+        let dim = imagesize::blob_size(&uploaded_webp)?;
+        assert_eq!((dim.width, dim.height), (512, 256));
+    }
+
+    mx_srv.abort();
+    tg_srv.abort();
+    Ok(())
+}

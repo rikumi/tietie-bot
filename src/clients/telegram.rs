@@ -16,6 +16,11 @@ use super::{
     MessageToEdit, MessageToSend, ReactionStack,
 };
 use crate::db::Database;
+use crate::utils::ffmpeg::{
+    is_already_telegram_static_sticker_webp, is_animated_gif, is_animated_webp, probe_ffmpeg,
+    sniff_media_mime, transcode_to_telegram_webm_sticker, transcode_to_telegram_webp_sticker,
+    FfmpegInfo,
+};
 
 pub const TELEGRAM_EMOJI: &[&str] = &[
     "👍", "👎", "❤", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "😱", "🤬", "😢", "🎉", "🤩", "🤮", "💩",
@@ -111,6 +116,8 @@ pub struct TelegramBotClient {
     puppet_bot_ids: Arc<Mutex<HashSet<i64>>>,
     /// Pending Telegram album messages grouped by `(chat_id, media_group_id)`.
     pending_media_groups: Arc<Mutex<PendingMediaGroups>>,
+    ffmpeg_path: String,
+    ffmpeg_info: Arc<Mutex<Option<Option<FfmpegInfo>>>>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
@@ -124,6 +131,16 @@ impl TelegramBotClient {
         api_root: String,
         server_root: String,
         db: Database,
+    ) -> Arc<Self> {
+        Self::with_api_root_and_ffmpeg(token, api_root, server_root, db, "ffmpeg".to_string())
+    }
+
+    pub fn with_api_root_and_ffmpeg(
+        token: String,
+        api_root: String,
+        server_root: String,
+        db: Database,
+        ffmpeg_path: String,
     ) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -142,6 +159,8 @@ impl TelegramBotClient {
             puppet_message_tokens: Arc::new(Mutex::new(HashMap::new())),
             puppet_bot_ids: Arc::new(Mutex::new(HashSet::new())),
             pending_media_groups: Arc::new(Mutex::new(HashMap::new())),
+            ffmpeg_path,
+            ffmpeg_info: Arc::new(Mutex::new(None)),
             stop_tx: Mutex::new(None),
         })
     }
@@ -159,8 +178,20 @@ impl TelegramBotClient {
             puppet_message_tokens: Arc::clone(&self.puppet_message_tokens),
             puppet_bot_ids: Arc::clone(&self.puppet_bot_ids),
             pending_media_groups: Arc::clone(&self.pending_media_groups),
+            ffmpeg_path: self.ffmpeg_path.clone(),
+            ffmpeg_info: Arc::clone(&self.ffmpeg_info),
             stop_tx: Mutex::new(None),
         })
+    }
+
+    async fn get_ffmpeg(&self) -> Option<FfmpegInfo> {
+        let mut guard = self.ffmpeg_info.lock().await;
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
+        }
+        let probed = probe_ffmpeg(&self.ffmpeg_path).await;
+        *guard = Some(probed.clone());
+        probed
     }
 
     fn endpoint_with_token(&self, token: &str, method: &str) -> String {
@@ -471,18 +502,108 @@ impl TelegramBotClient {
         false
     }
 
+    async fn prepare_telegram_sticker_upload(
+        &self,
+        media: &GenericMedia,
+    ) -> Result<(Vec<u8>, &'static str, &'static str)> {
+        let (raw_bytes, fetched_ct) = if let Some(raw) = media.raw_data.as_ref().filter(|b| !b.is_empty()) {
+            (raw.clone(), None)
+        } else if !media.url.is_empty() {
+            let resp = self
+                .http
+                .get(&media.url)
+                .send()
+                .await
+                .with_context(|| format!("failed to download sticker media from {}", media.url))?;
+            if !resp.status().is_success() {
+                return Err(anyhow!(
+                    "failed to download sticker media: HTTP {}",
+                    resp.status()
+                ));
+            }
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.split(';').next().unwrap_or("").trim().to_string())
+                .filter(|s| !s.is_empty() && s != "application/octet-stream");
+            let bytes = resp.bytes().await?.to_vec();
+            (bytes, ct)
+        } else {
+            return Err(anyhow!("sticker media has neither raw_data nor url"));
+        };
+
+        if raw_bytes.is_empty() {
+            return Err(anyhow!("sticker media payload is empty"));
+        }
+
+        let sniffed = sniff_media_mime(&raw_bytes);
+        let declared = media.mime_type.trim();
+        let effective_mime = sniffed
+            .or(fetched_ct.as_deref())
+            .or((!declared.is_empty() && declared != "application/octet-stream").then_some(declared))
+            .unwrap_or("application/octet-stream");
+
+        let animated_webp = effective_mime == "image/webp" && is_animated_webp(&raw_bytes);
+        let animated_gif = effective_mime == "image/gif" && is_animated_gif(&raw_bytes);
+        let is_video_sticker =
+            effective_mime.starts_with("video/") || animated_webp || animated_gif;
+
+        if is_video_sticker {
+            let ffmpeg = self
+                .get_ffmpeg()
+                .await
+                .ok_or_else(|| anyhow!("ffmpeg is not available for video sticker conversion"))?;
+            match transcode_to_telegram_webm_sticker(&ffmpeg, &raw_bytes, Duration::from_secs(30))
+                .await
+            {
+                Ok(webm) => return Ok((webm, "sticker.webm", "video/webm")),
+                Err(err) if animated_webp => {
+                    tracing::warn!(
+                        "[TelegramBotClient] Animated WebP sticker to WebM failed, falling back to static WebP: {err:#}"
+                    );
+                    let webp = transcode_to_telegram_webp_sticker(
+                        &ffmpeg,
+                        &raw_bytes,
+                        Duration::from_secs(20),
+                    )
+                    .await?;
+                    return Ok((webp, "sticker.webp", "image/webp"));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if is_already_telegram_static_sticker_webp(&raw_bytes) {
+            return Ok((raw_bytes, "sticker.webp", "image/webp"));
+        }
+
+        let ffmpeg = self
+            .get_ffmpeg()
+            .await
+            .ok_or_else(|| anyhow!("ffmpeg is not available for image sticker conversion"))?;
+        let webp =
+            transcode_to_telegram_webp_sticker(&ffmpeg, &raw_bytes, Duration::from_secs(20))
+                .await?;
+        Ok((webp, "sticker.webp", "image/webp"))
+    }
+
     async fn upload_media_multipart_with_token(
         &self,
         token: &str,
         upload: MultipartUpload<'_>,
     ) -> Result<Value> {
+        let part = Part::bytes(upload.data).file_name(upload.filename);
+        let part = match upload.mime_type {
+            Some(mime) => part
+                .mime_str(mime)
+                .with_context(|| format!("invalid multipart mime type: {mime}"))?,
+            None => part,
+        };
         let mut form = Form::new()
             .text("chat_id", upload.chat_id.to_string())
             .text("disable_notification", "true")
-            .part(
-                upload.field_name.to_string(),
-                Part::bytes(upload.data).file_name(upload.filename),
-            );
+            .part(upload.field_name.to_string(), part);
         if let Some(cap) = upload.caption.filter(|s| !s.is_empty()) {
             form = form.text("caption", cap.to_string());
         }
@@ -660,61 +781,115 @@ impl TelegramBotClient {
         }
 
         let mut fell_back_to_text = false;
-        let sent = match self.call_api_with_token(token, method, &payload).await {
-            Ok(v) => v,
-            Err(err) if message.media.is_some() && Self::is_remote_url_fetch_error(&err) => {
-                let media = message.media.as_ref().unwrap();
-                let mut uploaded = None;
-                if let Some(raw) = media.raw_data.clone() {
-                    let ext = mime_guess::get_mime_extensions_str(&media.mime_type)
-                        .and_then(|e| e.first().copied())
-                        .unwrap_or("bin");
-                    let caption = if method == "sendSticker" {
+        let has_reusable_sticker_file_id = !is_puppet
+            && message
+                .media
+                .as_ref()
+                .is_some_and(|m| m.media_type == MediaType::Sticker && m.telegram_file_id.is_some());
+        let converted_sticker_sent = if let Some(media) = message
+            .media
+            .as_ref()
+            .filter(|m| m.media_type == MediaType::Sticker && !has_reusable_sticker_file_id)
+        {
+            match self.prepare_telegram_sticker_upload(media).await {
+                Ok((data, filename, mime_type)) => match self
+                    .upload_media_multipart_with_token(
+                        token,
+                        MultipartUpload {
+                            method: "sendSticker",
+                            field_name: "sticker",
+                            chat_id: &message.chat_id,
+                            data,
+                            filename: filename.to_string(),
+                            mime_type: Some(mime_type),
+                            caption: None,
+                            reply_to: reply_id,
+                        },
+                    )
+                    .await
+                {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        tracing::warn!(
+                            "[TelegramBotClient] Converted sticker upload failed for {}: {err:#}",
+                            media.url
+                        );
                         None
-                    } else {
-                        Some(message.text.as_str())
-                    };
-                    if let Ok(v) = self
-                        .upload_media_multipart_with_token(
-                            token,
-                            MultipartUpload {
-                                method,
-                                field_name: field,
-                                chat_id: &message.chat_id,
-                                data: raw,
-                                filename: format!("media.{ext}"),
-                                caption,
-                                reply_to: reply_id,
-                            },
-                        )
-                        .await
-                    {
-                        uploaded = Some(v);
                     }
-                }
-                match uploaded {
-                    Some(v) => v,
-                    None => {
-                        fell_back_to_text = true;
-                        let fallback_text = format!("{} {}", message.text, media.url)
-                            .trim()
-                            .to_string();
-                        let mut fb = json!({
-                            "chat_id": message.chat_id,
-                            "text": fallback_text,
-                            "disable_notification": true,
-                        });
-                        if let Some(r) = reply_id {
-                            fb["reply_to_message_id"] = json!(r);
-                        }
-                        if let Some(ents) = &tg_entities {
-                            fb["entities"] = json!(ents);
-                        }
-                        self.call_api_with_token(token, "sendMessage", &fb).await?
-                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        "[TelegramBotClient] Failed to convert sticker media {}: {err:#}",
+                        media.url
+                    );
+                    None
                 }
             }
-            Err(err) => return Err(err),
+        } else {
+            None
+        };
+
+        let sent = if let Some(v) = converted_sticker_sent {
+            v
+        } else {
+            match self.call_api_with_token(token, method, &payload).await {
+                Ok(v) => v,
+                Err(err) if message.media.is_some() && Self::is_remote_url_fetch_error(&err) => {
+                    let media = message.media.as_ref().unwrap();
+                    let mut uploaded = None;
+                    if let Some(raw) = media.raw_data.clone() {
+                        let ext = mime_guess::get_mime_extensions_str(&media.mime_type)
+                            .and_then(|e| e.first().copied())
+                            .unwrap_or("bin");
+                        let caption = if method == "sendSticker" {
+                            None
+                        } else {
+                            Some(message.text.as_str())
+                        };
+                        if let Ok(v) = self
+                            .upload_media_multipart_with_token(
+                                token,
+                                MultipartUpload {
+                                    method,
+                                    field_name: field,
+                                    chat_id: &message.chat_id,
+                                    data: raw,
+                                    filename: format!("media.{ext}"),
+                                    mime_type: (!media.mime_type.trim().is_empty())
+                                        .then_some(media.mime_type.as_str()),
+                                    caption,
+                                    reply_to: reply_id,
+                                },
+                            )
+                            .await
+                        {
+                            uploaded = Some(v);
+                        }
+                    }
+                    match uploaded {
+                        Some(v) => v,
+                        None => {
+                            fell_back_to_text = true;
+                            let fallback_text = format!("{} {}", message.text, media.url)
+                                .trim()
+                                .to_string();
+                            let mut fb = json!({
+                                "chat_id": message.chat_id,
+                                "text": fallback_text,
+                                "disable_notification": true,
+                            });
+                            if let Some(r) = reply_id {
+                                fb["reply_to_message_id"] = json!(r);
+                            }
+                            if let Some(ents) = &tg_entities {
+                                fb["entities"] = json!(ents);
+                            }
+                            self.call_api_with_token(token, "sendMessage", &fb).await?
+                        }
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         };
 
         let mut result = self.transform_message(&sent).await;
@@ -755,26 +930,57 @@ impl TelegramBotClient {
         }
         // Fallback for any remaining extra_media when sendMediaGroup wasn't used
         for extra in &message.extra_media {
-            let (emethod, efield) = match extra.media_type {
-                MediaType::Sticker => ("sendSticker", "sticker"),
-                MediaType::Photo if extra.size < 5_000_000 => ("sendPhoto", "photo"),
-                MediaType::Photo | MediaType::File => ("sendDocument", "document"),
-                MediaType::Video => ("sendVideo", "video"),
-            };
-            let content = if is_puppet {
-                extra.url.as_str()
+            let extra_sent = if extra.media_type == MediaType::Sticker
+                && !(!is_puppet && extra.telegram_file_id.is_some())
+            {
+                match self.prepare_telegram_sticker_upload(extra).await {
+                    Ok((data, filename, mime_type)) => self
+                        .upload_media_multipart_with_token(
+                            token,
+                            MultipartUpload {
+                                method: "sendSticker",
+                                field_name: "sticker",
+                                chat_id: &message.chat_id,
+                                data,
+                                filename: filename.to_string(),
+                                mime_type: Some(mime_type),
+                                caption: None,
+                                reply_to: None,
+                            },
+                        )
+                        .await
+                        .ok(),
+                    Err(_) => None,
+                }
             } else {
-                extra
-                    .telegram_file_id
-                    .as_deref()
-                    .unwrap_or(extra.url.as_str())
+                None
             };
-            let epayload = json!({
-                "chat_id": message.chat_id,
-                "disable_notification": true,
-                efield: content,
-            });
-            if let Ok(extra_sent) = self.call_api_with_token(token, emethod, &epayload).await {
+            let extra_sent = match extra_sent {
+                Some(v) => Ok(v),
+                None => {
+                    let (emethod, efield) = match extra.media_type {
+                        MediaType::Sticker => ("sendSticker", "sticker"),
+                        MediaType::Photo if extra.size < 5_000_000 => ("sendPhoto", "photo"),
+                        MediaType::Photo | MediaType::File => ("sendDocument", "document"),
+                        MediaType::Video => ("sendVideo", "video"),
+                    };
+                    let content = if is_puppet {
+                        extra.url.as_str()
+                    } else {
+                        extra
+                            .telegram_file_id
+                            .as_deref()
+                            .unwrap_or(extra.url.as_str())
+                    };
+                    let epayload = json!({
+                        "chat_id": message.chat_id,
+                        "disable_notification": true,
+                        efield: content,
+                    });
+                    self.call_api_with_token(token, emethod, &epayload).await
+                }
+            };
+            if let Ok(extra_sent) = extra_sent {
                 if is_puppet {
                     if let Some(mid) = extra_sent.get("message_id").and_then(|v| v.as_i64()) {
                         self.record_puppet_message_token(
@@ -1188,6 +1394,7 @@ struct MultipartUpload<'a> {
     chat_id: &'a str,
     data: Vec<u8>,
     filename: String,
+    mime_type: Option<&'a str>,
     caption: Option<&'a str>,
     reply_to: Option<i64>,
 }
