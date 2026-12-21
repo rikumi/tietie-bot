@@ -238,3 +238,19 @@ async fn matrix_reply_carries_the_replied_user() -> Result<()> {
     srv.abort();
     Ok(())
 }
+
+#[test]
+fn interaction_create_only_accepts_chat_input_commands() {
+    use tietie_bot::clients::discord_bot::is_chat_input_interaction;
+    // discord.js isChatInputCommand(): type 2 (APPLICATION_COMMAND) with
+    // data.type 1 (CHAT_INPUT).
+    assert!(is_chat_input_interaction(&json!({ "type": 2, "data": { "type": 1 } })));
+    // A context-menu command carries data.type 2 or 3.
+    assert!(!is_chat_input_interaction(&json!({ "type": 2, "data": { "type": 2 } })));
+    assert!(!is_chat_input_interaction(&json!({ "type": 2, "data": { "type": 3 } })));
+    // Message components (type 3) and other interaction types are not commands.
+    assert!(!is_chat_input_interaction(&json!({ "type": 3, "data": { "type": 1 } })));
+    assert!(!is_chat_input_interaction(&json!({ "type": 5 })));
+    // A payload without data.type is not a chat input command.
+    assert!(!is_chat_input_interaction(&json!({ "type": 2, "data": {} })));
+}

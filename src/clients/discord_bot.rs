@@ -393,6 +393,13 @@ impl DiscordBotClient {
     }
 }
 
+/// discord.js `isChatInputCommand()`: an application command (type 2) whose
+/// data is a chat input (data.type 1), not a context-menu command.
+pub fn is_chat_input_interaction(d: &Value) -> bool {
+    d.get("type").and_then(|v| v.as_i64()) == Some(2)
+        && d.pointer("/data/type").and_then(|v| v.as_i64()) == Some(1)
+}
+
 fn escape_discord_markdown(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -571,7 +578,7 @@ impl GenericClient for DiscordBotClient {
                                             let _ = tx.send(ClientEvent::EditMessage(runner.transform_message(d)));
                                         }
                                         "INTERACTION_CREATE" => {
-                                            if d.get("type").and_then(|v| v.as_i64()) != Some(2) {
+                                            if !is_chat_input_interaction(d) {
                                                 continue;
                                             }
                                             let _ = tx.send(ClientEvent::Message(
