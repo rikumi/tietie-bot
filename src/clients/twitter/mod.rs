@@ -2064,7 +2064,7 @@ impl GenericClient for TwitterGroupClient {
         let is_removal = reaction.is_retracted.unwrap_or(false);
         let user = reaction.user_id.unwrap_or_default();
         let (target_seq, users_key, key_ver, c_key, should_notify) = {
-            let guard = self.inner.lock().await;
+            let mut guard = self.inner.lock().await;
             let clean_mid = reaction.message_id.split('#').next().unwrap_or("");
             let Some(seq) = guard.seq_by_msg.get(clean_mid).cloned() else {
                 return Ok(());
@@ -2089,13 +2089,29 @@ impl GenericClient for TwitterGroupClient {
             if held == !is_removal {
                 return Ok(());
             }
-            // Another bridged user still holds the reaction, so it stays up on X.
-            if is_removal
-                && guard
-                    .outgoing_reactions
-                    .get(&users_key)
-                    .is_some_and(|set| set.len() > 1)
-            {
+            // Another bridged user holds the reaction, so X already shows the
+            // state this change asks for: only the local ledger moves.
+            let others_hold = guard
+                .outgoing_reactions
+                .get(&users_key)
+                .is_some_and(|set| set.len() > usize::from(held));
+            if others_hold {
+                let mut emptied = false;
+                if is_removal {
+                    if let Some(set) = guard.outgoing_reactions.get_mut(&users_key) {
+                        set.remove(&user);
+                        emptied = set.is_empty();
+                    }
+                    if emptied {
+                        guard.outgoing_reactions.remove(&users_key);
+                    }
+                } else {
+                    guard
+                        .outgoing_reactions
+                        .entry(users_key)
+                        .or_default()
+                        .insert(user);
+                }
                 return Ok(());
             }
             (seq, users_key, kv, ck, !is_removal && !is_group)

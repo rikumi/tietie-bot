@@ -5644,6 +5644,45 @@ mod xchat_outgoing_errors {
     }
 
     #[tokio::test]
+    async fn reaction_from_a_second_user_reuses_the_one_x_already_has() -> Result<()> {
+        let (client, srv, _dir, sends) = start_client(vec![StatusCode::OK]).await?;
+        let mid = seed_message(&client).await?;
+        let base = *sends.lock().await;
+
+        // First user adds the reaction: X gets one reaction event.
+        client.apply_reaction(reaction("42", &mid, false)).await?;
+        assert_eq!(*sends.lock().await, base + 1, "the first user's reaction reaches X");
+
+        // Second user adds the same emoji: X already shows it, nothing is sent.
+        client.apply_reaction(reaction("43", &mid, false)).await?;
+        assert_eq!(
+            *sends.lock().await,
+            base + 1,
+            "a second user's reaction must not be sent again"
+        );
+
+        // First user removes it: the second still holds it, nothing is sent.
+        client.apply_reaction(reaction("42", &mid, true)).await?;
+        assert_eq!(
+            *sends.lock().await,
+            base + 1,
+            "removing one holder must not remove the reaction while another holds it"
+        );
+
+        // Second user removes it: now the removal reaches X.
+        client.apply_reaction(reaction("43", &mid, true)).await?;
+        assert_eq!(
+            *sends.lock().await,
+            base + 2,
+            "the last removal reaches X"
+        );
+
+        client.stop().await?;
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn edit_rejected_by_x_is_reported() -> Result<()> {
         let (client, srv, _dir, _sends) =
             start_client(vec![StatusCode::OK, StatusCode::INTERNAL_SERVER_ERROR]).await?;
