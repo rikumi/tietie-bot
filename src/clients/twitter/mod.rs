@@ -159,6 +159,8 @@ struct InnerState {
     edit_ctx_by_msg: HashMap<String, EditContext>,
     outgoing_reactions: HashMap<String, HashSet<String>>,
     pending_events: VecDeque<PendingEvent>,
+    /// Events dropped because `pending_events` was full, reported once per page.
+    pending_overflow_dropped: u32,
 }
 
 pub struct TwitterGroupClient {
@@ -173,7 +175,8 @@ pub struct TwitterGroupClient {
     media_http: reqwest::Client,
     inner: Arc<Mutex<InnerState>>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
-    log_sink: OnceLock<Arc<LogSink>>,
+    /// Shared with the background poller, so the sink can be attached at any time.
+    log_sink: Arc<OnceLock<Arc<LogSink>>>,
 }
 
 impl TwitterGroupClient {
@@ -242,6 +245,7 @@ impl TwitterGroupClient {
             edit_ctx_by_msg: HashMap::new(),
             outgoing_reactions: HashMap::new(),
             pending_events: VecDeque::new(),
+            pending_overflow_dropped: 0,
         };
         Arc::new(Self {
             cfg,
@@ -255,11 +259,12 @@ impl TwitterGroupClient {
             media_http,
             inner: Arc::new(Mutex::new(inner)),
             stop_tx: Mutex::new(None),
-            log_sink: OnceLock::new(),
+            log_sink: Arc::new(OnceLock::new()),
         })
     }
 
     /// Forward warnings and errors of this client to the Telegram log chat.
+    /// Takes effect for the background poller too, whenever it is called.
     pub fn attach_log_sink(&self, sink: Arc<LogSink>) {
         let _ = self.log_sink.set(sink);
     }
@@ -606,6 +611,8 @@ impl TwitterGroupClient {
                 }
             }
         }
+
+        self.report_pending_overflow().await;
     }
 
     /// Dispatch an event of a polled page, keeping it for a later pass when it
@@ -624,17 +631,21 @@ impl TwitterGroupClient {
         }
     }
 
+    /// Keep an event that could not be opened for a later pass. An event that
+    /// does not fit is counted, not settled: a page that carries it again can
+    /// still queue it once the queue drains.
     async fn remember_pending_event(&self, conv_id: &str, ev: DecodedXChatEvent, attempts: u32) {
-        let mut guard = self.inner.lock().await;
-        if guard.pending_events.len() >= MAX_PENDING_EVENTS {
-            return;
-        }
         let key = event_key(&ev);
+        let mut guard = self.inner.lock().await;
         if guard
             .pending_events
             .iter()
             .any(|p| event_key(&p.event) == key)
         {
+            return;
+        }
+        if guard.pending_events.len() >= MAX_PENDING_EVENTS {
+            guard.pending_overflow_dropped += 1;
             return;
         }
         guard.pending_events.push_back(PendingEvent {
@@ -644,8 +655,26 @@ impl TwitterGroupClient {
         });
     }
 
+    /// Report the events this page could not queue, once per page.
+    async fn report_pending_overflow(&self) {
+        let dropped = {
+            let mut guard = self.inner.lock().await;
+            std::mem::take(&mut guard.pending_overflow_dropped)
+        };
+        if dropped > 0 {
+            self.log(
+                LogLevel::Error,
+                format!(
+                    "[TwitterGroupClient] Dropped {dropped} XChat event(s) this page: {MAX_PENDING_EVENTS} events are already waiting for a conversation key"
+                ),
+            )
+            .await;
+        }
+    }
+
     /// Retry events that could not be opened earlier; the key they need may
-    /// have arrived since.
+    /// have arrived since. The queue lives in memory and the poll cursor has
+    /// already moved past these events, so a restart loses them.
     async fn retry_pending_events(&self, tx: Option<&mpsc::UnboundedSender<ClientEvent>>) {
         if tx.is_none() {
             return;
@@ -663,6 +692,9 @@ impl TwitterGroupClient {
             }
             entry.attempts += 1;
             if entry.attempts >= MAX_EVENT_RETRIES {
+                // Settle the event, or every page that carries it again would
+                // start the retries over and repeat this error.
+                mark_event_processed(&mut *self.inner.lock().await, &entry.event);
                 self.log(
                     LogLevel::Error,
                     format!(
@@ -673,10 +705,9 @@ impl TwitterGroupClient {
                 .await;
                 continue;
             }
-            let mut guard = self.inner.lock().await;
-            if guard.pending_events.len() < MAX_PENDING_EVENTS {
-                guard.pending_events.push_back(entry);
-            }
+            // The queue was taken whole above and nothing else fills it while
+            // this loop runs, so every entry still fits.
+            self.inner.lock().await.pending_events.push_back(entry);
         }
     }
 
@@ -881,6 +912,7 @@ impl TwitterGroupClient {
 
         let mut media_list = Vec::new();
         let mut notes = Vec::new();
+        let mut media_errors: Vec<String> = Vec::new();
         for att in &contents.media_attachments {
             if att.media_type.unwrap_or(XCHAT_MEDIA_TYPE_IMAGE) != XCHAT_MEDIA_TYPE_IMAGE {
                 notes.push("[不支持的附件]".to_string());
@@ -898,17 +930,23 @@ impl TwitterGroupClient {
             {
                 Ok(m) => media_list.push(m),
                 Err(err) => {
-                    self.log(
-                        LogLevel::Warn,
-                        format!(
-                            "[TwitterGroupClient] XChat media of message {} in {} could not be fetched: {err:#}",
-                            ev.message_id, conv_id
-                        ),
-                    )
-                    .await;
+                    media_errors.push(format!("{err:#}"));
                     notes.push("[图片获取失败]".to_string());
                 }
             }
+        }
+        if !media_errors.is_empty() {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "[TwitterGroupClient] {} attachment(s) of XChat message {} in {} could not be fetched: {}",
+                    media_errors.len(),
+                    ev.message_id,
+                    conv_id,
+                    media_errors.join("; ")
+                ),
+            )
+            .await;
         }
         if trimmed_text.is_empty() && media_list.is_empty() && notes.is_empty() {
             return EventOutcome::Handled;
@@ -1596,11 +1634,7 @@ impl GenericClient for TwitterGroupClient {
             media_http: self.media_http.clone(),
             inner: Arc::clone(&self.inner),
             stop_tx: Mutex::new(None),
-            log_sink: self.log_sink.get().cloned().map_or_else(OnceLock::new, |sink| {
-                let cell = OnceLock::new();
-                let _ = cell.set(sink);
-                cell
-            }),
+            log_sink: Arc::clone(&self.log_sink),
         });
 
         tokio::spawn(async move {
