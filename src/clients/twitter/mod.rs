@@ -22,6 +22,7 @@ use crate::clients::{
     MediaType, MessageToEdit, MessageToSend,
 };
 use crate::config::TwitterConfig;
+use crate::log_sink::{LogLevel, LogSink};
 use crate::utils::ffmpeg::{probe_ffmpeg, transcode_to_gif, FfmpegInfo, GifProfile};
 use crypto::{
     build_franking_data, decode_edit_contents, decode_plaintext_message_contents,
@@ -54,6 +55,8 @@ const MAX_GIF_BYTES: usize = 15 * 1024 * 1024;
 const DEFAULT_GIF_TARGET_BYTES: usize = 1_572_864;
 const LINK_PREVIEW_MAX_HTML_BYTES: usize = 512 * 1024;
 const LINK_PREVIEW_MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_PENDING_EVENTS: usize = 256;
+const MAX_EVENT_RETRIES: u32 = 12;
 
 const ANIMATION_GIF_PROFILES: &[GifProfile] = &[
     GifProfile { max_width: 480, fps: 20.0, transparent: false, dither: true },
@@ -117,6 +120,21 @@ impl std::fmt::Display for XChatHttpError {
 
 impl std::error::Error for XChatHttpError {}
 
+/// What became of a polled event: handled for good, or not yet openable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventOutcome {
+    Handled,
+    Retry,
+}
+
+/// A message event whose contents or conversation key had not arrived yet.
+#[derive(Debug, Clone)]
+struct PendingEvent {
+    conv_id: String,
+    event: DecodedXChatEvent,
+    attempts: u32,
+}
+
 struct InnerState {
     ct0: String,
     self_user_id: String,
@@ -140,6 +158,9 @@ struct InnerState {
     quote_by_msg: HashMap<String, (String, String)>,
     edit_ctx_by_msg: HashMap<String, EditContext>,
     outgoing_reactions: HashMap<String, HashSet<String>>,
+    pending_events: VecDeque<PendingEvent>,
+    /// Events dropped because `pending_events` was full, reported once per page.
+    pending_overflow_dropped: u32,
 }
 
 pub struct TwitterGroupClient {
@@ -154,6 +175,8 @@ pub struct TwitterGroupClient {
     media_http: reqwest::Client,
     inner: Arc<Mutex<InnerState>>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    /// Shared with the background poller, so the sink can be attached at any time.
+    log_sink: Arc<OnceLock<Arc<LogSink>>>,
 }
 
 impl TwitterGroupClient {
@@ -221,6 +244,8 @@ impl TwitterGroupClient {
             quote_by_msg: HashMap::new(),
             edit_ctx_by_msg: HashMap::new(),
             outgoing_reactions: HashMap::new(),
+            pending_events: VecDeque::new(),
+            pending_overflow_dropped: 0,
         };
         Arc::new(Self {
             cfg,
@@ -234,7 +259,26 @@ impl TwitterGroupClient {
             media_http,
             inner: Arc::new(Mutex::new(inner)),
             stop_tx: Mutex::new(None),
+            log_sink: Arc::new(OnceLock::new()),
         })
+    }
+
+    /// Forward warnings and errors of this client to the Telegram log chat.
+    /// Takes effect for the background poller too, whenever it is called.
+    pub fn attach_log_sink(&self, sink: Arc<LogSink>) {
+        let _ = self.log_sink.set(sink);
+    }
+
+    async fn log(&self, level: LogLevel, message: impl AsRef<str>) {
+        let raw = message.as_ref();
+        match self.log_sink.get() {
+            Some(sink) => sink.log(level, raw).await,
+            None => match level {
+                LogLevel::Info => tracing::info!("{raw}"),
+                LogLevel::Warn => tracing::warn!("{raw}"),
+                LogLevel::Error => tracing::error!("{raw}"),
+            },
+        }
     }
 
     async fn xchat_request_json(
@@ -396,21 +440,11 @@ impl TwitterGroupClient {
             }
         }
 
-        if let Some(arr) = page.get("encoded_message_events").and_then(|v| v.as_array()) {
-            let mut events: Vec<DecodedXChatEvent> = arr
-                .iter()
-                .filter_map(|v| v.as_str().and_then(decode_xchat_encoded_event))
-                .collect();
-            events.sort_by_key(|e| (e.sequence_id.parse::<u128>().unwrap_or(0), e.timestamp_ms));
-            for ev in events {
-                self.dispatch_decoded_event(&ev.conversation_id.clone(), ev, emit_events, tx)
-                    .await;
-            }
-        }
-
-        let Some(items) = page.get("items").and_then(|v| v.as_array()) else {
-            return;
-        };
+        let items: &[Value] = page
+            .get("items")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut pending_member_snapshots: Vec<(String, Vec<GenericChatMember>)> = Vec::new();
         let mut pending_member_events: Vec<GenericChatMemberEvent> = Vec::new();
         {
@@ -523,6 +557,8 @@ impl TwitterGroupClient {
             }
         }
 
+        // Key changes first: a message in this page may already be encrypted
+        // under the key version they carry.
         for item in items {
             let Some(conv_id) = item
                 .pointer("/conversation_detail/conversation_id")
@@ -541,6 +577,29 @@ impl TwitterGroupClient {
                     }
                 }
             }
+        }
+
+        self.retry_pending_events(tx).await;
+
+        if let Some(arr) = page.get("encoded_message_events").and_then(|v| v.as_array()) {
+            let mut events: Vec<DecodedXChatEvent> = arr
+                .iter()
+                .filter_map(|v| v.as_str().and_then(decode_xchat_encoded_event))
+                .collect();
+            events.sort_by_key(|e| (e.sequence_id.parse::<u128>().unwrap_or(0), e.timestamp_ms));
+            for ev in events {
+                let conv_id = ev.conversation_id.clone();
+                self.dispatch_and_track(&conv_id, ev, emit_events, tx).await;
+            }
+        }
+
+        for item in items {
+            let Some(conv_id) = item
+                .pointer("/conversation_detail/conversation_id")
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
             if let Some(msgs) = item.get("latest_message_events").and_then(|v| v.as_array()) {
                 let mut events: Vec<DecodedXChatEvent> = msgs
                     .iter()
@@ -548,10 +607,107 @@ impl TwitterGroupClient {
                     .collect();
                 events.sort_by_key(|e| e.timestamp_ms);
                 for ev in events {
-                    self.dispatch_decoded_event(conv_id, ev, emit_events, tx)
-                        .await;
+                    self.dispatch_and_track(conv_id, ev, emit_events, tx).await;
                 }
             }
+        }
+
+        self.report_pending_overflow().await;
+    }
+
+    /// Dispatch an event of a polled page, keeping it for a later pass when it
+    /// cannot be handled yet.
+    async fn dispatch_and_track(
+        &self,
+        conv_id: &str,
+        ev: DecodedXChatEvent,
+        emit_events: bool,
+        tx: Option<&mpsc::UnboundedSender<ClientEvent>>,
+    ) {
+        if self.dispatch_decoded_event(conv_id, ev.clone(), emit_events, tx).await
+            == EventOutcome::Retry
+        {
+            self.remember_pending_event(conv_id, ev).await;
+        }
+    }
+
+    /// Keep an event that could not be opened for a later pass. An event that
+    /// does not fit is counted, not settled: a page that carries it again can
+    /// still queue it once the queue drains.
+    async fn remember_pending_event(&self, conv_id: &str, ev: DecodedXChatEvent) {
+        let key = event_key(&ev);
+        let mut guard = self.inner.lock().await;
+        if guard
+            .pending_events
+            .iter()
+            .any(|p| event_key(&p.event) == key)
+        {
+            return;
+        }
+        if guard.pending_events.len() >= MAX_PENDING_EVENTS {
+            guard.pending_overflow_dropped += 1;
+            return;
+        }
+        guard.pending_events.push_back(PendingEvent {
+            conv_id: conv_id.to_string(),
+            event: ev,
+            attempts: 0,
+        });
+    }
+
+    /// Report the events this page could not queue, once per page.
+    async fn report_pending_overflow(&self) {
+        let dropped = {
+            let mut guard = self.inner.lock().await;
+            std::mem::take(&mut guard.pending_overflow_dropped)
+        };
+        if dropped > 0 {
+            self.log(
+                LogLevel::Error,
+                format!(
+                    "[TwitterGroupClient] Dropped {dropped} XChat event(s) this page: {MAX_PENDING_EVENTS} events are already waiting for a conversation key"
+                ),
+            )
+            .await;
+        }
+    }
+
+    /// Retry events that could not be opened earlier; the key they need may
+    /// have arrived since. The queue lives in memory and the poll cursor has
+    /// already moved past these events, so a restart loses them.
+    async fn retry_pending_events(&self, tx: Option<&mpsc::UnboundedSender<ClientEvent>>) {
+        if tx.is_none() {
+            return;
+        }
+        let pending = {
+            let mut guard = self.inner.lock().await;
+            std::mem::take(&mut guard.pending_events)
+        };
+        for mut entry in pending {
+            let outcome = self
+                .dispatch_decoded_event(&entry.conv_id, entry.event.clone(), true, tx)
+                .await;
+            if outcome != EventOutcome::Retry {
+                continue;
+            }
+            entry.attempts += 1;
+            if entry.attempts >= MAX_EVENT_RETRIES {
+                // Settle the event, or every page that carries it again would
+                // start the retries over and repeat this error.
+                mark_event_processed(&mut *self.inner.lock().await, &entry.event);
+                self.log(
+                    LogLevel::Error,
+                    format!(
+                        "[TwitterGroupClient] Dropping XChat event {} in {} after {MAX_EVENT_RETRIES} retries: no conversation key or undecryptable contents",
+                        event_key(&entry.event), entry.conv_id
+                    ),
+                )
+                .await;
+                continue;
+            }
+            // The queue was taken whole above and nothing else fills it while
+            // this loop runs, so every entry still fits.
+            self.inner.lock().await.pending_events.push_back(entry);
         }
     }
 
@@ -561,9 +717,9 @@ impl TwitterGroupClient {
         ev: DecodedXChatEvent,
         emit_events: bool,
         tx: Option<&mpsc::UnboundedSender<ClientEvent>>,
-    ) {
+    ) -> EventOutcome {
         if conv_id.is_empty() {
-            return;
+            return EventOutcome::Handled;
         }
         let maybe_encrypted = {
             let mut guard = self.inner.lock().await;
@@ -624,47 +780,55 @@ impl TwitterGroupClient {
                 || guard.processed_events.contains(&dedupe_key)
                 || guard.processed_events.contains(&ev.message_id)
             {
-                return;
-            }
-            mark_processed(&mut guard, &dedupe_key);
-            if !ev.message_id.is_empty() {
-                mark_processed(&mut guard, &ev.message_id);
+                return EventOutcome::Handled;
             }
 
             if !emit_events || ev.sender_id == guard.self_user_id {
-                return;
+                mark_event_processed(&mut guard, &ev);
+                return EventOutcome::Handled;
             }
-            let conv = guard.conversations.get(conv_id).unwrap();
-            let should_handle = if let Some(ids) = &self.cfg.conversation_ids {
-                if !ids.is_empty() {
-                    ids.iter().any(|i| i == conv_id)
+            let (should_handle, c_key) = {
+                let conv = guard.conversations.get(conv_id).unwrap();
+                let should_handle = if let Some(ids) = &self.cfg.conversation_ids {
+                    if !ids.is_empty() {
+                        ids.iter().any(|i| i == conv_id)
+                    } else {
+                        self.cfg.group_only.unwrap_or(true) && conv.is_group || !self.cfg.group_only.unwrap_or(true)
+                    }
                 } else {
-                    self.cfg.group_only.unwrap_or(true) && conv.is_group || !self.cfg.group_only.unwrap_or(true)
-                }
-            } else {
-                !self.cfg.group_only.unwrap_or(true) || conv.is_group
+                    !self.cfg.group_only.unwrap_or(true) || conv.is_group
+                };
+                let c_key = ev
+                    .conversation_key_version
+                    .as_deref()
+                    .and_then(|v| conv.keys.get(v).copied())
+                    .or_else(|| {
+                        conv.latest_key_version
+                            .as_deref()
+                            .and_then(|v| conv.keys.get(v).copied())
+                    })
+                    .or_else(|| conv.keys.values().next().copied());
+                (should_handle, c_key)
             };
             if !should_handle {
-                return;
+                mark_event_processed(&mut guard, &ev);
+                return EventOutcome::Handled;
             }
-            let c_key = ev
-                .conversation_key_version
-                .as_deref()
-                .and_then(|v| conv.keys.get(v).copied())
-                .or_else(|| {
-                    conv.latest_key_version
-                        .as_deref()
-                        .and_then(|v| conv.keys.get(v).copied())
-                })
-                .or_else(|| conv.keys.values().next().copied());
             match (ev.encrypted_contents.clone(), c_key) {
                 (Some(enc), Some(ck)) => Some((enc, ck)),
-                _ => None,
+                // Key changes and other event kinds carry no message contents.
+                (None, _) if !ev.is_message_create => {
+                    mark_event_processed(&mut guard, &ev);
+                    return EventOutcome::Handled;
+                }
+                // A message whose contents or conversation key has not arrived yet:
+                // keep it for a later pass instead of dropping it for good.
+                _ => return EventOutcome::Retry,
             }
         };
 
         let Some((enc, c_key)) = maybe_encrypted else {
-            return;
+            return EventOutcome::Retry;
         };
         let msg_key = derive_message_key(&c_key, &ev.sender_id, &ev.message_id);
         let declares_msg_key = ev.contents_encryption_version >= 1;
@@ -673,7 +837,7 @@ impl TwitterGroupClient {
                 Some(pt) => (pt, true),
                 None => match decrypt_with_secretbox(&enc, &c_key) {
                     Some(pt) => (pt, false),
-                    None => return,
+                    None => return EventOutcome::Retry,
                 },
             }
         } else {
@@ -681,18 +845,22 @@ impl TwitterGroupClient {
                 Some(pt) => (pt, false),
                 None => match decrypt_with_secretbox(&enc, &msg_key) {
                     Some(pt) => (pt, true),
-                    None => return,
+                    None => return EventOutcome::Retry,
                 },
             }
         };
 
+        // The contents are open, so the event is settled: whatever happens next
+        // (edit, reaction, message) must not be delivered a second time.
+        mark_event_processed(&mut *self.inner.lock().await, &ev);
+
         let Some(tx) = tx else {
-            return;
+            return EventOutcome::Handled;
         };
 
         if let Some(edit) = decode_edit_contents(&decrypted) {
             self.handle_incoming_edit(conv_id, &ev, edit, tx).await;
-            return;
+            return EventOutcome::Handled;
         }
         if let Some(react) = decode_reaction_contents(&decrypted) {
             let guard = self.inner.lock().await;
@@ -712,11 +880,19 @@ impl TwitterGroupClient {
                     ..Default::default()
                 }));
             }
-            return;
+            return EventOutcome::Handled;
         }
 
         let Ok(contents) = decode_plaintext_message_contents(&decrypted) else {
-            return;
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "[TwitterGroupClient] Dropping XChat message {} in {}: contents are not a message",
+                    ev.message_id, conv_id
+                ),
+            )
+            .await;
+            return EventOutcome::Handled;
         };
         let mut trimmed_text = match &contents.forwarded_text {
             Some(ft) => format!("{}\n\n{}", ft.trim(), contents.text.trim())
@@ -736,6 +912,7 @@ impl TwitterGroupClient {
 
         let mut media_list = Vec::new();
         let mut notes = Vec::new();
+        let mut media_errors: Vec<String> = Vec::new();
         for att in &contents.media_attachments {
             if att.media_type.unwrap_or(XCHAT_MEDIA_TYPE_IMAGE) != XCHAT_MEDIA_TYPE_IMAGE {
                 notes.push("[不支持的附件]".to_string());
@@ -752,11 +929,27 @@ impl TwitterGroupClient {
                 .await
             {
                 Ok(m) => media_list.push(m),
-                Err(_) => notes.push("[图片获取失败]".to_string()),
+                Err(err) => {
+                    media_errors.push(format!("{err:#}"));
+                    notes.push("[图片获取失败]".to_string());
+                }
             }
         }
+        if !media_errors.is_empty() {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "[TwitterGroupClient] {} attachment(s) of XChat message {} in {} could not be fetched: {}",
+                    media_errors.len(),
+                    ev.message_id,
+                    conv_id,
+                    media_errors.join("; ")
+                ),
+            )
+            .await;
+        }
         if trimmed_text.is_empty() && media_list.is_empty() && notes.is_empty() {
-            return;
+            return EventOutcome::Handled;
         }
 
         let (sender_handle, sender_display, sender_link, sender_avatar, reply_mid, reply_uid, reply_name) = {
@@ -847,6 +1040,7 @@ impl TwitterGroupClient {
             },
         );
         let _ = tx.send(ClientEvent::Message(gm));
+        EventOutcome::Handled
     }
 
     async fn handle_incoming_edit(
@@ -1440,6 +1634,7 @@ impl GenericClient for TwitterGroupClient {
             media_http: self.media_http.clone(),
             inner: Arc::clone(&self.inner),
             stop_tx: Mutex::new(None),
+            log_sink: Arc::clone(&self.log_sink),
         });
 
         tokio::spawn(async move {
@@ -2048,6 +2243,25 @@ fn advance_seq(slot: &mut Option<String>, candidate: &str) {
         .unwrap_or(0);
     if cand_num > cur_num {
         *slot = Some(candidate.to_string());
+    }
+}
+
+fn event_key(ev: &DecodedXChatEvent) -> String {
+    if ev.sequence_id.is_empty() {
+        ev.message_id.clone()
+    } else {
+        ev.sequence_id.clone()
+    }
+}
+
+fn mark_event_processed(guard: &mut InnerState, ev: &DecodedXChatEvent) {
+    let key = event_key(ev);
+    if key.is_empty() {
+        return;
+    }
+    mark_processed(guard, &key);
+    if !ev.message_id.is_empty() {
+        mark_processed(guard, &ev.message_id);
     }
 }
 

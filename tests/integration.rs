@@ -23,6 +23,7 @@ use tietie_bot::clients::telegram::{
 };
 use tietie_bot::clients::twitter::crypto::{
     build_franking_data, decode_edit_contents, decode_plaintext_message_contents,
+    derive_attachment_key, derive_message_key,
     decode_reaction_contents, decode_thrift_struct, decrypt_secret_stream, decrypt_with_secretbox,
     encode_edit_contents, encode_message_create_event, encode_plaintext_message_contents,
     encode_reaction_contents, encrypt_secret_stream, encrypt_with_secretbox, extract_url_entities,
@@ -4966,4 +4967,512 @@ async fn matrix_self_puppeting_command_send_edit_reaction_and_fallback() -> Resu
 
     mx_srv.abort();
     Ok(())
+}
+
+/// Incoming XChat messages that cannot be opened yet must not be lost.
+mod xchat_receive {
+    use super::*;
+
+    const CONV: &str = "g9001";
+    const SELF_UID: &str = "10001";
+    const SENDER_UID: &str = "20002";
+    const MEDIA_HASH_KEY: &str = "mhkey-1";
+
+    fn field_header(buf: &mut Vec<u8>, ftype: u8, id: i16) {
+        buf.push(ftype);
+        buf.extend_from_slice(&id.to_be_bytes());
+    }
+
+    fn w_str(buf: &mut Vec<u8>, id: i16, s: &str) {
+        field_header(buf, 11, id);
+        buf.extend_from_slice(&(s.len() as i32).to_be_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn w_i32(buf: &mut Vec<u8>, id: i16, v: i32) {
+        field_header(buf, 8, id);
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn w_i64(buf: &mut Vec<u8>, id: i16, v: i64) {
+        field_header(buf, 10, id);
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    /// A field whose value is a struct: `body` holds the struct's fields and
+    /// the stop byte that ends it.
+    fn w_struct(buf: &mut Vec<u8>, id: i16, body: &[u8]) {
+        field_header(buf, 12, id);
+        buf.extend_from_slice(body);
+        buf.push(0);
+    }
+
+    fn png() -> Vec<u8> {
+        vec![
+            0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE,
+        ]
+    }
+
+    /// Image-only message contents: one media attachment, no attachment id.
+    fn media_contents() -> Vec<u8> {
+        let mut media = Vec::new();
+        w_str(&mut media, 1, MEDIA_HASH_KEY);
+        let mut dims = Vec::new();
+        w_i64(&mut dims, 1, 1);
+        w_i64(&mut dims, 2, 1);
+        w_struct(&mut media, 2, &dims);
+        w_i32(&mut media, 3, 1);
+        w_i64(&mut media, 5, 33);
+        w_str(&mut media, 6, "photo.png");
+
+        let mut attachment = Vec::new();
+        w_struct(&mut attachment, 1, &media);
+
+        let mut contents = Vec::new();
+        field_header(&mut contents, 15, 3);
+        contents.push(12);
+        contents.extend_from_slice(&1i32.to_be_bytes());
+        contents.extend_from_slice(&attachment);
+        contents.push(0);
+
+        let mut entry = Vec::new();
+        w_struct(&mut entry, 1, &contents);
+        entry
+    }
+
+    /// The encoded event of an image message, with the encrypted image bytes.
+    fn image_message_event(
+        sequence_id: &str,
+        message_id: &str,
+        key_version: &str,
+        c_key: &[u8; 32],
+    ) -> Result<(String, Vec<u8>)> {
+        image_message_event_in(CONV, SENDER_UID, sequence_id, message_id, key_version, c_key)
+    }
+
+    fn image_message_event_in(
+        conv: &str,
+        sender: &str,
+        sequence_id: &str,
+        message_id: &str,
+        key_version: &str,
+        c_key: &[u8; 32],
+    ) -> Result<(String, Vec<u8>)> {
+        let msg_key = derive_message_key(c_key, sender, message_id);
+        let att_key = derive_attachment_key(&msg_key, message_id);
+        let encrypted_media = encrypt_secret_stream(&png(), &att_key);
+        let encrypted_contents = encrypt_with_secretbox(&media_contents(), &msg_key)?;
+        let create_b64 = encode_message_create_event(&encrypted_contents, key_version, None, true);
+        let create = base64::engine::general_purpose::STANDARD.decode(&create_b64)?;
+
+        let mut detail = Vec::new();
+        w_struct(&mut detail, 1, &create);
+        let mut ev = Vec::new();
+        w_str(&mut ev, 1, sequence_id);
+        w_str(&mut ev, 2, message_id);
+        w_str(&mut ev, 3, sender);
+        w_str(&mut ev, 4, conv);
+        w_str(&mut ev, 6, "1763600000000");
+        w_struct(&mut ev, 7, &detail);
+        Ok((
+            base64::engine::general_purpose::STANDARD.encode(ev),
+            encrypted_media,
+        ))
+    }
+
+    fn wrap_conversation_key(c_key: &[u8; 32], bot_pub: &p256::PublicKey) -> Vec<u8> {
+        use aes_gcm::aead::consts::U16;
+        use aes_gcm::aead::{Aead, KeyInit};
+        use aes_gcm::{AesGcm, Nonce};
+        use p256::ecdh::diffie_hellman;
+        use sha2::{Digest, Sha256};
+
+        let eph = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let eph_pub = eph.public_key().to_sec1_bytes();
+        let shared = diffie_hellman(eph.to_nonzero_scalar(), bot_pub.as_affine());
+        let mut h = Sha256::new();
+        h.update(shared.raw_secret_bytes());
+        h.update([0u8, 0, 0, 1]);
+        h.update(&eph_pub);
+        let derived = h.finalize();
+        let cipher =
+            AesGcm::<aes_gcm::aes::Aes128, U16>::new_from_slice(&derived[0..16]).expect("aes key");
+        let nonce = Nonce::from_slice(&derived[16..32]);
+        let ct = cipher.encrypt(nonce, c_key.as_ref()).expect("encrypt");
+        let mut out = eph_pub.to_vec();
+        out.extend_from_slice(&ct);
+        out
+    }
+
+    fn key_change_event(
+        sequence_id: &str,
+        version: &str,
+        c_key: &[u8; 32],
+        bot_pub: &p256::PublicKey,
+    ) -> String {
+        key_change_event_in(CONV, sequence_id, version, c_key, bot_pub)
+    }
+
+    fn key_change_event_in(
+        conv: &str,
+        sequence_id: &str,
+        version: &str,
+        c_key: &[u8; 32],
+        bot_pub: &p256::PublicKey,
+    ) -> String {
+        let wrapped = base64::engine::general_purpose::STANDARD
+            .encode(wrap_conversation_key(c_key, bot_pub));
+        let mut entry = Vec::new();
+        w_str(&mut entry, 1, SELF_UID);
+        w_str(&mut entry, 2, &wrapped);
+        entry.push(0);
+
+        let mut kc = Vec::new();
+        w_str(&mut kc, 1, version);
+        field_header(&mut kc, 15, 2);
+        kc.push(12);
+        kc.extend_from_slice(&1i32.to_be_bytes());
+        kc.extend_from_slice(&entry);
+        kc.push(0);
+
+        let mut payload = Vec::new();
+        w_struct(&mut payload, 3, &kc);
+        let mut ev = Vec::new();
+        w_str(&mut ev, 1, sequence_id);
+        w_str(&mut ev, 2, "key-change");
+        w_str(&mut ev, 3, SENDER_UID);
+        w_str(&mut ev, 4, conv);
+        w_str(&mut ev, 6, "1763600000000");
+        w_struct(&mut ev, 7, &payload);
+        base64::engine::general_purpose::STANDARD.encode(ev)
+    }
+
+    fn page(encoded_events: Vec<String>, key_changes: Vec<String>, latest: Vec<String>) -> Value {
+        page_in(CONV, encoded_events, key_changes, latest)
+    }
+
+    /// A page of one conversation; only ids starting with `g` count as groups.
+    fn page_in(
+        conv: &str,
+        encoded_events: Vec<String>,
+        key_changes: Vec<String>,
+        latest: Vec<String>,
+    ) -> Value {
+        json!({
+            "data": { "get_initial_chat_page": {
+                "max_user_sequence_id": "2000",
+                "encoded_message_events": encoded_events,
+                "items": [{
+                    "conversation_detail": {
+                        "__typename": if conv.starts_with('g') { "XChatGroupConversationDetail" } else { "XChatConversationDetail" },
+                        "conversation_id": conv,
+                        "group_metadata": { "group_invite_details": { "group_name": "repro" } },
+                        "participants_results": [
+                            { "rest_id": SELF_UID, "result": { "rest_id": SELF_UID, "core": { "screen_name": "tietie_x", "name": "Bot" } } },
+                            { "rest_id": SENDER_UID, "result": { "rest_id": SENDER_UID, "core": { "screen_name": "someone", "name": "Someone" } } }
+                        ]
+                    },
+                    "latest_conversation_key_change_events": key_changes,
+                    "latest_message_events": latest
+                }]
+            }}
+        })
+    }
+
+    /// Poll the pages in order after the initial page and collect the messages
+    /// the client emits.
+    /// `make_pages` receives the bot's identity public key, which the key
+    /// change events of a page are wrapped for.
+    async fn run<F>(make_pages: F, encrypted_media: Vec<u8>) -> Result<Vec<GenericMessage>>
+    where
+        F: FnOnce(p256::PublicKey) -> Vec<Value>,
+    {
+        run_in(CONV, make_pages, encrypted_media).await
+    }
+
+    async fn run_in<F>(
+        conv: &str,
+        make_pages: F,
+        encrypted_media: Vec<u8>,
+    ) -> Result<Vec<GenericMessage>>
+    where
+        F: FnOnce(p256::PublicKey) -> Vec<Value>,
+    {
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_c = Arc::clone(&calls);
+        let media_c = encrypted_media.clone();
+        let bot_sk = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let pages = make_pages(bot_sk.public_key());
+        let page_count = pages.len();
+        let served_pages = Arc::new(pages);
+        let served_pages_c = Arc::clone(&served_pages);
+
+        let mock = axum::Router::new()
+            .route(
+                "/graphql/YAfk8zGqRyZoqxfpotxgLA/GetInitialXChatPageQuery",
+                axum::routing::get(move || {
+                    let calls = Arc::clone(&calls_c);
+                    let pages = Arc::clone(&served_pages_c);
+                    async move {
+                        let mut idx = calls.lock().await;
+                        let page = pages
+                            .get(*idx)
+                            .cloned()
+                            .unwrap_or_else(|| pages[0].clone());
+                        *idx += 1;
+                        axum::Json(page)
+                    }
+                }),
+            )
+            .route(
+                "/dl/{conv}/{hash}",
+                axum::routing::get(move || {
+                    let media = media_c.clone();
+                    async move { media }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let mut conv_keys = std::collections::HashMap::new();
+        conv_keys.insert(
+            conv.to_string(),
+            TwitterConversationKey {
+                key: hex::encode([0x55u8; 32]),
+                version: "1".to_string(),
+            },
+        );
+        let cfg = TwitterConfig {
+            username: "tietie_x".to_string(),
+            auth_token: "auth-tok".to_string(),
+            ct0: "ct0".to_string(),
+            public_key_version: "1".to_string(),
+            identity_private_key: hex::encode(bot_sk.to_bytes()),
+            conversation_keys: conv_keys,
+            poll_interval_ms: Some(600_000),
+            ..Default::default()
+        };
+
+        let dir = tempdir()?;
+        let client = TwitterGroupClient::with_endpoints(
+            cfg,
+            "Bot".to_string(),
+            "https://bot.test".to_string(),
+            dir.path().to_path_buf(),
+            format!("http://127.0.0.1:{port}/graphql"),
+            format!("http://127.0.0.1:{port}/ton"),
+            format!("http://127.0.0.1:{port}/dl"),
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        client.start(tx.clone()).await?;
+        // `start` consumes the first page; every later page is one poll.
+        for _ in 1..page_count {
+            client.poll_once(&tx).await?;
+        }
+
+        let mut messages = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let ClientEvent::Message(m) = ev {
+                messages.push(m);
+            }
+        }
+        client.stop().await?;
+        srv.abort();
+        Ok(messages)
+    }
+
+    #[tokio::test]
+    async fn message_under_rotated_key_in_the_same_page_is_bridged() -> Result<()> {
+        let c_key_v2 = [0x66u8; 32];
+        let (event, media) = image_message_event("1001", "msg-rotated", "2", &c_key_v2)?;
+
+        let messages = run(
+            |bot_pub| {
+                let key_change = key_change_event("1002", "2", &c_key_v2, &bot_pub);
+                vec![
+                    page(vec![], vec![], vec![]),
+                    page(vec![event.clone()], vec![key_change], vec![]),
+                ]
+            },
+            media,
+        )
+        .await?;
+
+        assert_eq!(messages.len(), 1, "expected exactly one bridged message");
+        let media = messages[0].media.as_ref().expect("image attached");
+        assert_eq!(media.mime_type, "image/png");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn message_is_retried_when_its_key_arrives_later() -> Result<()> {
+        let c_key_v2 = [0x66u8; 32];
+        let (event, media) = image_message_event("1001", "msg-late-key", "2", &c_key_v2)?;
+
+        let messages = run(
+            |bot_pub| {
+                let key_change = key_change_event("1002", "2", &c_key_v2, &bot_pub);
+                vec![
+                    page(vec![], vec![], vec![]),
+                    page(vec![event.clone()], vec![], vec![]),
+                    page(vec![], vec![key_change], vec![]),
+                ]
+            },
+            media,
+        )
+        .await?;
+
+        assert_eq!(messages.len(), 1, "expected the message once the key arrived");
+        assert!(messages[0].media.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_delivered_twice_is_bridged_once() -> Result<()> {
+        let (event, media) = image_message_event("1001", "msg-dup", "1", &[0x55u8; 32])?;
+
+        let messages = run(
+            |_| {
+                vec![
+                    page(vec![], vec![], vec![]),
+                    page(vec![event.clone()], vec![], vec![event.clone()]),
+                ]
+            },
+            media,
+        )
+        .await?;
+
+        assert_eq!(messages.len(), 1, "the same event must not be bridged twice");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_that_stays_undecryptable_is_given_up() -> Result<()> {
+        let c_key_v2 = [0x66u8; 32];
+        let (event, media) = image_message_event("1001", "msg-never", "2", &c_key_v2)?;
+
+        let messages = run(
+            |bot_pub| {
+                let key_change = key_change_event("1002", "2", &c_key_v2, &bot_pub);
+                let mut pages = vec![page(vec![], vec![], vec![])];
+                // More polls than the retry limit, so the event runs out of retries.
+                for _ in 0..16 {
+                    pages.push(page(vec![event.clone()], vec![], vec![]));
+                }
+                // The key arrives only after the event was given up: a queued
+                // event would be bridged here, a given up one must not.
+                pages.push(page(vec![], vec![key_change], vec![]));
+                pages
+            },
+            media,
+        )
+        .await?;
+
+        assert!(
+            messages.is_empty(),
+            "an event that ran out of retries must not be bridged later"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_queue_is_bounded() -> Result<()> {
+        let c_key_v2 = [0x66u8; 32];
+        let mut events = Vec::new();
+        let mut media = Vec::new();
+        for i in 0..300 {
+            let (event, encrypted) = image_message_event(
+                &format!("{}", 2000 + i),
+                &format!("msg-{i}"),
+                "2",
+                &c_key_v2,
+            )?;
+            events.push(event);
+            if i == 0 {
+                media = encrypted;
+            }
+        }
+
+        let messages = run(
+            |bot_pub| {
+                let key_change = key_change_event("9000", "2", &c_key_v2, &bot_pub);
+                vec![
+                    page(vec![], vec![], vec![]),
+                    page(events.clone(), vec![], vec![]),
+                    page(vec![], vec![key_change], vec![]),
+                ]
+            },
+            media,
+        )
+        .await?;
+
+        // MAX_PENDING_EVENTS in the client: the rest wait for a later page.
+        assert_eq!(
+            messages.len(),
+            256,
+            "only the events that fit the pending queue can be retried"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn own_message_is_neither_bridged_nor_retried() -> Result<()> {
+        let c_key_v2 = [0x66u8; 32];
+        let (event, media) =
+            image_message_event_in(CONV, SELF_UID, "1001", "msg-self", "2", &c_key_v2)?;
+
+        let messages = run(
+            |bot_pub| {
+                let key_change = key_change_event("1002", "2", &c_key_v2, &bot_pub);
+                vec![
+                    page(vec![], vec![], vec![]),
+                    page(vec![event.clone()], vec![], vec![]),
+                    page(vec![], vec![key_change], vec![]),
+                ]
+            },
+            media,
+        )
+        .await?;
+
+        assert!(
+            messages.is_empty(),
+            "the bot's own message must not be bridged back, even once its key arrives"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn event_outside_the_bridged_scope_is_not_retried() -> Result<()> {
+        let c_key_v2 = [0x66u8; 32];
+        let conv = "dm-1";
+        let (event, media) =
+            image_message_event_in(conv, SENDER_UID, "1001", "msg-dm", "2", &c_key_v2)?;
+
+        let messages = run_in(
+            conv,
+            |bot_pub| {
+                let key_change = key_change_event_in(conv, "1002", "2", &c_key_v2, &bot_pub);
+                vec![
+                    page_in(conv, vec![], vec![], vec![]),
+                    page_in(conv, vec![event.clone()], vec![], vec![]),
+                    page_in(conv, vec![], vec![key_change], vec![]),
+                ]
+            },
+            media,
+        )
+        .await?;
+
+        assert!(
+            messages.is_empty(),
+            "a conversation outside the bridged scope must not be bridged, even once its key arrives"
+        );
+        Ok(())
+    }
 }

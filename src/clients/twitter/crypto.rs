@@ -1102,6 +1102,9 @@ pub struct DecodedXChatEvent {
     pub conversation_key_version: Option<String>,
     pub contents_encryption_version: i32,
     pub key_change: Option<KeyChangePayload>,
+    /// The event detail is a `MessageCreateEvent`; its contents are missing or
+    /// undecryptable only for now, so the event may be retried instead of dropped.
+    pub is_message_create: bool,
 }
 
 pub fn decode_xchat_encoded_event(encoded_b64: &str) -> Option<DecodedXChatEvent> {
@@ -1184,6 +1187,7 @@ pub fn decode_xchat_encoded_event(encoded_b64: &str) -> Option<DecodedXChatEvent
         conversation_key_version,
         contents_encryption_version,
         key_change,
+        is_message_create: create.is_some(),
     })
 }
 
