@@ -713,6 +713,41 @@ impl ClientSet {
         Ok(out)
     }
 
+    pub async fn edit_bot_messages(
+        &self,
+        targets: &[GenericMessage],
+        text: &str,
+        entities: Option<Vec<GenericMessageEntity>>,
+        platform_message_extra: Option<serde_json::Value>,
+        is_service_message: bool,
+    ) {
+        for msg in targets {
+            let Some(client) = self.get_client(&msg.client_name).await else {
+                continue;
+            };
+            if let Err(err) = client
+                .edit_message(MessageToEdit {
+                    client_name: msg.client_name.clone(),
+                    chat_id: msg.chat_id.clone(),
+                    message_id: msg.message_id.clone(),
+                    media_message_id: msg.media_message_id.clone(),
+                    text: text.to_string(),
+                    entities: entities.clone(),
+                    platform_message_extra: platform_message_extra.clone(),
+                    is_service_message,
+                    ..Default::default()
+                })
+                .await
+            {
+                tracing::warn!(
+                    "[DefaultClientSet] Failed to edit bot message in {}:{}: {err:#}",
+                    msg.client_name,
+                    msg.chat_id
+                );
+            }
+        }
+    }
+
     pub async fn bridge_message(&self, from_message: GenericMessage) -> Vec<GenericMessage> {
         if from_message.disable_bridging.unwrap_or(false) {
             return Vec::new();

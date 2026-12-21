@@ -2,7 +2,9 @@
 
 // Embedded QuickJS-NG command runner glue.
 // Host injects: __host_config, __host_log, __host_list_commands, __host_resolve_read,
-// __host_db_exec, __host_db_query, __host_db_run, __host_sha256_hex, __host_fetch, __host_rpc.
+// __host_db_exec, __host_db_query, __host_db_run, __host_sha256_hex, __host_finish,
+// __host_sleep, __host_fetch_open, __host_fetch_read_all, __host_fetch_read_chunk,
+// __host_fetch_cancel, __host_rpc.
 
 (function initRuntime(g) {
   const formatLogArgs = (args) =>
@@ -106,19 +108,180 @@
     };
   }
 
-  // Standard fetch() backed by host reqwest::Client
+  // Non-blocking timers backed by host tokio::time::sleep
+  let nextTimerId = 1;
+  const activeTimers = new Set();
+  g.sleep = (ms) => g.__host_sleep(Number(ms) || 0);
+  g.setTimeout = function setTimeout(fn, delay = 0, ...args) {
+    const id = nextTimerId++;
+    activeTimers.add(id);
+    g.__host_sleep(Number(delay) || 0).then(() => {
+      if (!activeTimers.delete(id)) return;
+      if (typeof fn === 'function') fn(...args);
+    });
+    return id;
+  };
+  g.clearTimeout = function clearTimeout(id) {
+    activeTimers.delete(id);
+  };
+
+  function createHeaders(entries) {
+    const map = new Map();
+    for (const pair of Array.isArray(entries) ? entries : []) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const k = String(pair[0]).toLowerCase();
+      const v = String(pair[1]);
+      if (map.has(k)) {
+        map.set(k, `${map.get(k)}, ${v}`);
+      } else {
+        map.set(k, v);
+      }
+    }
+    return {
+      get(name) {
+        const key = String(name || '').toLowerCase();
+        return map.has(key) ? map.get(key) : null;
+      },
+      has(name) {
+        return map.has(String(name || '').toLowerCase());
+      },
+      entries() {
+        return map.entries();
+      },
+      keys() {
+        return map.keys();
+      },
+      values() {
+        return map.values();
+      },
+      forEach(cb, thisArg) {
+        for (const [k, v] of map.entries()) cb.call(thisArg, v, k, this);
+      },
+      toObject() {
+        const obj = {};
+        for (const [k, v] of map.entries()) obj[k] = v;
+        return obj;
+      },
+      [Symbol.iterator]() {
+        return map.entries();
+      },
+    };
+  }
+
+  // Standard + streaming fetch() backed by host reqwest::Client
   g.fetch = async function fetch(url, init) {
-    const raw = await g.__host_fetch(String(url), JSON.stringify(init || {}));
+    const raw = await g.__host_fetch_open(String(url), JSON.stringify(init || {}));
     const parsed = JSON.parse(raw);
-    const bodyText = String(parsed.text ?? '');
+    const streamId = Number(parsed.streamId || 0);
+    const headers = createHeaders(parsed.headers);
+    let closed = false;
+    let bodyUsed = false;
+
+    const readChunk = async () => {
+      if (closed) return { done: true, value: undefined };
+      const chunkRaw = await g.__host_fetch_read_chunk(streamId);
+      const chunk = JSON.parse(chunkRaw);
+      if (chunk.done) {
+        closed = true;
+        return { done: true, value: undefined };
+      }
+      return { done: false, value: String(chunk.value ?? '') };
+    };
+
+    const cancel = async () => {
+      if (closed) return;
+      closed = true;
+      await g.__host_fetch_cancel(streamId);
+    };
+
+    const body = {
+      getReader() {
+        bodyUsed = true;
+        return {
+          read: readChunk,
+          cancel,
+          releaseLock() {},
+        };
+      },
+      cancel,
+      [Symbol.asyncIterator]() {
+        bodyUsed = true;
+        return {
+          next: readChunk,
+          async return() {
+            await cancel();
+            return { done: true, value: undefined };
+          },
+        };
+      },
+    };
+
+    async function* sse() {
+      bodyUsed = true;
+      let buffer = '';
+      try {
+        while (true) {
+          const { done, value } = await readChunk();
+          if (value) buffer += value;
+          buffer = buffer.replace(/\r\n/g, '\n');
+          let sepIdx;
+          while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+            const frame = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+            const ev = parseSseFrame(frame);
+            if (ev) yield ev;
+          }
+          if (done) {
+            const tail = buffer.trim();
+            if (tail) {
+              const ev = parseSseFrame(tail);
+              if (ev) yield ev;
+            }
+            break;
+          }
+        }
+      } finally {
+        await cancel();
+      }
+    }
+
+    function parseSseFrame(frame) {
+      let event = 'message';
+      let id = undefined;
+      const dataLines = [];
+      for (const line of frame.split('\n')) {
+        if (!line || line.startsWith(':')) continue;
+        const colon = line.indexOf(':');
+        const field = colon === -1 ? line : line.slice(0, colon);
+        let val = colon === -1 ? '' : line.slice(colon + 1);
+        if (val.startsWith(' ')) val = val.slice(1);
+        if (field === 'data') dataLines.push(val);
+        else if (field === 'event') event = val;
+        else if (field === 'id') id = val;
+      }
+      if (dataLines.length === 0) return null;
+      return { event, id, data: dataLines.join('\n') };
+    }
+
     return {
       ok: Boolean(parsed.ok),
       status: Number(parsed.status ?? 0),
+      headers,
+      body,
+      get bodyUsed() {
+        return bodyUsed;
+      },
+      cancel,
+      sse,
       async text() {
-        return bodyText;
+        if (closed) return '';
+        bodyUsed = true;
+        closed = true;
+        return await g.__host_fetch_read_all(streamId);
       },
       async json() {
-        return JSON.parse(bodyText);
+        const t = await this.text();
+        return JSON.parse(t);
       },
     };
   };
@@ -183,7 +346,29 @@
     db,
     config: hostConfig,
     commandsDir,
+    sleep: g.sleep,
     sendBotMessage: (message) => callHost('send_bot_message', { message }),
+    editBotMessage: (targetsOrMsg, textOrOpts) => {
+      const targets = Array.isArray(targetsOrMsg)
+        ? targetsOrMsg
+        : targetsOrMsg
+          ? [targetsOrMsg]
+          : [];
+      const opts =
+        typeof textOrOpts === 'string'
+          ? { text: textOrOpts }
+          : textOrOpts && typeof textOrOpts === 'object'
+            ? textOrOpts
+            : { text: '' };
+      return callHost('edit_bot_message', {
+        targets,
+        text: String(opts.text ?? ''),
+        entities: opts.entities ?? null,
+        platformMessageExtra: opts.platformMessageExtra ?? null,
+        isServiceMessage: opts.isServiceMessage !== undefined ? Boolean(opts.isServiceMessage) : true,
+      });
+    },
+    editMessage: (message) => callHost('edit_message', { message }),
     deleteMessage: (clientName, chatId, messageId) =>
       callHost('delete_message', { clientName, chatId: String(chatId), messageId: String(messageId) }),
     reactToMessage: (message, emoji) => callHost('react_to_message', { message, emoji }),
@@ -479,4 +664,18 @@
   }
 
   g.__tietie_dispatch = dispatch;
+  g.__tietie_start = function startDispatch(callId, method, paramsJson) {
+    Promise.resolve()
+      .then(() => dispatch(method, paramsJson))
+      .then(
+        (resStr) => g.__host_finish(callId, true, String(resStr)),
+        (err) => {
+          const msg =
+            err && err.stack
+              ? err.stack
+              : String(err && err.message ? err.message : err);
+          g.__host_finish(callId, false, msg);
+        },
+      );
+  };
 })(globalThis);

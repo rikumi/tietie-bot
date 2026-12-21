@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, Mutex};
 use tietie_bot::clients::telegram::TelegramBotClient;
 use tietie_bot::clients::{
     ClientEvent, ClientSet, GenericClient, GenericMedia, GenericMessage, GenericMessageEntity,
-    GenericMessageReaction, MediaType, MessageToSend,
+    GenericMessageReaction, MediaType, MessageToEdit, MessageToSend,
 };
 use tietie_bot::commands::js_runtime::{resolve_commands_dir, JsCommandRuntime};
 use tietie_bot::commands::{
@@ -21,6 +21,7 @@ use tietie_bot::db::Database;
 struct MockClient {
     name: &'static str,
     sent: Mutex<Vec<MessageToSend>>,
+    edited: Mutex<Vec<MessageToEdit>>,
     deleted: Mutex<Vec<(String, String)>>,
     reactions: Mutex<Vec<GenericMessageReaction>>,
 }
@@ -30,6 +31,7 @@ impl MockClient {
         Arc::new(Self {
             name,
             sent: Mutex::new(Vec::new()),
+            edited: Mutex::new(Vec::new()),
             deleted: Mutex::new(Vec::new()),
             reactions: Mutex::new(Vec::new()),
         })
@@ -66,6 +68,11 @@ impl GenericClient for MockClient {
             .lock()
             .await
             .push((chat_id.to_string(), message_id.to_string()));
+        Ok(())
+    }
+
+    async fn edit_message(&self, message: MessageToEdit) -> Result<()> {
+        self.edited.lock().await.push(message);
         Ok(())
     }
 
@@ -2039,5 +2046,306 @@ async fn real_npm_commands_smoke_when_env_set() -> Result<()> {
         Some("1盒 零1个")
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn js_complex_commands_extra_config_nonblocking_sse_and_edit() -> Result<()> {
+    use bytes::Bytes;
+    use futures_util::stream;
+    use std::time::{Duration, Instant};
+
+    // 1. Mock streaming SSE + slow-timeout HTTP server
+    let app = axum::Router::new()
+        .route(
+            "/sse",
+            axum::routing::post(|| async {
+                // Intentionally split multi-byte UTF-8 characters ("你" and "🚀") across TCP/HTTP chunks
+                let frame1 = "event: delta\ndata: 你好".as_bytes();
+                let split_at = "event: delta\ndata: ".len() + 1; // cuts inside 3-byte '你'
+                let p1 = Bytes::copy_from_slice(&frame1[..split_at]);
+                let p2 = Bytes::copy_from_slice(&frame1[split_at..]);
+                let p3 = Bytes::from_static(b"\n\n: keepalive\n\n");
+                let frame2 = "data: 世界🚀\n\ndata: [DONE]\n\n".as_bytes();
+                let split2 = "data: 世界".len() + 2; // cuts inside 4-byte '🚀'
+                let p4 = Bytes::copy_from_slice(&frame2[..split2]);
+                let p5 = Bytes::copy_from_slice(&frame2[split2..]);
+
+                let chunks = vec![
+                    Ok::<Bytes, std::io::Error>(p1),
+                    Ok(p2),
+                    Ok(p3),
+                    Ok(p4),
+                    Ok(p5),
+                ];
+                let body = axum::body::Body::from_stream(stream::iter(chunks));
+                axum::http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", "text/event-stream")
+                    .header("X-Request-Id", "req-42")
+                    .header("Retry-After", "3")
+                    .body(body)
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/hang",
+            axum::routing::get(|| async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                "too late"
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 2. AppConfig.extra preserves arbitrary extension config & redacts secrets while hiding core tokens
+    let dir = tempdir()?;
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "generalName": "TestBot",
+            "telegram": { "username": "tb", "token": "123456:CORE_TG_SECRET_TOKEN" },
+            "customExt": {
+                "apiKey": "sk-ext-secret-999999",
+                "baseUrl": format!("http://127.0.0.1:{port}")
+            }
+        }))?,
+    )?;
+    let cfg = Arc::new(AppConfig::load_from_path(&cfg_path)?);
+    assert_eq!(
+        cfg.extra
+            .get("customExt")
+            .and_then(|v| v.get("apiKey"))
+            .and_then(|v| v.as_str()),
+        Some("sk-ext-secret-999999")
+    );
+    assert!(
+        cfg.collect_secrets()
+            .iter()
+            .any(|s| s == "sk-ext-secret-999999"),
+        "extension API keys in AppConfig.extra must be collected for log redaction"
+    );
+
+    let cmd_dir = dir.path().join("commands");
+    std::fs::create_dir_all(&cmd_dir)?;
+
+    // Slow async command + fast command to verify non-blocking concurrent scheduling
+    std::fs::write(
+        cmd_dir.join("slow.js"),
+        r#"'use strict';
+exports.name = 'slow';
+exports.usage = 'Sleep asynchronously';
+exports.handleSlashCommand = async (ctx) => {
+  await ctx.sleep(350);
+  return 'slow-done';
+};
+"#,
+    )?;
+    std::fs::write(
+        cmd_dir.join("fast.js"),
+        r#"'use strict';
+exports.name = 'fast';
+exports.usage = 'Fast reply + extra config probe';
+exports.handleSlashCommand = async (ctx) => {
+  const key = ctx.config.extra?.customExt?.apiKey || '';
+  const leaked = JSON.stringify(ctx.config).includes('CORE_TG_SECRET_TOKEN');
+  return `fast:key=${key};leaked=${leaked}`;
+};
+"#,
+    )?;
+
+    // Streaming SSE + headers + bridged editBotMessage + custom fetch timeoutMs
+    std::fs::write(
+        cmd_dir.join("stream_ai.js"),
+        r#"'use strict';
+exports.name = 'stream_ai';
+exports.usage = 'Stream SSE and edit bridged placeholder';
+exports.handleSlashCommand = async (ctx, message) => {
+  const baseUrl = ctx.config.extra?.customExt?.baseUrl;
+  const sent = await ctx.sendBotMessage({
+    clientName: message.clientName,
+    chatId: message.chatId,
+    messageIdReplied: message.messageId,
+    text: '思考中...',
+  });
+
+  const resp = await fetch(`${baseUrl}/sse`, {
+    method: 'POST',
+    timeoutMs: 10000,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ q: 'hi' }),
+  });
+  const reqId = resp.headers.get('X-Request-Id');
+  const retryAfter = resp.headers.get('retry-after');
+
+  let acc = '';
+  let events = 0;
+  for await (const ev of resp.sse()) {
+    if (ev.data === '[DONE]') break;
+    events++;
+    acc += ev.data;
+    await ctx.editBotMessage(sent, `[${reqId}/${retryAfter}#${events}] ${acc}`);
+  }
+  return null;
+};
+"#,
+    )?;
+
+    std::fs::write(
+        cmd_dir.join("timeout_probe.js"),
+        r#"'use strict';
+exports.name = 'timeout_probe';
+exports.usage = 'Test custom fetch timeoutMs';
+exports.handleSlashCommand = async (ctx) => {
+  const baseUrl = ctx.config.extra?.customExt?.baseUrl;
+  try {
+    await fetch(`${baseUrl}/hang`, { timeoutMs: 1000 });
+    return 'unexpected-ok';
+  } catch (err) {
+    return `caught:${err.message}`;
+  }
+};
+"#,
+    )?;
+
+    let db = Database::open(dir.path().join("complex.db"))?;
+    db.init_all().await?;
+    db.register_bridge("telegram", "-1001", "matrix", "!room:m")
+        .await?;
+
+    let clients = ClientSet::new(db.clone(), None);
+    let mock_tg = MockClient::new("telegram");
+    let mock_mx = MockClient::new("matrix");
+    clients.register_client(mock_tg.clone()).await;
+    clients.register_client(mock_mx.clone()).await;
+
+    let js = JsCommandRuntime::start(&cmd_dir, db.clone(), Arc::clone(&cfg), clients.clone(), None)
+        .await?
+        .expect("complex commands should load");
+    let ctx = Arc::new(CommandContext {
+        config: cfg,
+        db,
+        clients,
+        telegram: None,
+        http: reqwest::Client::new(),
+        js_commands: Some(js),
+    });
+
+    // 3. Concurrency: /fast must finish far earlier than concurrently running /slow (350ms)
+    let ctx_slow = Arc::clone(&ctx);
+    let ctx_fast = Arc::clone(&ctx);
+    let slow_task = tokio::spawn(async move {
+        let t0 = Instant::now();
+        handle_incoming_message(
+            &ctx_slow,
+            GenericMessage {
+                client_name: "matrix".to_string(),
+                chat_id: "!solo:1".to_string(),
+                message_id: "s1".to_string(),
+                user_id: "u1".to_string(),
+                text: "/slow".to_string(),
+                ..Default::default()
+            },
+        )
+        .await;
+        t0.elapsed()
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let fast_start = Instant::now();
+    handle_incoming_message(
+        &ctx_fast,
+        GenericMessage {
+            client_name: "matrix".to_string(),
+            chat_id: "!solo:2".to_string(),
+            message_id: "f1".to_string(),
+            user_id: "u2".to_string(),
+            text: "/fast".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let fast_elapsed = fast_start.elapsed();
+    let slow_elapsed = slow_task.await?;
+
+    assert!(
+        fast_elapsed < Duration::from_millis(200),
+        "/fast took {:?}, blocked by concurrent /slow ({:?})",
+        fast_elapsed,
+        slow_elapsed
+    );
+    assert!(slow_elapsed >= Duration::from_millis(320));
+    assert!(mock_mx
+        .sent
+        .lock()
+        .await
+        .iter()
+        .any(|m| m.text == "fast:key=sk-ext-secret-999999;leaked=false"));
+    assert!(mock_mx
+        .sent
+        .lock()
+        .await
+        .iter()
+        .any(|m| m.text == "slow-done"));
+
+    // 4. Streaming SSE with split multi-byte UTF-8 + response headers + bridged editBotMessage
+    mock_tg.sent.lock().await.clear();
+    mock_mx.sent.lock().await.clear();
+    mock_tg.edited.lock().await.clear();
+    mock_mx.edited.lock().await.clear();
+
+    handle_incoming_message(
+        &ctx,
+        GenericMessage {
+            client_name: "telegram".to_string(),
+            chat_id: "-1001".to_string(),
+            message_id: "tg-q1".to_string(),
+            user_id: "u1".to_string(),
+            text: "/stream_ai".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    assert!(mock_tg.sent.lock().await.iter().any(|m| m.text == "思考中..."));
+    assert!(mock_mx.sent.lock().await.iter().any(|m| m.text == "思考中..."));
+    let tg_edits = mock_tg.edited.lock().await;
+    let mx_edits = mock_mx.edited.lock().await;
+    assert_eq!(tg_edits.len(), 2);
+    assert_eq!(mx_edits.len(), 2);
+    assert_eq!(tg_edits[0].text, "[req-42/3#1] 你好");
+    assert_eq!(tg_edits[1].text, "[req-42/3#2] 你好世界🚀");
+    assert_eq!(mx_edits[1].text, "[req-42/3#2] 你好世界🚀");
+    drop(tg_edits);
+    drop(mx_edits);
+
+    // 5. Custom fetch timeoutMs aborts slow upstream in ~1s instead of hanging 20s
+    let to_start = Instant::now();
+    handle_incoming_message(
+        &ctx,
+        GenericMessage {
+            client_name: "matrix".to_string(),
+            chat_id: "!solo:3".to_string(),
+            message_id: "t1".to_string(),
+            user_id: "u3".to_string(),
+            text: "/timeout_probe".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let to_elapsed = to_start.elapsed();
+    assert!(to_elapsed < Duration::from_secs(2), "timeout took {:?}", to_elapsed);
+    assert!(mock_mx
+        .sent
+        .lock()
+        .await
+        .last()
+        .is_some_and(|m| m.text.contains("caught:") && m.text.contains("timed out")));
+
+    srv.abort();
     Ok(())
 }

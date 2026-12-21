@@ -24,6 +24,8 @@ pub struct AppConfig {
     pub server: ServerConfig,
     #[serde(default)]
     pub log: Option<LogConfig>,
+    #[serde(default, flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 fn default_general_name() -> String {

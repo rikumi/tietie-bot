@@ -1,27 +1,41 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use rquickjs::function::Async;
 use rquickjs::loader::{Loader, Resolver};
-use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Function, Module, Promise};
+use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Function, Module};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 use crate::clients::telegram::{TelegramBotClient, TELEGRAM_EMOJI};
 use crate::clients::{
-    BotCommandSpec, ClientSet, GenericMedia, GenericMessage, GenericMessageEntity, MessageToSend,
+    BotCommandSpec, ClientSet, GenericMedia, GenericMessage, GenericMessageEntity, MessageToEdit,
+    MessageToSend,
 };
 use crate::commands::CommandOutcome;
 use crate::config::AppConfig;
 use crate::db::Database;
 
-const JS_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-sync-slice CPU deadline to break JS infinite loops without cutting off long async I/O.
+const JS_CPU_SLICE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default end-to-end wall timeout for slash/unknown_slash commands (supports long LLM/streaming calls).
+const JS_SLASH_CALL_TIMEOUT: Duration = Duration::from_secs(180);
+/// Wall timeout for background hooks (`load`, `all_messages`, `message`).
+const JS_HOOK_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+const JS_DEFAULT_FETCH_TIMEOUT_MS: u64 = 20_000;
+const JS_MAX_FETCH_TIMEOUT_MS: u64 = 150_000;
+const JS_MAX_SLEEP_MS: u64 = 150_000;
+const MAX_OPEN_HTTP_STREAMS: usize = 32;
+const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const JS_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 const JS_STACK_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 const JS_RUNNER_BOOTSTRAP: &str = include_str!("js_runner.js");
@@ -99,14 +113,188 @@ impl From<JsMessageToSendDto> for MessageToSend {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsMessageToEditDto {
+    client_name: String,
+    chat_id: String,
+    message_id: String,
+    #[serde(default)]
+    media_message_id: Option<String>,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    entities: Option<Vec<GenericMessageEntity>>,
+    #[serde(default)]
+    platform_message_extra: Option<Value>,
+    #[serde(default)]
+    is_service_message: bool,
+}
+
+impl From<JsMessageToEditDto> for MessageToEdit {
+    fn from(d: JsMessageToEditDto) -> Self {
+        MessageToEdit {
+            client_name: d.client_name,
+            chat_id: d.chat_id,
+            message_id: d.message_id,
+            media_message_id: d.media_message_id,
+            text: d.text,
+            entities: d.entities,
+            platform_message_extra: d.platform_message_extra,
+            is_service_message: d.is_service_message,
+            ..Default::default()
+        }
+    }
+}
+
+struct ActiveHttpStream {
+    response: Option<reqwest::Response>,
+    utf8_tail: Vec<u8>,
+    bytes_read: usize,
+    chunk_timeout: Duration,
+    last_active: Instant,
+}
+
+#[derive(Default)]
+struct HttpStreamRegistry {
+    next_id: AtomicU64,
+    streams: AsyncMutex<HashMap<u64, Arc<AsyncMutex<ActiveHttpStream>>>>,
+}
+
+impl HttpStreamRegistry {
+    async fn insert(&self, resp: reqwest::Response, chunk_timeout: Duration) -> Result<u64> {
+        let mut map = self.streams.lock().await;
+        // Opportunistically evict stale streams if table is filling up
+        if map.len() >= MAX_OPEN_HTTP_STREAMS {
+            let now = Instant::now();
+            let stale_ttl = Duration::from_millis(JS_MAX_FETCH_TIMEOUT_MS);
+            let mut to_remove = Vec::new();
+            for (&id, entry) in map.iter() {
+                if let Ok(guard) = entry.try_lock() {
+                    if guard.response.is_none() || now.duration_since(guard.last_active) > stale_ttl
+                    {
+                        to_remove.push(id);
+                    }
+                }
+            }
+            for id in to_remove {
+                map.remove(&id);
+            }
+        }
+        if map.len() >= MAX_OPEN_HTTP_STREAMS {
+            return Err(anyhow!(
+                "too many concurrent HTTP streams open (max {MAX_OPEN_HTTP_STREAMS})"
+            ));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        map.insert(
+            id,
+            Arc::new(AsyncMutex::new(ActiveHttpStream {
+                response: Some(resp),
+                utf8_tail: Vec::new(),
+                bytes_read: 0,
+                chunk_timeout,
+                last_active: Instant::now(),
+            })),
+        );
+        Ok(id)
+    }
+
+    async fn get(&self, id: u64) -> Option<Arc<AsyncMutex<ActiveHttpStream>>> {
+        self.streams.lock().await.get(&id).cloned()
+    }
+
+    async fn remove(&self, id: u64) {
+        self.streams.lock().await.remove(&id);
+    }
+}
+
+fn decode_utf8_streaming(tail: &mut Vec<u8>, incoming: &[u8], flush: bool) -> String {
+    if !incoming.is_empty() {
+        tail.extend_from_slice(incoming);
+    }
+    if tail.is_empty() {
+        return String::new();
+    }
+    if flush {
+        let out = String::from_utf8_lossy(tail).into_owned();
+        tail.clear();
+        return out;
+    }
+    let mut out = String::new();
+    let mut offset = 0usize;
+    while offset < tail.len() {
+        match std::str::from_utf8(&tail[offset..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                offset = tail.len();
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    out.push_str(
+                        std::str::from_utf8(&tail[offset..offset + valid_len]).unwrap_or_default(),
+                    );
+                    offset += valid_len;
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        offset += bad_len;
+                    }
+                    None => {
+                        // Incomplete multi-byte UTF-8 sequence at end of chunk; keep in tail.
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if offset > 0 {
+        tail.drain(..offset);
+    }
+    out
+}
+
+struct GuardedDrive<F> {
+    inner: Pin<Box<F>>,
+    deadline_ms: Arc<AtomicU64>,
+    waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+    pending_wake: Arc<AtomicBool>,
+}
+
+impl<F: Future<Output = ()>> Future for GuardedDrive<F> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        if let Ok(mut slot) = self.waker.lock() {
+            *slot = Some(cx.waker().clone());
+        }
+        self.pending_wake.store(false, Ordering::SeqCst);
+        self.deadline_ms.store(
+            now_millis().saturating_add(JS_CPU_SLICE_TIMEOUT.as_millis() as u64),
+            Ordering::Relaxed,
+        );
+        let res = self.inner.as_mut().poll(cx);
+        self.deadline_ms.store(0, Ordering::Relaxed);
+        if res.is_pending() && self.pending_wake.swap(false, Ordering::SeqCst) {
+            cx.waker().wake_by_ref();
+        }
+        res
+    }
+}
+
 struct HostContext {
     db: Database,
     clients: Arc<ClientSet>,
     telegram: Option<Arc<TelegramBotClient>>,
     http: reqwest::Client,
+    streams: Arc<HttpStreamRegistry>,
 }
 
 struct WorkerRequest {
+    call_id: u64,
     method: String,
     params_json: String,
     reply_tx: oneshot::Sender<Result<Value>>,
@@ -115,6 +303,8 @@ struct WorkerRequest {
 pub struct JsCommandRuntime {
     commands_dir: PathBuf,
     req_tx: mpsc::UnboundedSender<WorkerRequest>,
+    next_call_id: AtomicU64,
+    pending_calls: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
     specs: Vec<BotCommandSpec>,
     slash_names: HashSet<String>,
     has_all_messages: bool,
@@ -408,6 +598,7 @@ fn spawn_quickjs_worker(
     commands_dir: PathBuf,
     host_config_json: String,
     host_ctx: Arc<HostContext>,
+    pending_calls: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
     mut req_rx: mpsc::UnboundedReceiver<WorkerRequest>,
 ) -> oneshot::Receiver<Result<()>> {
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -619,23 +810,71 @@ fn spawn_quickjs_worker(
                             })?,
                         )?;
 
-                        let http_c = host_ctx.http.clone();
+                        let finish_pending = Arc::clone(&pending_calls);
                         globals.set(
-                            "__host_fetch",
+                            "__host_finish",
+                            Function::new(
+                                ctx.clone(),
+                                move |call_id: f64, ok: bool, payload: String| {
+                                    let id = call_id as u64;
+                                    let tx = finish_pending.lock().ok().and_then(|mut m| m.remove(&id));
+                                    if let Some(tx) = tx {
+                                        if ok {
+                                            let parsed = serde_json::from_str::<Value>(&payload)
+                                                .context("invalid JSON returned by JS runner");
+                                            let _ = tx.send(parsed);
+                                        } else {
+                                            let _ = tx.send(Err(anyhow!("JS command threw error: {payload}")));
+                                        }
+                                    }
+                                },
+                            )?,
+                        )?;
+
+                        globals.set(
+                            "__host_sleep",
+                            Function::new(
+                                ctx.clone(),
+                                Async(move |ms: f64| async move {
+                                    let clamped = if ms.is_finite() && ms > 0.0 {
+                                        (ms as u64).min(JS_MAX_SLEEP_MS)
+                                    } else {
+                                        0
+                                    };
+                                    if clamped > 0 {
+                                        tokio::time::sleep(Duration::from_millis(clamped)).await;
+                                    }
+                                    Ok::<(), rquickjs::Error>(())
+                                }),
+                            )?,
+                        )?;
+
+                        let http_open = host_ctx.http.clone();
+                        let streams_open = Arc::clone(&host_ctx.streams);
+                        globals.set(
+                            "__host_fetch_open",
                             Function::new(
                                 ctx.clone(),
                                 Async(move |url: String, init_json: String| {
-                                    let http = http_c.clone();
+                                    let http = http_open.clone();
+                                    let streams = Arc::clone(&streams_open);
                                     async move {
-                                        let init: Value =
-                                            serde_json::from_str(&init_json).unwrap_or_else(|_| json!({}));
+                                        let init: Value = serde_json::from_str(&init_json)
+                                            .unwrap_or_else(|_| json!({}));
                                         let method_str = init
                                             .get("method")
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("GET")
                                             .to_ascii_uppercase();
-                                        let method = reqwest::Method::from_bytes(method_str.as_bytes())
-                                            .unwrap_or(reqwest::Method::GET);
+                                        let method =
+                                            reqwest::Method::from_bytes(method_str.as_bytes())
+                                                .unwrap_or(reqwest::Method::GET);
+                                        let timeout_ms = init
+                                            .get("timeoutMs")
+                                            .and_then(|v| v.as_u64())
+                                            .map(|ms| ms.clamp(1_000, JS_MAX_FETCH_TIMEOUT_MS))
+                                            .unwrap_or(JS_DEFAULT_FETCH_TIMEOUT_MS);
+                                        let timeout = Duration::from_millis(timeout_ms);
                                         let mut req = http.request(method, &url);
                                         if let Some(headers) =
                                             init.get("headers").and_then(|v| v.as_object())
@@ -646,27 +885,266 @@ fn spawn_quickjs_worker(
                                                 }
                                             }
                                         }
-                                        if let Some(body) = init.get("body").and_then(|v| v.as_str()) {
+                                        if let Some(body) = init.get("body").and_then(|v| v.as_str())
+                                        {
                                             req = req.body(body.to_string());
                                         }
-                                        let resp = req.send().await.map_err(|e| {
-                                            rquickjs::Error::new_from_js_message(
-                                                "fetch",
-                                                "response",
-                                                e.to_string(),
-                                            )
-                                        })?;
+                                        let resp = tokio::time::timeout(timeout, req.send())
+                                            .await
+                                            .map_err(|_| {
+                                                rquickjs::Error::new_from_js_message(
+                                                    "fetch",
+                                                    "timeout",
+                                                    format!("HTTP request timed out after {timeout_ms}ms"),
+                                                )
+                                            })?
+                                            .map_err(|e| {
+                                                rquickjs::Error::new_from_js_message(
+                                                    "fetch",
+                                                    "response",
+                                                    e.to_string(),
+                                                )
+                                            })?;
                                         let status = resp.status().as_u16();
                                         let ok = resp.status().is_success();
-                                        let text = resp.text().await.unwrap_or_default();
+                                        let mut headers_list: Vec<[String; 2]> = Vec::new();
+                                        for (k, v) in resp.headers() {
+                                            if let Ok(val) = v.to_str() {
+                                                headers_list.push([
+                                                    k.as_str().to_ascii_lowercase(),
+                                                    val.to_string(),
+                                                ]);
+                                            }
+                                        }
+                                        let stream_id = streams
+                                            .insert(resp, timeout)
+                                            .await
+                                            .map_err(|e| {
+                                                rquickjs::Error::new_from_js_message(
+                                                    "fetch",
+                                                    "stream",
+                                                    e.to_string(),
+                                                )
+                                            })?;
                                         Ok::<String, rquickjs::Error>(
                                             json!({
+                                                "streamId": stream_id,
                                                 "ok": ok,
                                                 "status": status,
-                                                "text": text,
+                                                "headers": headers_list,
                                             })
                                             .to_string(),
                                         )
+                                    }
+                                }),
+                            )?,
+                        )?;
+
+                        let streams_read_all = Arc::clone(&host_ctx.streams);
+                        globals.set(
+                            "__host_fetch_read_all",
+                            Function::new(
+                                ctx.clone(),
+                                Async(move |stream_id: f64| {
+                                    let streams = Arc::clone(&streams_read_all);
+                                    async move {
+                                        let id = stream_id as u64;
+                                        let Some(entry) = streams.get(id).await else {
+                                            return Ok::<String, rquickjs::Error>(String::new());
+                                        };
+                                        let mut guard = entry.lock().await;
+                                        let Some(mut resp) = guard.response.take() else {
+                                            streams.remove(id).await;
+                                            return Ok::<String, rquickjs::Error>(String::new());
+                                        };
+                                        let timeout = guard.chunk_timeout;
+                                        let mut out = String::new();
+                                        loop {
+                                            let next =
+                                                tokio::time::timeout(timeout, resp.chunk()).await;
+                                            match next {
+                                                Ok(Ok(Some(bytes))) => {
+                                                    guard.last_active = Instant::now();
+                                                    guard.bytes_read =
+                                                        guard.bytes_read.saturating_add(bytes.len());
+                                                    if guard.bytes_read > MAX_HTTP_RESPONSE_BYTES {
+                                                        streams.remove(id).await;
+                                                        return Err(
+                                                            rquickjs::Error::new_from_js_message(
+                                                                "fetch",
+                                                                "limit",
+                                                                "HTTP response exceeded 8MB limit",
+                                                            ),
+                                                        );
+                                                    }
+                                                    out.push_str(&decode_utf8_streaming(
+                                                        &mut guard.utf8_tail,
+                                                        &bytes,
+                                                        false,
+                                                    ));
+                                                }
+                                                Ok(Ok(None)) => {
+                                                    out.push_str(&decode_utf8_streaming(
+                                                        &mut guard.utf8_tail,
+                                                        &[],
+                                                        true,
+                                                    ));
+                                                    break;
+                                                }
+                                                Ok(Err(err)) => {
+                                                    streams.remove(id).await;
+                                                    return Err(
+                                                        rquickjs::Error::new_from_js_message(
+                                                            "fetch",
+                                                            "body",
+                                                            err.to_string(),
+                                                        ),
+                                                    );
+                                                }
+                                                Err(_) => {
+                                                    streams.remove(id).await;
+                                                    return Err(
+                                                        rquickjs::Error::new_from_js_message(
+                                                            "fetch",
+                                                            "timeout",
+                                                            "HTTP response body timed out",
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        drop(guard);
+                                        streams.remove(id).await;
+                                        Ok::<String, rquickjs::Error>(out)
+                                    }
+                                }),
+                            )?,
+                        )?;
+
+                        let streams_chunk = Arc::clone(&host_ctx.streams);
+                        globals.set(
+                            "__host_fetch_read_chunk",
+                            Function::new(
+                                ctx.clone(),
+                                Async(move |stream_id: f64| {
+                                    let streams = Arc::clone(&streams_chunk);
+                                    async move {
+                                        let id = stream_id as u64;
+                                        let Some(entry) = streams.get(id).await else {
+                                            return Ok::<String, rquickjs::Error>(
+                                                json!({ "done": true, "value": "" }).to_string(),
+                                            );
+                                        };
+                                        let mut guard = entry.lock().await;
+                                        let timeout = guard.chunk_timeout;
+                                        loop {
+                                            let Some(resp) = guard.response.as_mut() else {
+                                                let tail = decode_utf8_streaming(
+                                                    &mut guard.utf8_tail,
+                                                    &[],
+                                                    true,
+                                                );
+                                                drop(guard);
+                                                streams.remove(id).await;
+                                                return Ok::<String, rquickjs::Error>(
+                                                    json!({ "done": tail.is_empty(), "value": tail })
+                                                        .to_string(),
+                                                );
+                                            };
+                                            let next =
+                                                tokio::time::timeout(timeout, resp.chunk()).await;
+                                            match next {
+                                                Ok(Ok(Some(bytes))) => {
+                                                    guard.last_active = Instant::now();
+                                                    guard.bytes_read =
+                                                        guard.bytes_read.saturating_add(bytes.len());
+                                                    if guard.bytes_read > MAX_HTTP_RESPONSE_BYTES {
+                                                        guard.response = None;
+                                                        drop(guard);
+                                                        streams.remove(id).await;
+                                                        return Err(
+                                                            rquickjs::Error::new_from_js_message(
+                                                                "fetch",
+                                                                "limit",
+                                                                "HTTP stream exceeded 8MB limit",
+                                                            ),
+                                                        );
+                                                    }
+                                                    let decoded = decode_utf8_streaming(
+                                                        &mut guard.utf8_tail,
+                                                        &bytes,
+                                                        false,
+                                                    );
+                                                    if decoded.is_empty() {
+                                                        // All bytes belonged to an incomplete UTF-8 sequence; read next chunk.
+                                                        continue;
+                                                    }
+                                                    return Ok::<String, rquickjs::Error>(
+                                                        json!({ "done": false, "value": decoded })
+                                                            .to_string(),
+                                                    );
+                                                }
+                                                Ok(Ok(None)) => {
+                                                    guard.response = None;
+                                                    let tail = decode_utf8_streaming(
+                                                        &mut guard.utf8_tail,
+                                                        &[],
+                                                        true,
+                                                    );
+                                                    drop(guard);
+                                                    streams.remove(id).await;
+                                                    if !tail.is_empty() {
+                                                        return Ok::<String, rquickjs::Error>(
+                                                            json!({ "done": false, "value": tail })
+                                                                .to_string(),
+                                                        );
+                                                    }
+                                                    return Ok::<String, rquickjs::Error>(
+                                                        json!({ "done": true, "value": "" })
+                                                            .to_string(),
+                                                    );
+                                                }
+                                                Ok(Err(err)) => {
+                                                    guard.response = None;
+                                                    drop(guard);
+                                                    streams.remove(id).await;
+                                                    return Err(
+                                                        rquickjs::Error::new_from_js_message(
+                                                            "fetch",
+                                                            "stream",
+                                                            err.to_string(),
+                                                        ),
+                                                    );
+                                                }
+                                                Err(_) => {
+                                                    guard.response = None;
+                                                    drop(guard);
+                                                    streams.remove(id).await;
+                                                    return Err(
+                                                        rquickjs::Error::new_from_js_message(
+                                                            "fetch",
+                                                            "timeout",
+                                                            "HTTP stream chunk timed out",
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }),
+                            )?,
+                        )?;
+
+                        let streams_cancel = Arc::clone(&host_ctx.streams);
+                        globals.set(
+                            "__host_fetch_cancel",
+                            Function::new(
+                                ctx.clone(),
+                                Async(move |stream_id: f64| {
+                                    let streams = Arc::clone(&streams_cancel);
+                                    async move {
+                                        streams.remove(stream_id as u64).await;
+                                        Ok::<(), rquickjs::Error>(())
                                     }
                                 }),
                             )?,
@@ -708,52 +1186,67 @@ fn spawn_quickjs_worker(
                 }
                 let _ = ready_tx.send(Ok(()));
 
-                let js_ctx = Arc::new(js_ctx);
+                // Single background driver advances ALL pending JS microtasks & Rust Async futures
+                // using one consistent task waker, never holding AsyncContext lock during I/O waits.
+                let drive_waker: Arc<std::sync::Mutex<Option<std::task::Waker>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+                let drive_pending_wake = Arc::new(AtomicBool::new(false));
+                let drive_handle = tokio::task::spawn_local(GuardedDrive {
+                    inner: Box::pin(js_rt.drive()),
+                    deadline_ms: Arc::clone(&deadline_ms),
+                    waker: Arc::clone(&drive_waker),
+                    pending_wake: Arc::clone(&drive_pending_wake),
+                });
+                tokio::task::yield_now().await;
+
                 while let Some(req) = req_rx.recv().await {
-                    let ctx_c = Arc::clone(&js_ctx);
-                    let dl = Arc::clone(&deadline_ms);
-                    tokio::task::spawn_local(async move {
-                        dl.store(
-                            now_millis().saturating_add(JS_CALL_TIMEOUT.as_millis() as u64),
-                            Ordering::Relaxed,
-                        );
-                        let res = execute_dispatch(&ctx_c, &req.method, &req.params_json).await;
-                        dl.store(0, Ordering::Relaxed);
-                        let _ = req.reply_tx.send(res);
-                    });
+                    let call_id = req.call_id;
+                    if let Ok(mut map) = pending_calls.lock() {
+                        map.insert(call_id, req.reply_tx);
+                    }
+                    let method_owned = req.method;
+                    let params_owned = req.params_json;
+
+                    deadline_ms.store(
+                        now_millis().saturating_add(JS_CPU_SLICE_TIMEOUT.as_millis() as u64),
+                        Ordering::Relaxed,
+                    );
+                    let start_res: Result<()> = js_ctx
+                        .with(|ctx| {
+                            let starter: Function = ctx
+                                .globals()
+                                .get("__tietie_start")
+                                .catch(&ctx)
+                                .map_err(|e| anyhow!("missing __tietie_start: {e}"))?;
+                            starter
+                                .call::<_, ()>((call_id as f64, method_owned, params_owned))
+                                .catch(&ctx)
+                                .map_err(|e| anyhow!("JS dispatch start failed: {e}"))?;
+                            Ok(())
+                        })
+                        .await;
+                    deadline_ms.store(0, Ordering::Relaxed);
+
+                    if let Err(err) = start_res {
+                        let tx = pending_calls.lock().ok().and_then(|mut m| m.remove(&call_id));
+                        if let Some(tx) = tx {
+                            let _ = tx.send(Err(err));
+                        }
+                        continue;
+                    }
+
+                    // Wake the single background driver so it runs the queued microtasks
+                    // and polls any spawned host futures under its own persistent waker.
+                    drive_pending_wake.store(true, Ordering::SeqCst);
+                    if let Some(w) = drive_waker.lock().ok().and_then(|g| g.clone()) {
+                        w.wake();
+                    }
                 }
+                drive_handle.abort();
             });
         })
         .expect("spawn quickjs worker thread");
     ready_rx
-}
-
-async fn execute_dispatch(
-    js_ctx: &AsyncContext,
-    method: &str,
-    params_json: &str,
-) -> Result<Value> {
-    let method_owned = method.to_string();
-    let params_owned = params_json.to_string();
-    let out_json: String = rquickjs::async_with!(js_ctx => |ctx| {
-        let dispatch: Function = ctx
-            .globals()
-            .get("__tietie_dispatch")
-            .catch(&ctx)
-            .map_err(|e| anyhow!("missing __tietie_dispatch: {e}"))?;
-        let promise: Promise = dispatch
-            .call((method_owned, params_owned))
-            .catch(&ctx)
-            .map_err(|e| anyhow!("JS dispatch call failed: {e}"))?;
-        let result_str: String = promise
-            .into_future::<String>()
-            .await
-            .catch(&ctx)
-            .map_err(|e| anyhow!("JS command threw error: {e}"))?;
-        Ok::<String, anyhow::Error>(result_str)
-    })
-    .await?;
-    serde_json::from_str(&out_json).context("invalid JSON returned by JS runner")
 }
 
 impl JsCommandRuntime {
@@ -786,12 +1279,12 @@ impl JsCommandRuntime {
                 "twitter": config.twitter.as_ref().map(|c| c.username.as_str()).unwrap_or(""),
             },
             "telegramEmoji": TELEGRAM_EMOJI,
+            "extra": &config.extra,
         })
         .to_string();
 
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
             .build()
             .expect("js host reqwest client");
         let host_ctx = Arc::new(HostContext {
@@ -799,10 +1292,19 @@ impl JsCommandRuntime {
             clients,
             telegram,
             http,
+            streams: Arc::new(HttpStreamRegistry::default()),
         });
 
+        let pending_calls: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
         let (req_tx, req_rx) = mpsc::unbounded_channel();
-        let ready_rx = spawn_quickjs_worker(abs_dir.clone(), host_config_json, host_ctx, req_rx);
+        let ready_rx = spawn_quickjs_worker(
+            abs_dir.clone(),
+            host_config_json,
+            host_ctx,
+            Arc::clone(&pending_calls),
+            req_rx,
+        );
         ready_rx
             .await
             .map_err(|_| anyhow!("QuickJS worker exited during initialization"))??;
@@ -810,6 +1312,8 @@ impl JsCommandRuntime {
         let mut rt = Self {
             commands_dir: abs_dir,
             req_tx,
+            next_call_id: AtomicU64::new(1),
+            pending_calls,
             specs: Vec::new(),
             slash_names: HashSet::new(),
             has_all_messages: false,
@@ -817,7 +1321,9 @@ impl JsCommandRuntime {
             has_unknown_slash: false,
         };
 
-        let load_res = rt.call_runner("load", json!({})).await?;
+        let load_res = rt
+            .call_runner("load", json!({}), JS_HOOK_CALL_TIMEOUT)
+            .await?;
         let metas: Vec<JsCommandMeta> = load_res
             .get("commands")
             .cloned()
@@ -866,19 +1372,31 @@ impl JsCommandRuntime {
         self.slash_names.contains(cmd)
     }
 
-    async fn call_runner(&self, method: &str, params: Value) -> Result<Value> {
+    async fn call_runner(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let call_id = self.next_call_id.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = oneshot::channel();
         self.req_tx
             .send(WorkerRequest {
+                call_id,
                 method: method.to_string(),
                 params_json: params.to_string(),
                 reply_tx,
             })
             .map_err(|_| anyhow!("QuickJS worker channel closed"))?;
-        match tokio::time::timeout(JS_CALL_TIMEOUT, reply_rx).await {
+        match tokio::time::timeout(timeout, reply_rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(anyhow!("QuickJS worker dropped response channel")),
-            Err(_) => Err(anyhow!("QuickJS execution timed out on {method}")),
+            Err(_) => {
+                if let Ok(mut map) = self.pending_calls.lock() {
+                    map.remove(&call_id);
+                }
+                Err(anyhow!("QuickJS execution timed out on {method}"))
+            }
         }
     }
 
@@ -894,7 +1412,11 @@ impl JsCommandRuntime {
             return CommandOutcome::NotFound;
         };
         match self
-            .call_runner("slash", json!({ "cmd": cmd, "message": msg_val }))
+            .call_runner(
+                "slash",
+                json!({ "cmd": cmd, "message": msg_val }),
+                JS_SLASH_CALL_TIMEOUT,
+            )
             .await
         {
             Ok(res) => {
@@ -925,7 +1447,11 @@ impl JsCommandRuntime {
             return;
         };
         if let Err(err) = self
-            .call_runner("all_messages", json!({ "message": msg_val }))
+            .call_runner(
+                "all_messages",
+                json!({ "message": msg_val }),
+                JS_HOOK_CALL_TIMEOUT,
+            )
             .await
         {
             tracing::warn!("[JsCommands] all_messages hook failed: {err:#}");
@@ -940,7 +1466,11 @@ impl JsCommandRuntime {
             return;
         };
         if let Err(err) = self
-            .call_runner("message", json!({ "message": msg_val }))
+            .call_runner(
+                "message",
+                json!({ "message": msg_val }),
+                JS_HOOK_CALL_TIMEOUT,
+            )
             .await
         {
             tracing::warn!("[JsCommands] message hook failed: {err:#}");
@@ -955,7 +1485,11 @@ impl JsCommandRuntime {
             return false;
         };
         match self
-            .call_runner("unknown_slash", json!({ "cmd": cmd, "message": msg_val }))
+            .call_runner(
+                "unknown_slash",
+                json!({ "cmd": cmd, "message": msg_val }),
+                JS_SLASH_CALL_TIMEOUT,
+            )
             .await
         {
             Ok(res) => res.get("handled").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -978,6 +1512,56 @@ async fn handle_host_rpc(ctx: &HostContext, method: &str, params: Value) -> Resu
                 .context("invalid MessageToSend payload from JS command")?;
             let sent = ctx.clients.send_bot_message(dto.into()).await?;
             Ok(serde_json::to_value(sent)?)
+        }
+        "edit_bot_message" => {
+            let targets_val = params
+                .get("targets")
+                .cloned()
+                .ok_or_else(|| anyhow!("missing targets parameter"))?;
+            let targets: Vec<GenericMessage> = serde_json::from_value(targets_val)
+                .context("invalid targets payload from JS command")?;
+            let text = params
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let entities: Option<Vec<GenericMessageEntity>> = params
+                .get("entities")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .context("invalid entities payload from JS command")?;
+            let platform_message_extra = params
+                .get("platformMessageExtra")
+                .filter(|v| !v.is_null())
+                .cloned();
+            let is_service_message = params
+                .get("isServiceMessage")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            ctx.clients
+                .edit_bot_messages(
+                    &targets,
+                    &text,
+                    entities,
+                    platform_message_extra,
+                    is_service_message,
+                )
+                .await;
+            Ok(json!({ "ok": true }))
+        }
+        "edit_message" => {
+            let msg_val = params
+                .get("message")
+                .cloned()
+                .ok_or_else(|| anyhow!("missing message parameter"))?;
+            let dto: JsMessageToEditDto = serde_json::from_value(msg_val)
+                .context("invalid MessageToEdit payload from JS command")?;
+            if let Some(client) = ctx.clients.get_client(&dto.client_name).await {
+                client.edit_message(dto.into()).await?;
+            }
+            Ok(json!({ "ok": true }))
         }
         "delete_message" => {
             let client_name = params
