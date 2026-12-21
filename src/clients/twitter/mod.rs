@@ -2370,6 +2370,27 @@ impl GenericClient for TwitterGroupClient {
                 }
                 return Ok(());
             }
+            // Apply the ledger change before sending, as the TypeScript
+            // client did: a concurrent reaction from the same user must see
+            // this change, otherwise an add/remove pair arriving together
+            // both read the old ledger and the removal is taken for a no-op.
+            // The change is undone if X rejects the send.
+            if is_removal {
+                let mut emptied = false;
+                if let Some(set) = guard.outgoing_reactions.get_mut(&users_key) {
+                    set.remove(&user);
+                    emptied = set.is_empty();
+                }
+                if emptied {
+                    guard.outgoing_reactions.remove(&users_key);
+                }
+            } else {
+                guard
+                    .outgoing_reactions
+                    .entry(users_key.clone())
+                    .or_default()
+                    .insert(user.clone());
+            }
             (seq, users_key, key_pair, !is_removal && !is_group)
         };
 
@@ -2379,7 +2400,7 @@ impl GenericClient for TwitterGroupClient {
             is_removal,
         });
         let react_msg_id = Uuid::new_v4().to_string();
-        match key_pair {
+        let sent = match key_pair {
             Some((key_ver, c_key)) => {
                 self.send_encrypted_contents(SendEncryptedParams {
                     chat_id: &api_chat_id,
@@ -2391,32 +2412,31 @@ impl GenericClient for TwitterGroupClient {
                     should_notify,
                     extra_variables: None,
                 })
-                .await?;
+                .await
             }
             None => {
                 self.send_unencrypted_contents(&api_chat_id, &react_msg_id, &plaintext, should_notify, None)
-                    .await?;
+                    .await
             }
-        }
-
-        // Commit the ledger only now: on a failed send it still describes X,
-        // so a later reaction from the same user is retried instead of being
-        // taken for a no-op.
-        let mut guard = self.inner.lock().await;
-        if is_removal {
-            if let Some(set) = guard.outgoing_reactions.get_mut(&users_key) {
+        };
+        if sent.is_err() {
+            // Undo the ledger change so a later reaction from the same user
+            // is sent again instead of being taken for already applied.
+            let mut guard = self.inner.lock().await;
+            if is_removal {
+                guard
+                    .outgoing_reactions
+                    .entry(users_key)
+                    .or_default()
+                    .insert(user);
+            } else if let Some(set) = guard.outgoing_reactions.get_mut(&users_key) {
                 set.remove(&user);
                 if set.is_empty() {
                     guard.outgoing_reactions.remove(&users_key);
                 }
             }
-        } else {
-            guard
-                .outgoing_reactions
-                .entry(users_key)
-                .or_default()
-                .insert(user);
         }
+        sent?;
         Ok(())
     }
 

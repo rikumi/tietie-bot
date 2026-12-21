@@ -6903,6 +6903,30 @@ mod xchat_outgoing_errors {
     }
 
     #[tokio::test]
+    async fn concurrent_add_and_remove_both_reach_x() -> Result<()> {
+        // The ledger is updated before the send so that a removal arriving
+        // while the add is still in flight is not taken for a no-op.
+        let (client, srv, _dir, sends) = start_client(vec![StatusCode::OK]).await?;
+        let mid = seed_message(&client).await?;
+        let base = *sends.lock().await;
+
+        let add = client.apply_reaction(reaction("42", &mid, false));
+        let remove = client.apply_reaction(reaction("42", &mid, true));
+        let (a, r) = tokio::join!(add, remove);
+        a?;
+        r?;
+        assert_eq!(
+            *sends.lock().await,
+            base + 2,
+            "an add and a remove from the same user both reach X"
+        );
+
+        client.stop().await?;
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn edit_rejected_by_x_is_reported() -> Result<()> {
         let (client, srv, _dir, _sends) =
             start_client(vec![StatusCode::OK, StatusCode::INTERNAL_SERVER_ERROR]).await?;
