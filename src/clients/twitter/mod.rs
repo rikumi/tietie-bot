@@ -2336,7 +2336,7 @@ impl GenericClient for TwitterGroupClient {
             if key_pair.is_none() && !can_unencrypted {
                 return Ok(());
             }
-            let users_key = format!("{seq}|{}", reaction.reaction);
+            let users_key = reaction_key(&seq, &reaction.reaction);
             let held = guard
                 .outgoing_reactions
                 .get(&users_key)
@@ -2547,6 +2547,17 @@ fn mark_event_processed(guard: &mut InnerState, ev: &DecodedXChatEvent) {
     }
 }
 
+/// Key of one reaction in `outgoing_reactions`. The format is shared with
+/// `reaction_key_prefix`, which finds every entry of a message.
+fn reaction_key(seq: &str, emoji: &str) -> String {
+    format!("{seq}|{emoji}")
+}
+
+/// Prefix shared by every `reaction_key` of one message.
+fn reaction_key_prefix(seq: &str) -> String {
+    format!("{seq}|")
+}
+
 /// Record that `user` holds (or no longer holds) the reaction identified by
 /// `users_key`; an empty holder set is dropped so the map stays bounded.
 fn set_reaction_held(guard: &mut InnerState, users_key: &str, user: &str, held: bool) {
@@ -2584,9 +2595,9 @@ fn track_message(guard: &mut InnerState, message_id: &str) {
         guard.edit_ctx_by_msg.remove(&old);
         if let Some(seq) = guard.seq_by_msg.remove(&old) {
             guard.msg_by_seq.remove(&seq);
-            // Reaction ledger keys are `{sequence id}|{emoji}`; drop the ones
-            // for this message so the map stays bounded with the rest.
-            let prefix = format!("{seq}|");
+            // Drop the reaction entries for this message so the map stays
+            // bounded with the rest.
+            let prefix = reaction_key_prefix(&seq);
             guard
                 .outgoing_reactions
                 .retain(|key, _| !key.starts_with(&prefix));
