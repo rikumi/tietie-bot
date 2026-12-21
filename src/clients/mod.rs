@@ -592,6 +592,13 @@ pub trait GenericClient: Send + Sync {
     }
 }
 
+/// Same shape as the TypeScript client's `/^\/\w+\b/`: a slash followed by an
+/// ASCII word character, so `/中文` is not taken for a bot command.
+pub fn is_bridged_command(text: &str) -> bool {
+    text.strip_prefix('/')
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+}
+
 struct BridgedMessageGroup {
     messages: HashMap<(String, String), (String, Option<String>)>,
     reactions: Vec<GenericMessageReaction>,
@@ -758,7 +765,7 @@ impl ClientSet {
                 ..Default::default()
             };
 
-            let was_command = from_message.text.starts_with('/');
+            let was_command = is_bridged_command(&from_message.text);
             match to_client.send_message(to_send).await {
                 Ok(to_msg) => {
                     let group = match group_arc.as_ref() {

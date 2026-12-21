@@ -142,3 +142,18 @@ async fn discord_bot_edit_merges_the_platform_extra_fields() -> Result<()> {
     srv.abort();
     Ok(())
 }
+
+#[test]
+fn bridged_command_detection_matches_the_typescript_shape() {
+    use tietie_bot::clients::is_bridged_command;
+    assert!(is_bridged_command("/echo hi"));
+    assert!(is_bridged_command("/s"));
+    assert!(is_bridged_command("/_hidden"));
+    assert!(is_bridged_command("/tietie 1"));
+    // A slash followed by a non-ASCII character is a plain message, not a
+    // bot command (the TypeScript client's \w is ASCII only).
+    assert!(!is_bridged_command("/中文"));
+    assert!(!is_bridged_command("hello"));
+    assert!(!is_bridged_command("/"));
+    assert!(!is_bridged_command(" /echo"));
+}
