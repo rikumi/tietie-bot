@@ -627,14 +627,14 @@ impl TwitterGroupClient {
         if self.dispatch_decoded_event(conv_id, ev.clone(), emit_events, tx).await
             == EventOutcome::Retry
         {
-            self.remember_pending_event(conv_id, ev, 0).await;
+            self.remember_pending_event(conv_id, ev).await;
         }
     }
 
     /// Keep an event that could not be opened for a later pass. An event that
     /// does not fit is counted, not settled: a page that carries it again can
     /// still queue it once the queue drains.
-    async fn remember_pending_event(&self, conv_id: &str, ev: DecodedXChatEvent, attempts: u32) {
+    async fn remember_pending_event(&self, conv_id: &str, ev: DecodedXChatEvent) {
         let key = event_key(&ev);
         let mut guard = self.inner.lock().await;
         if guard
@@ -651,7 +651,7 @@ impl TwitterGroupClient {
         guard.pending_events.push_back(PendingEvent {
             conv_id: conv_id.to_string(),
             event: ev,
-            attempts,
+            attempts: 0,
         });
     }
 
