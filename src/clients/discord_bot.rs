@@ -320,6 +320,7 @@ impl DiscordBotClient {
                 .and_then(|r| r.get("id"))
                 .and_then(|v| v.as_str())
                 .map(ToOwned::to_owned),
+            message_replied: referenced.map(|r| Box::new(self.transform_message(r))),
             user_id_replied: referenced
                 .and_then(|r| r.pointer("/author/id"))
                 .and_then(|v| v.as_str())
