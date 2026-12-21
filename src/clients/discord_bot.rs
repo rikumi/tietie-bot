@@ -266,7 +266,7 @@ impl DiscordBotClient {
         )
     }
 
-    fn transform_message(&self, msg: &Value) -> GenericMessage {
+    pub fn transform_message(&self, msg: &Value) -> GenericMessage {
         let attachments = msg
             .get("attachments")
             .and_then(|v| v.as_array())
@@ -332,6 +332,62 @@ impl DiscordBotClient {
                     .unwrap_or(false),
             ),
             platform_message: Some(msg.clone()),
+            ..Default::default()
+        }
+    }
+
+    /// A slash command invocation, as the text a user would have typed.
+    fn transform_interaction(&self, d: &Value) -> GenericMessage {
+        let user = d.get("member").and_then(|m| m.get("user")).or_else(|| d.get("user"));
+        let user_id = user
+            .and_then(|u| u.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let name = user
+            .and_then(|u| u.get("global_name").or_else(|| u.get("username")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut text = format!(
+            "/{}",
+            d.pointer("/data/name").and_then(|v| v.as_str()).unwrap_or("")
+        );
+        if let Some(options) = d.pointer("/data/options").and_then(|v| v.as_array()) {
+            for opt in options {
+                if let Some(value) = opt.get("value") {
+                    let rendered = match value {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    text.push(' ');
+                    text.push_str(&rendered);
+                }
+            }
+        }
+        GenericMessage {
+            client_name: "discord-bot".to_string(),
+            text,
+            user_id: user_id.clone(),
+            user_handle: Some(name.clone()),
+            user_display_name: Some(name),
+            user_link: if user_id.is_empty() {
+                None
+            } else {
+                Some(format!("https://discord.com/channels/@me/{user_id}"))
+            },
+            chat_id: d
+                .get("channel_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            message_id: d.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            is_service_message: Some(
+                user.and_then(|u| u.get("bot"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            ),
+            platform_message: Some(d.clone()),
             ..Default::default()
         }
     }
@@ -514,6 +570,14 @@ impl GenericClient for DiscordBotClient {
                                             }
                                             let _ = tx.send(ClientEvent::EditMessage(runner.transform_message(d)));
                                         }
+                                        "INTERACTION_CREATE" => {
+                                            if d.get("type").and_then(|v| v.as_i64()) != Some(2) {
+                                                continue;
+                                            }
+                                            let _ = tx.send(ClientEvent::Message(
+                                                runner.transform_interaction(d),
+                                            ));
+                                        }
                                         "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" => {
                                             let user_id = d.get("user_id").and_then(|v| v.as_str()).unwrap_or("");
                                             if runner.self_user_id.lock().await.as_deref() == Some(user_id) {
@@ -614,6 +678,7 @@ impl GenericClient for DiscordBotClient {
                     body["avatar_url"] = json!(avatar);
                 }
             }
+            merge_platform_extra(&mut body, &message.platform_message_extra);
             self.rest_json(
                 reqwest::Method::POST,
                 &format!("webhooks/{}/{}?wait=true", wh.id, wh.token),
@@ -628,6 +693,7 @@ impl GenericClient for DiscordBotClient {
                     "fail_if_not_exists": false
                 });
             }
+            merge_platform_extra(&mut body, &message.platform_message_extra);
             self.rest_json(
                 reqwest::Method::POST,
                 &format!("channels/{}/messages", message.chat_id),
@@ -687,6 +753,8 @@ impl GenericClient for DiscordBotClient {
         }
         if is_webhook_msg {
             if let Some(wh) = self.webhooks.lock().await.get(&message.chat_id).cloned() {
+                let mut body = json!({ "content": content });
+                merge_platform_extra(&mut body, &message.platform_message_extra);
                 let _ = self
                     .rest_json(
                         reqwest::Method::PATCH,
@@ -694,16 +762,18 @@ impl GenericClient for DiscordBotClient {
                             "webhooks/{}/{}/messages/{}",
                             wh.id, wh.token, message.message_id
                         ),
-                        Some(&json!({ "content": content })),
+                        Some(&body),
                     )
                     .await;
                 return Ok(());
             }
         }
+        let mut body = json!({ "content": content });
+        merge_platform_extra(&mut body, &message.platform_message_extra);
         self.rest_json(
             reqwest::Method::PATCH,
             &format!("channels/{}/messages/{}", message.chat_id, message.message_id),
-            Some(&json!({ "content": content })),
+            Some(&body),
         )
         .await?;
         Ok(())
@@ -887,4 +957,16 @@ fn percent_encode_emoji(s: &str) -> String {
         out.push_str(&format!("%{b:02X}"));
     }
     out
+}
+
+/// Merge caller-supplied platform fields (embeds, stickers, ...) into a Discord
+/// request body, so they survive the fields built above.
+fn merge_platform_extra(body: &mut Value, extra: &Option<Value>) {
+    if let Some(Value::Object(extra)) = extra {
+        if let Some(obj) = body.as_object_mut() {
+            for (k, v) in extra {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
 }
