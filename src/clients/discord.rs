@@ -13,9 +13,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::{
-    apply_outgoing_prefixes, ChatMembershipAction, ClientEvent, GenericChatMember,
-    GenericChatMemberEvent, GenericClient, GenericMedia, GenericMessage, MediaType, MessageToEdit,
-    MessageToSend,
+    apply_outgoing_prefixes, merge_platform_extra, ChatMembershipAction, ClientEvent,
+    GenericChatMember, GenericChatMemberEvent, GenericClient, GenericMedia, GenericMessage,
+    MediaType, MessageToEdit, MessageToSend,
 };
 
 const DISCORD_API_V9: &str = "https://discord.com/api/v9";
@@ -167,6 +167,9 @@ pub struct DiscordUserBotClient {
     super_properties_b64: Arc<Mutex<String>>,
     guilds: Arc<Mutex<HashMap<String, Value>>>,
     spam_state: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
+    /// Gateway session id; Discord routes an interaction back to the gateway
+    /// connection that created it, so the interaction POST sends this when set.
+    session_id: Arc<Mutex<Option<String>>>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
@@ -192,6 +195,7 @@ impl DiscordUserBotClient {
             super_properties_b64: Arc::new(Mutex::new(b64)),
             guilds: Arc::new(Mutex::new(HashMap::new())),
             spam_state: Arc::new(Mutex::new(HashMap::new())),
+            session_id: Arc::new(Mutex::new(None)),
             stop_tx: Mutex::new(None),
         })
     }
@@ -206,6 +210,7 @@ impl DiscordUserBotClient {
             super_properties_b64: Arc::clone(&self.super_properties_b64),
             guilds: Arc::clone(&self.guilds),
             spam_state: Arc::clone(&self.spam_state),
+            session_id: Arc::clone(&self.session_id),
             stop_tx: Mutex::new(None),
         })
     }
@@ -249,7 +254,7 @@ impl DiscordUserBotClient {
         .into())
     }
 
-    fn transform_message(&self, msg: &Value) -> GenericMessage {
+    pub fn transform_message(&self, msg: &Value) -> GenericMessage {
         let attachments = msg
             .get("attachments")
             .and_then(|v| v.as_array())
@@ -297,6 +302,7 @@ impl DiscordUserBotClient {
                 .and_then(|r| r.get("id"))
                 .and_then(|v| v.as_str())
                 .map(ToOwned::to_owned),
+            message_replied: referenced.map(|r| Box::new(self.transform_message(r))),
             user_id_replied: referenced
                 .and_then(|r| r.pointer("/author/id"))
                 .and_then(|v| v.as_str())
@@ -446,6 +452,7 @@ impl GenericClient for DiscordUserBotClient {
                                         9 => {
                                             if payload.get("d").and_then(|v| v.as_bool()) != Some(true) {
                                                 session_id = None;
+                                                *runner.session_id.lock().await = None;
                                                 resume_url = None;
                                                 seq = None;
                                             }
@@ -461,6 +468,7 @@ impl GenericClient for DiscordUserBotClient {
                                                         *runner.self_user_id.lock().await = uid.to_string();
                                                     }
                                                     session_id = d.get("session_id").and_then(|v| v.as_str()).map(ToOwned::to_owned);
+                                                    *runner.session_id.lock().await = session_id.clone();
                                                     resume_url = d.get("resume_gateway_url").and_then(|v| v.as_str()).map(ToOwned::to_owned);
                                                     let self_uid = runner.self_user_id.lock().await.clone();
                                                     let self_opt = if self_uid.is_empty() { None } else { Some(self_uid.as_str()) };
@@ -678,6 +686,7 @@ impl GenericClient for DiscordUserBotClient {
                 "fail_if_not_exists": false
             });
         }
+        merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
         let sent = self
             .rest_json(
                 reqwest::Method::POST,
@@ -715,10 +724,12 @@ impl GenericClient for DiscordUserBotClient {
         if content.is_empty() {
             return Ok(());
         }
+        let mut body = json!({ "content": content });
+        merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
         self.rest_json(
             reqwest::Method::PATCH,
             &format!("channels/{}/messages/{}", message.chat_id, message.message_id),
-            Some(&json!({ "content": content })),
+            Some(&body),
         )
         .await?;
         Ok(())
@@ -874,6 +885,93 @@ impl GenericClient for DiscordUserBotClient {
             Ok(_) => false,
             Err(err) => self.is_possibly_kicked_error(&err),
         }
+    }
+
+    /// A bridged `/command` should reach the Discord bots of the channel, not
+    /// just ours: resolve the command in the guild's application command index
+    /// and invoke it the way a user would.
+    async fn call_other_bot_command(&self, text: &str, chat_id: &str) -> Result<()> {
+        if self.token.trim().is_empty() {
+            return Ok(());
+        }
+        let guild_id = {
+            let guilds = self.guilds.lock().await;
+            guilds
+                .iter()
+                .find(|(_, g)| {
+                    g.get("channels")
+                        .and_then(|c| c.as_array())
+                        .is_some_and(|cs| cs.iter().any(|c| c.get("id").and_then(|v| v.as_str()) == Some(chat_id)))
+                })
+                .map(|(id, _)| id.clone())
+        };
+        let Some(guild_id) = guild_id else {
+            return Ok(());
+        };
+        let index = self
+            .rest_json(
+                reqwest::Method::GET,
+                &format!("guilds/{guild_id}/application-command-index"),
+                None,
+            )
+            .await?;
+        let mut parts = text.trim_start_matches('/').split_whitespace();
+        let Some(command_name) = parts.next() else {
+            return Ok(());
+        };
+        let args: Vec<&str> = parts.collect();
+        let command = index
+            .pointer("/application_commands")
+            .and_then(|v| v.as_array())
+            .and_then(|cmds| {
+                cmds.iter()
+                    .find(|c| c.get("name").and_then(|v| v.as_str()) == Some(command_name))
+            })
+            .cloned();
+        let Some(command) = command else {
+            return Ok(());
+        };
+        let options = command
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|opts| {
+                opts.iter()
+                    .zip(args.iter())
+                    .map(|(opt, value)| {
+                        json!({
+                            "type": opt.get("type").and_then(|v| v.as_i64()).unwrap_or(3),
+                            "name": opt.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                            "value": value,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let body = json!({
+            "type": 2,
+            "application_id": command.get("application_id"),
+            "guild_id": guild_id,
+            "channel_id": chat_id,
+            "session_id": self
+                .session_id
+                .lock()
+                .await
+                .clone()
+                .unwrap_or_else(generate_snowflake_nonce),
+            "data": {
+                "version": command.get("version"),
+                "id": command.get("id"),
+                "name": command.get("name"),
+                "type": command.get("type").and_then(|v| v.as_i64()).unwrap_or(1),
+                "options": options,
+                "application_command": command,
+                "attachments": [],
+            },
+            "nonce": generate_snowflake_nonce(),
+        });
+        self.rest_json(reqwest::Method::POST, "interactions", Some(&body))
+            .await?;
+        Ok(())
     }
 }
 
@@ -1088,3 +1186,4 @@ pub(crate) fn emit_discord_guild_members(
         }
     }
 }
+

@@ -24,7 +24,8 @@ use tietie_bot::clients::telegram::{
 use tietie_bot::clients::twitter::crypto::{
     build_franking_data, decode_edit_contents, decode_plaintext_message_contents,
     derive_attachment_key, derive_message_key,
-    decode_reaction_contents, decode_thrift_struct, decrypt_secret_stream, decrypt_with_secretbox,
+    decode_reaction_contents, decode_thrift_struct, decode_xchat_encoded_event,
+    decrypt_secret_stream, decrypt_with_secretbox,
     encode_edit_contents, encode_message_create_event, encode_plaintext_message_contents,
     encode_reaction_contents, encrypt_secret_stream, encrypt_with_secretbox, extract_url_entities,
     import_p256_secret_key, is_private_ip, is_private_or_local_host, probe_image_size,
@@ -5511,6 +5512,129 @@ mod xchat_receive {
         Ok(())
     }
 
+    /// An edit event of its own, targeting `target_message_id`.
+    fn edit_event(sequence_id: &str, event_message_id: &str, target_message_id: &str, c_key: &[u8; 32]) -> Result<String> {
+        let plaintext = encode_edit_contents(&XChatEditContents {
+            target_sequence_id: None,
+            target_message_id: Some(target_message_id.to_string()),
+            updated_text: "edited".to_string(),
+        });
+        let msg_key = derive_message_key(c_key, SENDER_UID, event_message_id);
+        let encrypted = encrypt_with_secretbox(&plaintext, &msg_key)?;
+        let create_b64 = encode_message_create_event(&encrypted, "1", None, false);
+        let create = base64::engine::general_purpose::STANDARD.decode(&create_b64)?;
+        let mut detail = Vec::new();
+        w_struct(&mut detail, 1, &create);
+        let mut ev = Vec::new();
+        w_str(&mut ev, 1, sequence_id);
+        w_str(&mut ev, 2, event_message_id);
+        w_str(&mut ev, 3, SENDER_UID);
+        w_str(&mut ev, 4, CONV);
+        w_str(&mut ev, 6, "1763600000000");
+        w_struct(&mut ev, 7, &detail);
+        Ok(base64::engine::general_purpose::STANDARD.encode(ev))
+    }
+
+    #[tokio::test]
+    async fn per_message_state_is_bounded() -> Result<()> {
+        let c_key = [0x55u8; 32];
+        let (first_event, media) = image_message_event("1001", "msg-oldest", "1", &c_key)?;
+        let (last_event, _) = image_message_event("9002", "msg-newest", "1", &c_key)?;
+        let edit_old = edit_event("9003", "edit-old", "msg-oldest", &c_key)?;
+        let edit_new = edit_event("9004", "edit-new", "msg-newest", &c_key)?;
+        // Filler messages between the two, enough to push the oldest out of the
+        // bounded per-message state.
+        let filler: Vec<String> = (0..5000)
+            .map(|i| {
+                image_message_event(&format!("{}", 10_000 + i), &format!("filler-{i}"), "1", &c_key)
+                    .map(|(ev, _)| ev)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_c = Arc::clone(&calls);
+        let media_c = media.clone();
+        let bot_sk = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let pages = Arc::new(vec![
+            page(vec![], vec![], vec![]),
+            page(vec![first_event], vec![], vec![]),
+            page(filler, vec![], vec![]),
+            page(vec![last_event], vec![], vec![]),
+            page(vec![edit_old], vec![], vec![]),
+            page(vec![edit_new], vec![], vec![]),
+        ]);
+        let pages_c = Arc::clone(&pages);
+        let mock = axum::Router::new()
+            .route(
+                "/graphql/YAfk8zGqRyZoqxfpotxgLA/GetInitialXChatPageQuery",
+                axum::routing::get(move || {
+                    let calls = Arc::clone(&calls_c);
+                    let pages = Arc::clone(&pages_c);
+                    async move {
+                        let mut idx = calls.lock().await;
+                        let page = pages.get(*idx).cloned().unwrap_or_else(|| pages[0].clone());
+                        *idx += 1;
+                        axum::Json(page)
+                    }
+                }),
+            )
+            .route(
+                "/dl/{conv}/{hash}",
+                axum::routing::get(move || {
+                    let media = media_c.clone();
+                    async move { media }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+        let mut conv_keys = std::collections::HashMap::new();
+        conv_keys.insert(
+            CONV.to_string(),
+            TwitterConversationKey {
+                key: hex::encode(c_key),
+                version: "1".to_string(),
+            },
+        );
+        let cfg = TwitterConfig {
+            username: "tietie_x".to_string(),
+            auth_token: "auth-tok".to_string(),
+            ct0: "ct0".to_string(),
+            public_key_version: "1".to_string(),
+            identity_private_key: hex::encode(bot_sk.to_bytes()),
+            conversation_keys: conv_keys,
+            poll_interval_ms: Some(600_000),
+            ..Default::default()
+        };
+        let dir = tempdir()?;
+        let client = TwitterGroupClient::with_endpoints(
+            cfg,
+            "Bot".to_string(),
+            "https://bot.test".to_string(),
+            dir.path().to_path_buf(),
+            format!("http://127.0.0.1:{port}/graphql"),
+            format!("http://127.0.0.1:{port}/ton"),
+            format!("http://127.0.0.1:{port}/dl"),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        client.start(tx.clone()).await?;
+        for _ in 1..pages.len() {
+            client.poll_once(&tx).await?;
+        }
+        let mut edits = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let ClientEvent::EditMessage(m) = ev {
+                edits.push(m.message_id);
+            }
+        }
+        client.stop().await?;
+        srv.abort();
+        assert_eq!(edits, vec!["msg-newest".to_string()], "only the recent message keeps edit context");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn event_outside_the_bridged_scope_is_not_retried() -> Result<()> {
         let c_key_v2 = [0x66u8; 32];
@@ -6533,4 +6657,331 @@ async fn twitter_unencrypted_dm_bridging_send_receive_and_id_normalization() -> 
 
     srv.abort();
     Ok(())
+}
+
+/// The Thrift decoder reads bytes chosen by whoever authored the event, so its
+/// recursion must be bounded.
+mod xchat_thrift_depth {
+    use super::*;
+
+    /// A base64 event whose detail (field 7) is a LIST nested `depth` levels
+    /// deep: one list header (element type LIST, size 1) per level.
+    fn nested_event(depth: usize) -> String {
+        let mut body = Vec::with_capacity(depth * 5 + 8);
+        body.extend_from_slice(&[0x0Fu8, 0x00, 0x07]);
+        for _ in 0..depth {
+            body.extend_from_slice(&[0x0F]);
+            body.extend_from_slice(&1i32.to_be_bytes());
+        }
+        body.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00]);
+        base64::engine::general_purpose::STANDARD.encode(body)
+    }
+
+    #[test]
+    fn deeply_nested_event_is_rejected_instead_of_overflowing_the_stack() {
+        // Without a depth limit this aborts the test process with a stack
+        // overflow long before returning.
+        let event = nested_event(100_000);
+        assert!(
+            decode_xchat_encoded_event(&event).is_none(),
+            "an event nested past the limit must be rejected"
+        );
+    }
+
+    #[test]
+    fn nesting_within_the_limit_still_decodes() {
+        let event = nested_event(16);
+        let decoded = decode_xchat_encoded_event(&event)
+            .expect("an event nested within the limit must decode");
+        assert_eq!(decoded.conversation_id, "");
+    }
+}
+
+/// Edits and reactions must not report success when X rejected them, and a
+/// rejected reaction must stay retryable.
+mod xchat_outgoing_errors {
+    use super::*;
+
+    const CONV: &str = "g9001";
+
+    /// A mock X whose send mutation answers with the given statuses in order,
+    /// then keeps answering with the last one. A 200 returns a created event
+    /// carrying a sequence id, which is what lets a reaction find its target.
+    async fn start_client(
+        statuses: Vec<StatusCode>,
+    ) -> Result<(
+        Arc<TwitterGroupClient>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+        Arc<Mutex<u32>>,
+    )> {
+        let queue = Arc::new(Mutex::new(statuses));
+        let calls = Arc::new(Mutex::new(0u32));
+        let calls_out = Arc::clone(&calls);
+        let mock = axum::Router::new()
+            .route(
+                "/graphql/YAfk8zGqRyZoqxfpotxgLA/GetInitialXChatPageQuery",
+                axum::routing::get(|| async {
+                    axum::Json(json!({ "data": { "get_initial_chat_page": {
+                        "items": [{
+                            "conversation_detail": {
+                                "__typename": "XChatGroupConversationDetail",
+                                "conversation_id": CONV,
+                                "participants_results": [
+                                    { "rest_id": "10001", "result": { "rest_id": "10001", "core": { "screen_name": "tietie_x", "name": "Bot" } } }
+                                ]
+                            }
+                        }]
+                    } } }))
+                }),
+            )
+            .route(
+                "/graphql/TWRPP7gnKwV_R8-tE-Dd3Q/SendMessageCreateMutation",
+                axum::routing::post(move || {
+                    let queue = Arc::clone(&queue);
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        let mut n = calls.lock().await;
+                        let idx = (*n as usize).min(queue.lock().await.len() - 1);
+                        *n += 1;
+                        let status = queue.lock().await[idx];
+                        if status != StatusCode::OK {
+                            return (status, axum::Json(json!({ "errors": [{ "message": "rejected" }] })));
+                        }
+                        // One nested struct is enough: the client only reads
+                        // fields 1 (sequence id) and 2 (message id) of it.
+                        let mut ev = Vec::new();
+                        ev.extend_from_slice(&[0x0Bu8, 0x00, 0x01]);
+                        ev.extend_from_slice(&4i32.to_be_bytes());
+                        ev.extend_from_slice(b"seq");
+                        ev.extend_from_slice(&[0x0B, 0x00, 0x02]);
+                        ev.extend_from_slice(&3i32.to_be_bytes());
+                        ev.extend_from_slice(b"mid");
+                        ev.push(0);
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({ "data": { "xchat_send_create_message_event": {
+                                "encoded_message_event": base64::engine::general_purpose::STANDARD.encode(ev)
+                            } } })),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let mut conv_keys = std::collections::HashMap::new();
+        conv_keys.insert(
+            CONV.to_string(),
+            TwitterConversationKey {
+                key: hex::encode([0x55u8; 32]),
+                version: "1".to_string(),
+            },
+        );
+        let cfg = TwitterConfig {
+            username: "tietie_x".to_string(),
+            auth_token: "auth-tok".to_string(),
+            ct0: "ct0".to_string(),
+            signing_private_key: "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgW9VqvwCMPCdEljUS\nItUO/owLU/v8dag8ZbzUAHUPPpOhRANCAATUH6gXxnf76ZvGklLX0OqoQJ/lNP/B\n8ECByW+eFOu7xxpHa2kdvV/pafAGkF2yly8daYr5+mRiWevn2l7NuLls\n-----END PRIVATE KEY-----\n".to_string(),
+            public_key_version: "1".to_string(),
+            conversation_keys: conv_keys,
+            poll_interval_ms: Some(600_000),
+            ..Default::default()
+        };
+        let dir = tempdir()?;
+        let client = TwitterGroupClient::with_endpoints(
+            cfg,
+            "Bot".to_string(),
+            "https://bot.test".to_string(),
+            dir.path().to_path_buf(),
+            format!("http://127.0.0.1:{port}/graphql"),
+            format!("http://127.0.0.1:{port}/ton"),
+            format!("http://127.0.0.1:{port}/dl"),
+        );
+        let (tx, _rx) = mpsc::unbounded_channel();
+        client.start(tx).await?;
+        Ok((client, srv, dir, calls_out))
+    }
+
+    fn reaction(user: &str, message_id: &str, is_retracted: bool) -> GenericMessageReaction {
+        GenericMessageReaction {
+            client_name: "twitter".to_string(),
+            chat_id: CONV.to_string(),
+            message_id: message_id.to_string(),
+            reaction: "❤".to_string(),
+            is_retracted: Some(is_retracted),
+            user_id: Some(user.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// Sends one message so the client knows a sequence id to react to.
+    async fn seed_message(client: &TwitterGroupClient) -> Result<String> {
+        let sent = client
+            .send_message(MessageToSend {
+                client_name: "twitter".to_string(),
+                chat_id: CONV.to_string(),
+                text: "target".to_string(),
+                ..Default::default()
+            })
+            .await?;
+        Ok(sent.message_id)
+    }
+
+    #[tokio::test]
+    async fn reaction_rejected_by_x_is_reported_and_stays_retryable() -> Result<()> {
+        // Sends, in order: the seed message, a rejected reaction, then a
+        // retried reaction that X accepts.
+        let (client, srv, _dir, sends) = start_client(vec![
+            StatusCode::OK,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::OK,
+        ])
+        .await?;
+        let mid = seed_message(&client).await?;
+        let after_seed = *sends.lock().await;
+
+        let first = client.apply_reaction(reaction("42", &mid, false)).await;
+        assert!(first.is_err(), "a rejected reaction must not report success");
+        assert_eq!(*sends.lock().await, after_seed + 1, "the rejected send reached X");
+
+        // The ledger must not have moved: the same request goes to X again
+        // instead of being taken for already applied.
+        let second = client.apply_reaction(reaction("42", &mid, false)).await;
+        assert!(second.is_ok(), "the retry succeeds");
+        assert_eq!(
+            *sends.lock().await,
+            after_seed + 2,
+            "a failed send must leave the reaction retryable"
+        );
+
+        client.stop().await?;
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reaction_from_a_second_user_reuses_the_one_x_already_has() -> Result<()> {
+        let (client, srv, _dir, sends) = start_client(vec![StatusCode::OK]).await?;
+        let mid = seed_message(&client).await?;
+        let base = *sends.lock().await;
+
+        // First user adds the reaction: X gets one reaction event.
+        client.apply_reaction(reaction("42", &mid, false)).await?;
+        assert_eq!(*sends.lock().await, base + 1, "the first user's reaction reaches X");
+
+        // Second user adds the same emoji: X already shows it, nothing is sent.
+        client.apply_reaction(reaction("43", &mid, false)).await?;
+        assert_eq!(
+            *sends.lock().await,
+            base + 1,
+            "a second user's reaction must not be sent again"
+        );
+
+        // First user removes it: the second still holds it, nothing is sent.
+        client.apply_reaction(reaction("42", &mid, true)).await?;
+        assert_eq!(
+            *sends.lock().await,
+            base + 1,
+            "removing one holder must not remove the reaction while another holds it"
+        );
+
+        // Second user removes it: now the removal reaches X.
+        client.apply_reaction(reaction("43", &mid, true)).await?;
+        assert_eq!(
+            *sends.lock().await,
+            base + 2,
+            "the last removal reaches X"
+        );
+
+        client.stop().await?;
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_add_and_remove_both_reach_x() -> Result<()> {
+        // The ledger is updated before the send so that a removal arriving
+        // while the add is still in flight is not taken for a no-op.
+        let (client, srv, _dir, sends) = start_client(vec![StatusCode::OK]).await?;
+        let mid = seed_message(&client).await?;
+        let base = *sends.lock().await;
+
+        let add = client.apply_reaction(reaction("42", &mid, false));
+        let remove = client.apply_reaction(reaction("42", &mid, true));
+        let (a, r) = tokio::join!(add, remove);
+        a?;
+        r?;
+        assert_eq!(
+            *sends.lock().await,
+            base + 2,
+            "an add and a remove from the same user both reach X"
+        );
+
+        client.stop().await?;
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn edit_rejected_by_x_is_reported() -> Result<()> {
+        let (client, srv, _dir, _sends) =
+            start_client(vec![StatusCode::OK, StatusCode::INTERNAL_SERVER_ERROR]).await?;
+        let mid = seed_message(&client).await?;
+
+        let outcome = client
+            .edit_message(MessageToEdit {
+                client_name: "twitter".to_string(),
+                chat_id: CONV.to_string(),
+                message_id: mid,
+                text: "edited".to_string(),
+                ..Default::default()
+            })
+            .await;
+        assert!(outcome.is_err(), "a rejected edit must not report success");
+
+        client.stop().await?;
+        srv.abort();
+        Ok(())
+    }
+}
+
+/// Cached XChat media is served to the other platforms by URL; old files must
+/// not pile up on disk.
+mod xchat_media_cache {
+    use super::*;
+    use tietie_bot::clients::twitter::crypto::prune_xchat_media;
+
+    #[tokio::test]
+    async fn prune_removes_expired_media_and_keeps_the_rest() -> Result<()> {
+        let dir = tempdir()?;
+        let old = dir.path().join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let fresh = dir.path().join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let unrelated = dir.path().join("notes.txt");
+        std::fs::write(&old, b"old")?;
+        std::fs::write(&fresh, b"fresh")?;
+        std::fs::write(&unrelated, b"keep")?;
+
+        let now = std::time::SystemTime::now();
+        let two_days = std::time::Duration::from_secs(48 * 60 * 60);
+        // Age the old media and the unrelated file, so only the name filter
+        // can keep the latter.
+        let old_time = now - two_days;
+        for path in [&old, &unrelated] {
+            let f = std::fs::OpenOptions::new().write(true).open(path)?;
+            f.set_modified(old_time)?;
+            drop(f);
+        }
+
+        let removed = prune_xchat_media(dir.path(), std::time::Duration::from_secs(60 * 60)).await;
+
+        assert_eq!(removed, 1, "only the expired media file is removed");
+        assert!(!old.exists(), "expired media is gone");
+        assert!(fresh.exists(), "recent media is kept");
+        assert!(unrelated.exists(), "files that are not media tokens are kept");
+        Ok(())
+    }
 }

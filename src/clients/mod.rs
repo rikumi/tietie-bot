@@ -347,6 +347,7 @@ pub struct MessageToEdit {
     pub bridging_prefix: Option<String>,
     pub media_bridging_prefix: Option<String>,
     pub bridged_message: Option<Box<GenericMessage>>,
+    pub platform_message_extra: Option<serde_json::Value>,
     pub is_service_message: bool,
 }
 
@@ -584,6 +585,33 @@ pub trait GenericClient: Send + Sync {
     async fn verify_removed_from_chat(&self, _chat_id: &str, _error: &anyhow::Error) -> bool {
         false
     }
+    /// Run a bridged `/command` through this platform's own bot commands, for
+    /// platforms whose bots can be addressed by another bot.
+    async fn call_other_bot_command(&self, _text: &str, _chat_id: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Merge caller-supplied platform fields (embeds, stickers, GraphQL
+/// variables, ...) into a request body, so they survive the fields the
+/// client built itself. A no-op when there is nothing to merge.
+pub fn merge_platform_extra(body: &mut serde_json::Value, extra: Option<&serde_json::Value>) {
+    let Some(serde_json::Value::Object(extra)) = extra else {
+        return;
+    };
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    for (k, v) in extra {
+        obj.insert(k.clone(), v.clone());
+    }
+}
+
+/// Same shape as the TypeScript client's `/^\/\w+\b/`: a slash followed by an
+/// ASCII word character, so `/中文` is not taken for a bot command.
+pub fn is_bridged_command(text: &str) -> bool {
+    text.strip_prefix('/')
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
 }
 
 struct BridgedMessageGroup {
@@ -752,6 +780,7 @@ impl ClientSet {
                 ..Default::default()
             };
 
+            let was_command = is_bridged_command(&from_message.text);
             match to_client.send_message(to_send).await {
                 Ok(to_msg) => {
                     let group = match group_arc.as_ref() {
@@ -777,6 +806,21 @@ impl ClientSet {
                         to_msg.media_message_id.clone(),
                     )
                     .await;
+                    if was_command {
+                        if let Err(err) = to_client
+                            .call_other_bot_command(&from_message.text, &peer.chat_id)
+                            .await
+                        {
+                            self.emit_log(
+                                LogLevel::Warn,
+                                format!(
+                                    "[DefaultClientSet] Failed to run command on {}:{}: {err:#}",
+                                    peer.client_name, peer.chat_id
+                                ),
+                            )
+                            .await;
+                        }
+                    }
                     results.push(to_msg);
                 }
                 Err(err) => {
@@ -842,6 +886,7 @@ impl ClientSet {
                 bridging_prefix: from_message.bridging_prefix.clone(),
                 media_bridging_prefix: from_message.media_bridging_prefix.clone(),
                 bridged_message: Some(Box::new(bridged_meta)),
+                platform_message_extra: None,
                 is_service_message: from_message.is_service_message.unwrap_or(false),
             };
             if let Err(err) = to_client.edit_message(edit).await {
