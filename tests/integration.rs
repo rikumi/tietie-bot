@@ -5476,3 +5476,192 @@ mod xchat_receive {
         Ok(())
     }
 }
+
+/// Edits and reactions must not report success when X rejected them, and a
+/// rejected reaction must stay retryable.
+mod xchat_outgoing_errors {
+    use super::*;
+
+    const CONV: &str = "g9001";
+
+    /// A mock X whose send mutation answers with the given statuses in order,
+    /// then keeps answering with the last one. A 200 returns a created event
+    /// carrying a sequence id, which is what lets a reaction find its target.
+    async fn start_client(
+        statuses: Vec<StatusCode>,
+    ) -> Result<(
+        Arc<TwitterGroupClient>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+        Arc<Mutex<u32>>,
+    )> {
+        let queue = Arc::new(Mutex::new(statuses));
+        let calls = Arc::new(Mutex::new(0u32));
+        let calls_out = Arc::clone(&calls);
+        let mock = axum::Router::new()
+            .route(
+                "/graphql/YAfk8zGqRyZoqxfpotxgLA/GetInitialXChatPageQuery",
+                axum::routing::get(|| async {
+                    axum::Json(json!({ "data": { "get_initial_chat_page": {
+                        "items": [{
+                            "conversation_detail": {
+                                "__typename": "XChatGroupConversationDetail",
+                                "conversation_id": CONV,
+                                "participants_results": [
+                                    { "rest_id": "10001", "result": { "rest_id": "10001", "core": { "screen_name": "tietie_x", "name": "Bot" } } }
+                                ]
+                            }
+                        }]
+                    } } }))
+                }),
+            )
+            .route(
+                "/graphql/TWRPP7gnKwV_R8-tE-Dd3Q/SendMessageCreateMutation",
+                axum::routing::post(move || {
+                    let queue = Arc::clone(&queue);
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        let mut n = calls.lock().await;
+                        let idx = (*n as usize).min(queue.lock().await.len() - 1);
+                        *n += 1;
+                        let status = queue.lock().await[idx];
+                        if status != StatusCode::OK {
+                            return (status, axum::Json(json!({ "errors": [{ "message": "rejected" }] })));
+                        }
+                        // One nested struct is enough: the client only reads
+                        // fields 1 (sequence id) and 2 (message id) of it.
+                        let mut ev = Vec::new();
+                        ev.extend_from_slice(&[0x0Bu8, 0x00, 0x01]);
+                        ev.extend_from_slice(&4i32.to_be_bytes());
+                        ev.extend_from_slice(b"seq");
+                        ev.extend_from_slice(&[0x0B, 0x00, 0x02]);
+                        ev.extend_from_slice(&3i32.to_be_bytes());
+                        ev.extend_from_slice(b"mid");
+                        ev.push(0);
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({ "data": { "xchat_send_create_message_event": {
+                                "encoded_message_event": base64::engine::general_purpose::STANDARD.encode(ev)
+                            } } })),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let mut conv_keys = std::collections::HashMap::new();
+        conv_keys.insert(
+            CONV.to_string(),
+            TwitterConversationKey {
+                key: hex::encode([0x55u8; 32]),
+                version: "1".to_string(),
+            },
+        );
+        let cfg = TwitterConfig {
+            username: "tietie_x".to_string(),
+            auth_token: "auth-tok".to_string(),
+            ct0: "ct0".to_string(),
+            signing_private_key: "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgW9VqvwCMPCdEljUS\nItUO/owLU/v8dag8ZbzUAHUPPpOhRANCAATUH6gXxnf76ZvGklLX0OqoQJ/lNP/B\n8ECByW+eFOu7xxpHa2kdvV/pafAGkF2yly8daYr5+mRiWevn2l7NuLls\n-----END PRIVATE KEY-----\n".to_string(),
+            public_key_version: "1".to_string(),
+            conversation_keys: conv_keys,
+            poll_interval_ms: Some(600_000),
+            ..Default::default()
+        };
+        let dir = tempdir()?;
+        let client = TwitterGroupClient::with_endpoints(
+            cfg,
+            "Bot".to_string(),
+            "https://bot.test".to_string(),
+            dir.path().to_path_buf(),
+            format!("http://127.0.0.1:{port}/graphql"),
+            format!("http://127.0.0.1:{port}/ton"),
+            format!("http://127.0.0.1:{port}/dl"),
+        );
+        let (tx, _rx) = mpsc::unbounded_channel();
+        client.start(tx).await?;
+        Ok((client, srv, dir, calls_out))
+    }
+
+    fn reaction(user: &str, message_id: &str, is_retracted: bool) -> GenericMessageReaction {
+        GenericMessageReaction {
+            client_name: "twitter".to_string(),
+            chat_id: CONV.to_string(),
+            message_id: message_id.to_string(),
+            reaction: "❤".to_string(),
+            is_retracted: Some(is_retracted),
+            user_id: Some(user.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// Sends one message so the client knows a sequence id to react to.
+    async fn seed_message(client: &TwitterGroupClient) -> Result<String> {
+        let sent = client
+            .send_message(MessageToSend {
+                client_name: "twitter".to_string(),
+                chat_id: CONV.to_string(),
+                text: "target".to_string(),
+                ..Default::default()
+            })
+            .await?;
+        Ok(sent.message_id)
+    }
+
+    #[tokio::test]
+    async fn reaction_rejected_by_x_is_reported_and_stays_retryable() -> Result<()> {
+        // Sends, in order: the seed message, a rejected reaction, then a
+        // retried reaction that X accepts.
+        let (client, srv, _dir, sends) = start_client(vec![
+            StatusCode::OK,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::OK,
+        ])
+        .await?;
+        let mid = seed_message(&client).await?;
+        let after_seed = *sends.lock().await;
+
+        let first = client.apply_reaction(reaction("42", &mid, false)).await;
+        assert!(first.is_err(), "a rejected reaction must not report success");
+        assert_eq!(*sends.lock().await, after_seed + 1, "the rejected send reached X");
+
+        // The ledger must not have moved: the same request goes to X again
+        // instead of being taken for already applied.
+        let second = client.apply_reaction(reaction("42", &mid, false)).await;
+        assert!(second.is_ok(), "the retry succeeds");
+        assert_eq!(
+            *sends.lock().await,
+            after_seed + 2,
+            "a failed send must leave the reaction retryable"
+        );
+
+        client.stop().await?;
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn edit_rejected_by_x_is_reported() -> Result<()> {
+        let (client, srv, _dir, _sends) =
+            start_client(vec![StatusCode::OK, StatusCode::INTERNAL_SERVER_ERROR]).await?;
+        let mid = seed_message(&client).await?;
+
+        let outcome = client
+            .edit_message(MessageToEdit {
+                client_name: "twitter".to_string(),
+                chat_id: CONV.to_string(),
+                message_id: mid,
+                text: "edited".to_string(),
+                ..Default::default()
+            })
+            .await;
+        assert!(outcome.is_err(), "a rejected edit must not report success");
+
+        client.stop().await?;
+        srv.abort();
+        Ok(())
+    }
+}

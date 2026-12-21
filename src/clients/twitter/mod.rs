@@ -2047,25 +2047,24 @@ impl GenericClient for TwitterGroupClient {
             updated_text,
         });
         let edit_msg_id = Uuid::new_v4().to_string();
-        let _ = self
-            .send_encrypted_contents(SendEncryptedParams {
-                chat_id: &message.chat_id,
-                message_id: &edit_msg_id,
-                plaintext: &plaintext,
-                key_version: &key_ver,
-                c_key: &c_key,
-                with_franking: false,
-                should_notify: false,
-            })
-            .await;
+        self.send_encrypted_contents(SendEncryptedParams {
+            chat_id: &message.chat_id,
+            message_id: &edit_msg_id,
+            plaintext: &plaintext,
+            key_version: &key_ver,
+            c_key: &c_key,
+            with_franking: false,
+            should_notify: false,
+        })
+        .await?;
         Ok(())
     }
 
     async fn apply_reaction(&self, reaction: GenericMessageReaction) -> Result<()> {
         let is_removal = reaction.is_retracted.unwrap_or(false);
         let user = reaction.user_id.unwrap_or_default();
-        let (target_seq, key_ver, c_key, should_notify) = {
-            let mut guard = self.inner.lock().await;
+        let (target_seq, users_key, key_ver, c_key, should_notify) = {
+            let guard = self.inner.lock().await;
             let clean_mid = reaction.message_id.split('#').next().unwrap_or("");
             let Some(seq) = guard.seq_by_msg.get(clean_mid).cloned() else {
                 return Ok(());
@@ -2082,21 +2081,24 @@ impl GenericClient for TwitterGroupClient {
                 None => return Ok(()),
             };
             let users_key = format!("{seq}|{}", reaction.reaction);
-            let set = guard.outgoing_reactions.entry(users_key.clone()).or_default();
-            let held = set.contains(&user);
-            let others_hold = set.len().saturating_sub(usize::from(held)) > 0;
-            if is_removal {
-                set.remove(&user);
-                if set.is_empty() {
-                    guard.outgoing_reactions.remove(&users_key);
-                }
-            } else {
-                set.insert(user);
-            }
-            if held == !is_removal || others_hold {
+            let held = guard
+                .outgoing_reactions
+                .get(&users_key)
+                .is_some_and(|set| set.contains(&user));
+            // X already shows the requested state for this user.
+            if held == !is_removal {
                 return Ok(());
             }
-            (seq, kv, ck, !is_removal && !is_group)
+            // Another bridged user still holds the reaction, so it stays up on X.
+            if is_removal
+                && guard
+                    .outgoing_reactions
+                    .get(&users_key)
+                    .is_some_and(|set| set.len() > 1)
+            {
+                return Ok(());
+            }
+            (seq, users_key, kv, ck, !is_removal && !is_group)
         };
 
         let plaintext = encode_reaction_contents(&XChatReactionContents {
@@ -2105,17 +2107,35 @@ impl GenericClient for TwitterGroupClient {
             is_removal,
         });
         let react_msg_id = Uuid::new_v4().to_string();
-        let _ = self
-            .send_encrypted_contents(SendEncryptedParams {
-                chat_id: &reaction.chat_id,
-                message_id: &react_msg_id,
-                plaintext: &plaintext,
-                key_version: &key_ver,
-                c_key: &c_key,
-                with_franking: false,
-                should_notify,
-            })
-            .await;
+        self.send_encrypted_contents(SendEncryptedParams {
+            chat_id: &reaction.chat_id,
+            message_id: &react_msg_id,
+            plaintext: &plaintext,
+            key_version: &key_ver,
+            c_key: &c_key,
+            with_franking: false,
+            should_notify,
+        })
+        .await?;
+
+        // Commit the ledger only now: on a failed send it still describes X,
+        // so a later reaction from the same user is retried instead of being
+        // taken for a no-op.
+        let mut guard = self.inner.lock().await;
+        if is_removal {
+            if let Some(set) = guard.outgoing_reactions.get_mut(&users_key) {
+                set.remove(&user);
+                if set.is_empty() {
+                    guard.outgoing_reactions.remove(&users_key);
+                }
+            }
+        } else {
+            guard
+                .outgoing_reactions
+                .entry(users_key)
+                .or_default()
+                .insert(user);
+        }
         Ok(())
     }
 
