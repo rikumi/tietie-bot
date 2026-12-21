@@ -110,6 +110,8 @@ struct SendEncryptedParams<'a> {
     c_key: &'a [u8; 32],
     with_franking: bool,
     should_notify: bool,
+    /// Caller-supplied GraphQL variables, e.g. fields other platforms need.
+    extra_variables: Option<&'a serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -1588,6 +1590,7 @@ impl TwitterGroupClient {
             c_key,
             with_franking,
             should_notify,
+            extra_variables,
         } = params;
         let (self_uid, pub_key_ver, signing_key, conv_token) = {
             let guard = self.inner.lock().await;
@@ -1640,6 +1643,13 @@ impl TwitterGroupClient {
         if let Some(tok) = conv_token {
             vars["conversation_token"] = json!(tok);
         }
+        if let Some(Value::Object(extra)) = extra_variables {
+            if let Some(obj) = vars.as_object_mut() {
+                for (k, v) in extra {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
         let body = json!({ "variables": vars.to_string() }).to_string();
         let res = self
             .xchat_request_json(
@@ -1680,6 +1690,7 @@ impl TwitterGroupClient {
         message_id: &str,
         plaintext: &[u8],
         should_notify: bool,
+        extra_variables: Option<&serde_json::Value>,
     ) -> Result<Option<DecodedXChatEvent>> {
         let conv_token = {
             let guard = self.inner.lock().await;
@@ -1696,6 +1707,13 @@ impl TwitterGroupClient {
         });
         if let Some(tok) = conv_token {
             vars["conversation_token"] = json!(tok);
+        }
+        if let Some(Value::Object(extra)) = extra_variables {
+            if let Some(obj) = vars.as_object_mut() {
+                for (k, v) in extra {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
         }
         let body = json!({ "variables": vars.to_string() }).to_string();
         let res = self
@@ -2137,12 +2155,19 @@ impl GenericClient for TwitterGroupClient {
                     c_key: &c_key,
                     with_franking: attachments.is_empty(),
                     should_notify: true,
+                    extra_variables: message.platform_message_extra.as_ref(),
                 })
                 .await?
             }
             None => {
-                self.send_unencrypted_contents(&api_chat_id, &message_id, &plaintext, true)
-                    .await?
+                self.send_unencrypted_contents(
+                    &api_chat_id,
+                    &message_id,
+                    &plaintext,
+                    true,
+                    message.platform_message_extra.as_ref(),
+                )
+                .await?
             }
         };
         let returned_id = decoded
@@ -2271,11 +2296,12 @@ impl GenericClient for TwitterGroupClient {
                     c_key: &c_key,
                     with_franking: false,
                     should_notify: false,
+                    extra_variables: None,
                 })
                 .await?;
             }
             None => {
-                self.send_unencrypted_contents(&api_chat_id, &edit_msg_id, &plaintext, false)
+                self.send_unencrypted_contents(&api_chat_id, &edit_msg_id, &plaintext, false, None)
                     .await?;
             }
         }
@@ -2360,11 +2386,12 @@ impl GenericClient for TwitterGroupClient {
                     c_key: &c_key,
                     with_franking: false,
                     should_notify,
+                    extra_variables: None,
                 })
                 .await?;
             }
             None => {
-                self.send_unencrypted_contents(&api_chat_id, &react_msg_id, &plaintext, should_notify)
+                self.send_unencrypted_contents(&api_chat_id, &react_msg_id, &plaintext, should_notify, None)
                     .await?;
             }
         }

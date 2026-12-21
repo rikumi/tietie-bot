@@ -249,7 +249,7 @@ impl DiscordUserBotClient {
         .into())
     }
 
-    fn transform_message(&self, msg: &Value) -> GenericMessage {
+    pub fn transform_message(&self, msg: &Value) -> GenericMessage {
         let attachments = msg
             .get("attachments")
             .and_then(|v| v.as_array())
@@ -679,6 +679,7 @@ impl GenericClient for DiscordUserBotClient {
                 "fail_if_not_exists": false
             });
         }
+        merge_platform_extra(&mut body, &message.platform_message_extra);
         let sent = self
             .rest_json(
                 reqwest::Method::POST,
@@ -716,10 +717,12 @@ impl GenericClient for DiscordUserBotClient {
         if content.is_empty() {
             return Ok(());
         }
+        let mut body = json!({ "content": content });
+        merge_platform_extra(&mut body, &message.platform_message_extra);
         self.rest_json(
             reqwest::Method::PATCH,
             &format!("channels/{}/messages/{}", message.chat_id, message.message_id),
-            Some(&json!({ "content": content })),
+            Some(&body),
         )
         .await?;
         Ok(())
@@ -875,6 +878,88 @@ impl GenericClient for DiscordUserBotClient {
             Ok(_) => false,
             Err(err) => self.is_possibly_kicked_error(&err),
         }
+    }
+
+    /// A bridged `/command` should reach the Discord bots of the channel, not
+    /// just ours: resolve the command in the guild's application command index
+    /// and invoke it the way a user would.
+    async fn call_other_bot_command(&self, text: &str, chat_id: &str) -> Result<()> {
+        if self.token.trim().is_empty() {
+            return Ok(());
+        }
+        let guild_id = {
+            let guilds = self.guilds.lock().await;
+            guilds
+                .iter()
+                .find(|(_, g)| {
+                    g.get("channels")
+                        .and_then(|c| c.as_array())
+                        .is_some_and(|cs| cs.iter().any(|c| c.get("id").and_then(|v| v.as_str()) == Some(chat_id)))
+                })
+                .map(|(id, _)| id.clone())
+        };
+        let Some(guild_id) = guild_id else {
+            return Ok(());
+        };
+        let index = self
+            .rest_json(
+                reqwest::Method::GET,
+                &format!("guilds/{guild_id}/application-command-index"),
+                None,
+            )
+            .await?;
+        let mut parts = text.trim_start_matches('/').split_whitespace();
+        let Some(command_name) = parts.next() else {
+            return Ok(());
+        };
+        let args: Vec<&str> = parts.collect();
+        let command = index
+            .pointer("/application_commands")
+            .and_then(|v| v.as_array())
+            .and_then(|cmds| {
+                cmds.iter()
+                    .find(|c| c.get("name").and_then(|v| v.as_str()) == Some(command_name))
+            })
+            .cloned();
+        let Some(command) = command else {
+            return Ok(());
+        };
+        let options = command
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|opts| {
+                opts.iter()
+                    .zip(args.iter())
+                    .map(|(opt, value)| {
+                        json!({
+                            "type": opt.get("type").and_then(|v| v.as_i64()).unwrap_or(3),
+                            "name": opt.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                            "value": value,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let body = json!({
+            "type": 2,
+            "application_id": command.get("application_id"),
+            "guild_id": guild_id,
+            "channel_id": chat_id,
+            "session_id": generate_snowflake_nonce(),
+            "data": {
+                "version": command.get("version"),
+                "id": command.get("id"),
+                "name": command.get("name"),
+                "type": command.get("type").and_then(|v| v.as_i64()).unwrap_or(1),
+                "options": options,
+                "application_command": command,
+                "attachments": [],
+            },
+            "nonce": generate_snowflake_nonce(),
+        });
+        self.rest_json(reqwest::Method::POST, "interactions", Some(&body))
+            .await?;
+        Ok(())
     }
 }
 
@@ -1086,6 +1171,18 @@ pub(crate) fn emit_discord_guild_members(
                 chat_id: ch_id.to_string(),
                 members: parsed,
             });
+        }
+    }
+}
+
+/// Merge caller-supplied platform fields (embeds, sticker_ids, ...) into a
+/// Discord request body, so they survive the fields built above.
+fn merge_platform_extra(body: &mut Value, extra: &Option<Value>) {
+    if let Some(Value::Object(extra)) = extra {
+        if let Some(obj) = body.as_object_mut() {
+            for (k, v) in extra {
+                obj.insert(k.clone(), v.clone());
+            }
         }
     }
 }

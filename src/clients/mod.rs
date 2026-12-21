@@ -347,6 +347,7 @@ pub struct MessageToEdit {
     pub bridging_prefix: Option<String>,
     pub media_bridging_prefix: Option<String>,
     pub bridged_message: Option<Box<GenericMessage>>,
+    pub platform_message_extra: Option<serde_json::Value>,
     pub is_service_message: bool,
 }
 
@@ -584,6 +585,11 @@ pub trait GenericClient: Send + Sync {
     async fn verify_removed_from_chat(&self, _chat_id: &str, _error: &anyhow::Error) -> bool {
         false
     }
+    /// Run a bridged `/command` through this platform's own bot commands, for
+    /// platforms whose bots can be addressed by another bot.
+    async fn call_other_bot_command(&self, _text: &str, _chat_id: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 struct BridgedMessageGroup {
@@ -752,6 +758,7 @@ impl ClientSet {
                 ..Default::default()
             };
 
+            let was_command = from_message.text.starts_with('/');
             match to_client.send_message(to_send).await {
                 Ok(to_msg) => {
                     let group = match group_arc.as_ref() {
@@ -777,6 +784,21 @@ impl ClientSet {
                         to_msg.media_message_id.clone(),
                     )
                     .await;
+                    if was_command {
+                        if let Err(err) = to_client
+                            .call_other_bot_command(&from_message.text, &peer.chat_id)
+                            .await
+                        {
+                            self.emit_log(
+                                LogLevel::Warn,
+                                format!(
+                                    "[DefaultClientSet] Failed to run command on {}:{}: {err:#}",
+                                    peer.client_name, peer.chat_id
+                                ),
+                            )
+                            .await;
+                        }
+                    }
                     results.push(to_msg);
                 }
                 Err(err) => {
@@ -842,6 +864,7 @@ impl ClientSet {
                 bridging_prefix: from_message.bridging_prefix.clone(),
                 media_bridging_prefix: from_message.media_bridging_prefix.clone(),
                 bridged_message: Some(Box::new(bridged_meta)),
+                platform_message_extra: None,
                 is_service_message: from_message.is_service_message.unwrap_or(false),
             };
             if let Err(err) = to_client.edit_message(edit).await {
