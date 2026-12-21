@@ -991,6 +991,20 @@ impl MatrixUserBotClient {
         {
             return None;
         }
+        self.build_message(room_id, ev, true).await
+    }
+
+    /// Build a message from an event. `resolve_reply` fetches the replied-to
+    /// event once; the replied message itself is built without resolving its
+    /// own reply, so a reply chain cannot recurse or loop.
+    async fn build_message(
+        &self,
+        room_id: &str,
+        ev: &Value,
+        resolve_reply: bool,
+    ) -> Option<GenericMessage> {
+        let content = ev.get("content")?;
+        let sender = ev.get("sender")?.as_str()?;
         let edited = content.get("m.new_content");
         let target_content = edited.unwrap_or(content);
         let is_sticker = ev.get("type").and_then(|v| v.as_str()) == Some("m.sticker")
@@ -1143,6 +1157,10 @@ impl MatrixUserBotClient {
             .pointer("/m.relates_to/m.in_reply_to/event_id")
             .and_then(|v| v.as_str())
             .map(ToOwned::to_owned);
+        let message_replied = match replied_id.as_deref() {
+            Some(id) if resolve_reply => self.fetch_event(room_id, id).await,
+            _ => None,
+        };
 
         Some(GenericMessage {
             client_name: "matrix".to_string(),
@@ -1157,6 +1175,7 @@ impl MatrixUserBotClient {
             message_id: event_id,
             media,
             message_id_replied: replied_id,
+            message_replied,
             unix_date: ev
                 .get("origin_server_ts")
                 .and_then(|v| v.as_i64())
@@ -1230,6 +1249,29 @@ fn build_matrix_media_event_content(
         content["filename"] = json!(filename);
     }
     (ev_type, content)
+}
+
+impl MatrixUserBotClient {
+    /// Fetch one event of a room; used to fill the replied-to message.
+    fn fetch_event<'a>(
+        &'a self,
+        room_id: &'a str,
+        event_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Box<GenericMessage>>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let path = format!(
+                "/_matrix/client/v3/rooms/{}/event/{}",
+                percent_encode_segment(room_id),
+                percent_encode_segment(event_id)
+            );
+            let ev = self
+                .request_json(reqwest::Method::GET, &path, None)
+                .await
+                .ok()?;
+            self.build_message(room_id, &ev, false).await.map(Box::new)
+        })
+    }
 }
 
 fn extract_matrix_429_delay(err: &anyhow::Error, attempts: u8) -> Option<Duration> {
