@@ -162,6 +162,9 @@ async fn main() -> Result<()> {
                 server_root.clone(),
                 xchat_cache_dir.clone(),
             );
+            if let Some(sink) = &log_sink {
+                tw.attach_log_sink(Arc::clone(sink));
+            }
             clients.register_client(tw as _).await;
         }
     }
