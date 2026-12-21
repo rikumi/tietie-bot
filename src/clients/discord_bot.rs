@@ -15,9 +15,10 @@ use super::discord::{
     parse_discord_guild_member, parse_discord_user_member,
 };
 use super::{
-    apply_outgoing_prefixes, render_entities, BotCommandSpec, ChatMembershipAction, ClientEvent,
-    GenericChatMember, GenericChatMemberEvent, GenericClient, GenericMessage, GenericMessageEntity,
-    GenericMessageReaction, MessageToEdit, MessageToSend, ReactionStack,
+    apply_outgoing_prefixes, merge_platform_extra, render_entities, BotCommandSpec,
+    ChatMembershipAction, ClientEvent, GenericChatMember, GenericChatMemberEvent, GenericClient,
+    GenericMessage, GenericMessageEntity, GenericMessageReaction, MessageToEdit, MessageToSend,
+    ReactionStack,
 };
 use crate::db::Database;
 
@@ -685,7 +686,7 @@ impl GenericClient for DiscordBotClient {
                     body["avatar_url"] = json!(avatar);
                 }
             }
-            merge_platform_extra(&mut body, &message.platform_message_extra);
+            merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
             self.rest_json(
                 reqwest::Method::POST,
                 &format!("webhooks/{}/{}?wait=true", wh.id, wh.token),
@@ -700,7 +701,7 @@ impl GenericClient for DiscordBotClient {
                     "fail_if_not_exists": false
                 });
             }
-            merge_platform_extra(&mut body, &message.platform_message_extra);
+            merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
             self.rest_json(
                 reqwest::Method::POST,
                 &format!("channels/{}/messages", message.chat_id),
@@ -761,7 +762,7 @@ impl GenericClient for DiscordBotClient {
         if is_webhook_msg {
             if let Some(wh) = self.webhooks.lock().await.get(&message.chat_id).cloned() {
                 let mut body = json!({ "content": content });
-                merge_platform_extra(&mut body, &message.platform_message_extra);
+                merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
                 let _ = self
                     .rest_json(
                         reqwest::Method::PATCH,
@@ -776,7 +777,7 @@ impl GenericClient for DiscordBotClient {
             }
         }
         let mut body = json!({ "content": content });
-        merge_platform_extra(&mut body, &message.platform_message_extra);
+        merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
         self.rest_json(
             reqwest::Method::PATCH,
             &format!("channels/{}/messages/{}", message.chat_id, message.message_id),
@@ -966,14 +967,3 @@ fn percent_encode_emoji(s: &str) -> String {
     out
 }
 
-/// Merge caller-supplied platform fields (embeds, stickers, ...) into a Discord
-/// request body, so they survive the fields built above.
-fn merge_platform_extra(body: &mut Value, extra: &Option<Value>) {
-    if let Some(Value::Object(extra)) = extra {
-        if let Some(obj) = body.as_object_mut() {
-            for (k, v) in extra {
-                obj.insert(k.clone(), v.clone());
-            }
-        }
-    }
-}

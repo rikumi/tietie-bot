@@ -800,13 +800,7 @@ impl TelegramBotClient {
                 payload["entities"] = json!(ents);
             }
         }
-        if let Some(Value::Object(extra)) = &message.platform_message_extra {
-            if let Some(obj) = payload.as_object_mut() {
-                for (k, v) in extra {
-                    obj.insert(k.clone(), v.clone());
-                }
-            }
-        }
+        crate::clients::merge_platform_extra(&mut payload, message.platform_message_extra.as_ref());
 
         let mut fell_back_to_text = false;
         let has_reusable_sticker_file_id = !is_puppet

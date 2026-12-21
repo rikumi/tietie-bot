@@ -1643,13 +1643,7 @@ impl TwitterGroupClient {
         if let Some(tok) = conv_token {
             vars["conversation_token"] = json!(tok);
         }
-        if let Some(Value::Object(extra)) = extra_variables {
-            if let Some(obj) = vars.as_object_mut() {
-                for (k, v) in extra {
-                    obj.insert(k.clone(), v.clone());
-                }
-            }
-        }
+        crate::clients::merge_platform_extra(&mut vars, extra_variables);
         let body = json!({ "variables": vars.to_string() }).to_string();
         let res = self
             .xchat_request_json(

@@ -592,6 +592,21 @@ pub trait GenericClient: Send + Sync {
     }
 }
 
+/// Merge caller-supplied platform fields (embeds, stickers, GraphQL
+/// variables, ...) into a request body, so they survive the fields the
+/// client built itself. A no-op when there is nothing to merge.
+pub fn merge_platform_extra(body: &mut serde_json::Value, extra: Option<&serde_json::Value>) {
+    let Some(serde_json::Value::Object(extra)) = extra else {
+        return;
+    };
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    for (k, v) in extra {
+        obj.insert(k.clone(), v.clone());
+    }
+}
+
 /// Same shape as the TypeScript client's `/^\/\w+\b/`: a slash followed by an
 /// ASCII word character, so `/中文` is not taken for a bot command.
 pub fn is_bridged_command(text: &str) -> bool {

@@ -13,9 +13,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::{
-    apply_outgoing_prefixes, ChatMembershipAction, ClientEvent, GenericChatMember,
-    GenericChatMemberEvent, GenericClient, GenericMedia, GenericMessage, MediaType, MessageToEdit,
-    MessageToSend,
+    apply_outgoing_prefixes, merge_platform_extra, ChatMembershipAction, ClientEvent,
+    GenericChatMember, GenericChatMemberEvent, GenericClient, GenericMedia, GenericMessage,
+    MediaType, MessageToEdit, MessageToSend,
 };
 
 const DISCORD_API_V9: &str = "https://discord.com/api/v9";
@@ -686,7 +686,7 @@ impl GenericClient for DiscordUserBotClient {
                 "fail_if_not_exists": false
             });
         }
-        merge_platform_extra(&mut body, &message.platform_message_extra);
+        merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
         let sent = self
             .rest_json(
                 reqwest::Method::POST,
@@ -725,7 +725,7 @@ impl GenericClient for DiscordUserBotClient {
             return Ok(());
         }
         let mut body = json!({ "content": content });
-        merge_platform_extra(&mut body, &message.platform_message_extra);
+        merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
         self.rest_json(
             reqwest::Method::PATCH,
             &format!("channels/{}/messages/{}", message.chat_id, message.message_id),
@@ -1187,14 +1187,3 @@ pub(crate) fn emit_discord_guild_members(
     }
 }
 
-/// Merge caller-supplied platform fields (embeds, sticker_ids, ...) into a
-/// Discord request body, so they survive the fields built above.
-fn merge_platform_extra(body: &mut Value, extra: &Option<Value>) {
-    if let Some(Value::Object(extra)) = extra {
-        if let Some(obj) = body.as_object_mut() {
-            for (k, v) in extra {
-                obj.insert(k.clone(), v.clone());
-            }
-        }
-    }
-}
