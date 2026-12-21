@@ -33,10 +33,11 @@ use crypto::{
     encode_message_create_event, encode_plaintext_message_contents, encode_reaction_contents,
     encode_unencrypted_message_create_event, encrypt_secret_stream, encrypt_with_secretbox,
     extract_url_entities, import_p256_secret_key, is_private_ip, is_private_or_local_host,
-    parse_raw_key_bytes, probe_image_size, sign_and_encode_message_event_signature,
-    sniff_media_mime, store_xchat_media, unwrap_conversation_key, DecodedXChatEvent,
-    XChatEditContents, XChatMediaAttachment, XChatOutgoingAttachment, XChatOutgoingUrlImage,
-    XChatReactionContents, XChatReplyTarget, XCHAT_MEDIA_TYPE_GIF, XCHAT_MEDIA_TYPE_IMAGE,
+    parse_raw_key_bytes, probe_image_size, prune_xchat_media,
+    sign_and_encode_message_event_signature, sniff_media_mime, store_xchat_media,
+    unwrap_conversation_key, DecodedXChatEvent, XChatEditContents, XChatMediaAttachment,
+    XChatOutgoingAttachment, XChatOutgoingUrlImage, XChatReactionContents, XChatReplyTarget,
+    XCHAT_MEDIA_TYPE_GIF, XCHAT_MEDIA_TYPE_IMAGE,
 };
 
 pub fn normalize_xchat_conversation_id(chat_id: &str) -> String {
@@ -61,6 +62,14 @@ const MAX_GIF_BYTES: usize = 15 * 1024 * 1024;
 const DEFAULT_GIF_TARGET_BYTES: usize = 1_572_864;
 const LINK_PREVIEW_MAX_HTML_BYTES: usize = 512 * 1024;
 const LINK_PREVIEW_MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Message ids kept for reply quotes, edits, reactions and reply previews.
+/// Every processed message would otherwise stay in memory for the life of
+/// the process.
+const MAX_TRACKED_MESSAGES: usize = 5000;
+/// Cached media is served by URL to the other platforms, so it has to outlive
+/// the moment it was bridged; after that the cache is only disk.
+const DEFAULT_MEDIA_CACHE_TTL_HOURS: u64 = 72;
+const MEDIA_CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const MAX_PENDING_EVENTS: usize = 256;
 const MAX_EVENT_RETRIES: u32 = 12;
 
@@ -164,6 +173,10 @@ struct InnerState {
     msg_by_seq: HashMap<String, String>,
     quote_by_msg: HashMap<String, (String, String)>,
     edit_ctx_by_msg: HashMap<String, EditContext>,
+    /// Message ids in the order they were first tracked, oldest first, so the
+    /// per-message maps above can drop the oldest together.
+    tracked_message_ids: VecDeque<String>,
+    tracked_message_set: HashSet<String>,
     outgoing_reactions: HashMap<String, HashSet<String>>,
     pending_events: VecDeque<PendingEvent>,
     /// Events dropped because `pending_events` was full, reported once per page.
@@ -252,6 +265,8 @@ impl TwitterGroupClient {
             msg_by_seq: HashMap::new(),
             quote_by_msg: HashMap::new(),
             edit_ctx_by_msg: HashMap::new(),
+            tracked_message_ids: VecDeque::new(),
+            tracked_message_set: HashSet::new(),
             outgoing_reactions: HashMap::new(),
             pending_events: VecDeque::new(),
             pending_overflow_dropped: 0,
@@ -282,6 +297,22 @@ impl TwitterGroupClient {
     /// Attach the bridge database so bridged 1:1 DMs are accepted during polling.
     pub fn attach_database(&self, db: Database) {
         let _ = self.db.set(db);
+    }
+
+    async fn prune_media_cache(&self) {
+        let ttl_hours = self
+            .cfg
+            .media_cache_ttl_hours
+            .unwrap_or(DEFAULT_MEDIA_CACHE_TTL_HOURS);
+        if ttl_hours == 0 {
+            return;
+        }
+        let removed = prune_xchat_media(&self.cache_dir, Duration::from_secs(ttl_hours * 60 * 60)).await;
+        if removed > 0 {
+            tracing::info!(
+                "[TwitterGroupClient] Pruned {removed} cached media file(s) older than {ttl_hours}h"
+            );
+        }
     }
 
     async fn log(&self, level: LogLevel, message: impl AsRef<str>) {
@@ -741,6 +772,7 @@ impl TwitterGroupClient {
             if !ev.sequence_id.is_empty() {
                 advance_seq(&mut guard.max_sequence_id, &ev.sequence_id);
                 if !ev.message_id.is_empty() && ev.message_id != ev.sequence_id {
+                    track_message(&mut guard, &ev.message_id);
                     guard
                         .seq_by_msg
                         .insert(ev.message_id.clone(), ev.sequence_id.clone());
@@ -1000,7 +1032,16 @@ impl TwitterGroupClient {
             return EventOutcome::Handled;
         }
 
-        let (sender_handle, sender_display, sender_link, sender_avatar, reply_mid, reply_uid, reply_name) = {
+        let (
+            sender_handle,
+            sender_display,
+            sender_link,
+            sender_avatar,
+            reply_mid,
+            reply_uid,
+            reply_name,
+            reply_link,
+        ) = {
             let mut guard = self.inner.lock().await;
             let u = guard.users.get(&ev.sender_id);
             let handle = u
@@ -1031,10 +1072,18 @@ impl TwitterGroupClient {
                     .get(uid)
                     .and_then(|x| x.name.clone().or_else(|| x.screen_name.clone()))
             });
+            let reply_link = reply_uid.as_deref().and_then(|uid| {
+                guard
+                    .users
+                    .get(uid)
+                    .and_then(|x| x.screen_name.as_ref())
+                    .map(|s| format!("https://x.com/{s}"))
+            });
+            track_message(&mut guard, &ev.message_id);
             guard
                 .quote_by_msg
                 .insert(ev.message_id.clone(), (ev.sender_id.clone(), trimmed_text.clone()));
-            (handle, display, link, avatar, reply_mid, reply_uid, reply_name)
+            (handle, display, link, avatar, reply_mid, reply_uid, reply_name, reply_link)
         };
 
         let first_media = media_list.first().cloned();
@@ -1075,18 +1124,26 @@ impl TwitterGroupClient {
             message_id_replied: reply_mid,
             user_id_replied: reply_uid,
             user_name_replied: reply_name,
+            user_link_replied: reply_link,
             ..Default::default()
         };
-        self.inner.lock().await.edit_ctx_by_msg.insert(
-            ev.message_id.clone(),
-            EditContext {
-                sender_id: ev.sender_id,
-                bridging_prefix: first_prefix,
-                media_bridging_prefix: first_media_prefix,
-                media: first_media,
-                link_suffix: String::new(),
-            },
-        );
+        {
+            let mut guard = self.inner.lock().await;
+            track_message(&mut guard, &ev.message_id);
+            guard.edit_ctx_by_msg.insert(
+                ev.message_id.clone(),
+                EditContext {
+                    sender_id: ev.sender_id,
+                    bridging_prefix: first_prefix,
+                    media_bridging_prefix: first_media_prefix,
+                    media: first_media.map(|m| GenericMedia {
+                        raw_data: None,
+                        ..m
+                    }),
+                    link_suffix: String::new(),
+                },
+            );
+        }
         let _ = tx.send(ClientEvent::Message(gm));
         EventOutcome::Handled
     }
@@ -1608,6 +1665,7 @@ impl TwitterGroupClient {
                 .filter(|s| !s.is_empty())
             {
                 mark_processed(&mut guard, seq);
+                track_message(&mut guard, &returned_id);
                 guard.seq_by_msg.insert(returned_id.clone(), seq.to_string());
                 guard.msg_by_seq.insert(seq.to_string(), returned_id.clone());
             }
@@ -1746,6 +1804,21 @@ impl GenericClient for TwitterGroupClient {
             stop_tx: Mutex::new(None),
             log_sink: Arc::clone(&self.log_sink),
             db: Arc::clone(&self.db),
+        });
+
+        let prune_ctx = Arc::clone(&poller);
+        let mut prune_stop = stop_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = prune_stop.changed() => break,
+                    _ = tokio::time::sleep(MEDIA_CACHE_PRUNE_INTERVAL) => {}
+                }
+                if *prune_stop.borrow() {
+                    break;
+                }
+                prune_ctx.prune_media_cache().await;
+            }
         });
 
         tokio::spawn(async move {
@@ -2080,6 +2153,7 @@ impl GenericClient for TwitterGroupClient {
 
         {
             let mut guard = self.inner.lock().await;
+            track_message(&mut guard, &returned_id);
             guard
                 .quote_by_msg
                 .insert(returned_id.clone(), (self_uid.clone(), text.clone()));
@@ -2189,22 +2263,20 @@ impl GenericClient for TwitterGroupClient {
         let edit_msg_id = Uuid::new_v4().to_string();
         match key_pair {
             Some((key_ver, c_key)) => {
-                let _ = self
-                    .send_encrypted_contents(SendEncryptedParams {
-                        chat_id: &api_chat_id,
-                        message_id: &edit_msg_id,
-                        plaintext: &plaintext,
-                        key_version: &key_ver,
-                        c_key: &c_key,
-                        with_franking: false,
-                        should_notify: false,
-                    })
-                    .await;
+                self.send_encrypted_contents(SendEncryptedParams {
+                    chat_id: &api_chat_id,
+                    message_id: &edit_msg_id,
+                    plaintext: &plaintext,
+                    key_version: &key_ver,
+                    c_key: &c_key,
+                    with_franking: false,
+                    should_notify: false,
+                })
+                .await?;
             }
             None => {
-                let _ = self
-                    .send_unencrypted_contents(&api_chat_id, &edit_msg_id, &plaintext, false)
-                    .await;
+                self.send_unencrypted_contents(&api_chat_id, &edit_msg_id, &plaintext, false)
+                    .await?;
             }
         }
         Ok(())
@@ -2214,7 +2286,7 @@ impl GenericClient for TwitterGroupClient {
         let api_chat_id = normalize_xchat_conversation_id(&reaction.chat_id);
         let is_removal = reaction.is_retracted.unwrap_or(false);
         let user = reaction.user_id.unwrap_or_default();
-        let (target_seq, key_pair, should_notify) = {
+        let (target_seq, users_key, key_pair, should_notify) = {
             let mut guard = self.inner.lock().await;
             let clean_mid = reaction.message_id.split('#').next().unwrap_or("");
             let Some(seq) = guard.seq_by_msg.get(clean_mid).cloned() else {
@@ -2236,21 +2308,40 @@ impl GenericClient for TwitterGroupClient {
                 return Ok(());
             }
             let users_key = format!("{seq}|{}", reaction.reaction);
-            let set = guard.outgoing_reactions.entry(users_key.clone()).or_default();
-            let held = set.contains(&user);
-            let others_hold = set.len().saturating_sub(usize::from(held)) > 0;
-            if is_removal {
-                set.remove(&user);
-                if set.is_empty() {
-                    guard.outgoing_reactions.remove(&users_key);
-                }
-            } else {
-                set.insert(user);
-            }
-            if held == !is_removal || others_hold {
+            let held = guard
+                .outgoing_reactions
+                .get(&users_key)
+                .is_some_and(|set| set.contains(&user));
+            // X already shows the requested state for this user.
+            if held == !is_removal {
                 return Ok(());
             }
-            (seq, key_pair, !is_removal && !is_group)
+            // Another bridged user holds the reaction, so X already shows the
+            // state this change asks for: only the local ledger moves.
+            let others_hold = guard
+                .outgoing_reactions
+                .get(&users_key)
+                .is_some_and(|set| set.len() > usize::from(held));
+            if others_hold {
+                let mut emptied = false;
+                if is_removal {
+                    if let Some(set) = guard.outgoing_reactions.get_mut(&users_key) {
+                        set.remove(&user);
+                        emptied = set.is_empty();
+                    }
+                    if emptied {
+                        guard.outgoing_reactions.remove(&users_key);
+                    }
+                } else {
+                    guard
+                        .outgoing_reactions
+                        .entry(users_key.clone())
+                        .or_default()
+                        .insert(user.clone());
+                }
+                return Ok(());
+            }
+            (seq, users_key, key_pair, !is_removal && !is_group)
         };
 
         let plaintext = encode_reaction_contents(&XChatReactionContents {
@@ -2261,23 +2352,40 @@ impl GenericClient for TwitterGroupClient {
         let react_msg_id = Uuid::new_v4().to_string();
         match key_pair {
             Some((key_ver, c_key)) => {
-                let _ = self
-                    .send_encrypted_contents(SendEncryptedParams {
-                        chat_id: &api_chat_id,
-                        message_id: &react_msg_id,
-                        plaintext: &plaintext,
-                        key_version: &key_ver,
-                        c_key: &c_key,
-                        with_franking: false,
-                        should_notify,
-                    })
-                    .await;
+                self.send_encrypted_contents(SendEncryptedParams {
+                    chat_id: &api_chat_id,
+                    message_id: &react_msg_id,
+                    plaintext: &plaintext,
+                    key_version: &key_ver,
+                    c_key: &c_key,
+                    with_franking: false,
+                    should_notify,
+                })
+                .await?;
             }
             None => {
-                let _ = self
-                    .send_unencrypted_contents(&api_chat_id, &react_msg_id, &plaintext, should_notify)
-                    .await;
+                self.send_unencrypted_contents(&api_chat_id, &react_msg_id, &plaintext, should_notify)
+                    .await?;
             }
+        }
+
+        // Commit the ledger only now: on a failed send it still describes X,
+        // so a later reaction from the same user is retried instead of being
+        // taken for a no-op.
+        let mut guard = self.inner.lock().await;
+        if is_removal {
+            if let Some(set) = guard.outgoing_reactions.get_mut(&users_key) {
+                set.remove(&user);
+                if set.is_empty() {
+                    guard.outgoing_reactions.remove(&users_key);
+                }
+            }
+        } else {
+            guard
+                .outgoing_reactions
+                .entry(users_key)
+                .or_default()
+                .insert(user);
         }
         Ok(())
     }
@@ -2427,6 +2535,32 @@ fn mark_event_processed(guard: &mut InnerState, ev: &DecodedXChatEvent) {
     mark_processed(guard, &key);
     if !ev.message_id.is_empty() {
         mark_processed(guard, &ev.message_id);
+    }
+}
+
+/// Record a message id in the per-message maps and drop the oldest entries
+/// once the bound is reached, so the maps stay proportional to recent traffic.
+fn track_message(guard: &mut InnerState, message_id: &str) {
+    if message_id.is_empty() || !guard.tracked_message_set.insert(message_id.to_string()) {
+        return;
+    }
+    guard.tracked_message_ids.push_back(message_id.to_string());
+    while guard.tracked_message_ids.len() > MAX_TRACKED_MESSAGES {
+        let Some(old) = guard.tracked_message_ids.pop_front() else {
+            break;
+        };
+        guard.tracked_message_set.remove(&old);
+        guard.quote_by_msg.remove(&old);
+        guard.edit_ctx_by_msg.remove(&old);
+        if let Some(seq) = guard.seq_by_msg.remove(&old) {
+            guard.msg_by_seq.remove(&seq);
+            // Reaction ledger keys are `{sequence id}|{emoji}`; drop the ones
+            // for this message so the map stays bounded with the rest.
+            let prefix = format!("{seq}|");
+            guard
+                .outgoing_reactions
+                .retain(|key, _| !key.starts_with(&prefix));
+        }
     }
 }
 
