@@ -24,7 +24,8 @@ use tietie_bot::clients::telegram::{
 use tietie_bot::clients::twitter::crypto::{
     build_franking_data, decode_edit_contents, decode_plaintext_message_contents,
     derive_attachment_key, derive_message_key,
-    decode_reaction_contents, decode_thrift_struct, decrypt_secret_stream, decrypt_with_secretbox,
+    decode_reaction_contents, decode_thrift_struct, decode_xchat_encoded_event,
+    decrypt_secret_stream, decrypt_with_secretbox,
     encode_edit_contents, encode_message_create_event, encode_plaintext_message_contents,
     encode_reaction_contents, encrypt_secret_stream, encrypt_with_secretbox, extract_url_entities,
     import_p256_secret_key, is_private_ip, is_private_or_local_host, probe_image_size,
@@ -5474,5 +5475,43 @@ mod xchat_receive {
             "a conversation outside the bridged scope must not be bridged, even once its key arrives"
         );
         Ok(())
+    }
+}
+
+/// The Thrift decoder reads bytes chosen by whoever authored the event, so its
+/// recursion must be bounded.
+mod xchat_thrift_depth {
+    use super::*;
+
+    /// A base64 event whose detail (field 7) is a LIST nested `depth` levels
+    /// deep: one list header (element type LIST, size 1) per level.
+    fn nested_event(depth: usize) -> String {
+        let mut body = Vec::with_capacity(depth * 5 + 8);
+        body.extend_from_slice(&[0x0Fu8, 0x00, 0x07]);
+        for _ in 0..depth {
+            body.extend_from_slice(&[0x0F]);
+            body.extend_from_slice(&1i32.to_be_bytes());
+        }
+        body.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00]);
+        base64::engine::general_purpose::STANDARD.encode(body)
+    }
+
+    #[test]
+    fn deeply_nested_event_is_rejected_instead_of_overflowing_the_stack() {
+        // Without a depth limit this aborts the test process with a stack
+        // overflow long before returning.
+        let event = nested_event(100_000);
+        assert!(
+            decode_xchat_encoded_event(&event).is_none(),
+            "an event nested past the limit must be rejected"
+        );
+    }
+
+    #[test]
+    fn nesting_within_the_limit_still_decodes() {
+        let event = nested_event(16);
+        let decoded = decode_xchat_encoded_event(&event)
+            .expect("an event nested within the limit must decode");
+        assert_eq!(decoded.conversation_id, "");
     }
 }

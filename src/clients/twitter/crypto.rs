@@ -38,6 +38,10 @@ pub const THRIFT_LIST: u8 = 15;
 pub const XCHAT_MEDIA_TYPE_IMAGE: i32 = 1;
 pub const XCHAT_MEDIA_TYPE_GIF: i32 = 2;
 
+/// Nesting the Thrift reader follows into a value. X's events are a few
+/// levels deep; each level costs a stack frame, and a crafted event can nest
+/// arbitrarily, which aborts the process on overflow.
+const THRIFT_MAX_DEPTH: usize = 64;
 const SECRETSTREAM_HEADERBYTES: usize = 24;
 const SECRETSTREAM_ABYTES: usize = 17;
 const SECRETSTREAM_CHUNK_BYTES: usize = 1024;
@@ -169,7 +173,7 @@ impl ThriftWriter {
 
 pub fn decode_thrift_struct(buf: &[u8]) -> Result<BTreeMap<i16, ThriftValue>> {
     let mut pos = 0;
-    read_struct(buf, &mut pos)
+    read_struct(buf, &mut pos, 0)
 }
 
 fn read_byte(buf: &[u8], pos: &mut usize) -> Result<u8> {
@@ -208,7 +212,15 @@ fn read_i64(buf: &[u8], pos: &mut usize) -> Result<i64> {
     Ok(v)
 }
 
-fn read_value(buf: &[u8], pos: &mut usize, field_type: u8) -> Result<ThriftValue> {
+fn read_value(buf: &[u8], pos: &mut usize, field_type: u8, depth: usize) -> Result<ThriftValue> {
+    let container = matches!(
+        field_type,
+        THRIFT_STRUCT | THRIFT_MAP | THRIFT_SET | THRIFT_LIST
+    );
+    if container && depth >= THRIFT_MAX_DEPTH {
+        return Err(anyhow!("Thrift value nested deeper than {THRIFT_MAX_DEPTH} levels"));
+    }
+    let depth = depth + usize::from(container);
     match field_type {
         THRIFT_BOOL => Ok(ThriftValue::Bool(read_byte(buf, pos)? != 0)),
         THRIFT_BYTE => Ok(ThriftValue::Byte(read_byte(buf, pos)? as i8)),
@@ -228,7 +240,7 @@ fn read_value(buf: &[u8], pos: &mut usize, field_type: u8) -> Result<ThriftValue
             *pos += len as usize;
             Ok(ThriftValue::Bytes(slice))
         }
-        THRIFT_STRUCT => Ok(ThriftValue::Struct(read_struct(buf, pos)?)),
+        THRIFT_STRUCT => Ok(ThriftValue::Struct(read_struct(buf, pos, depth)?)),
         THRIFT_MAP => {
             let kt = read_byte(buf, pos)?;
             let vt = read_byte(buf, pos)?;
@@ -238,8 +250,8 @@ fn read_value(buf: &[u8], pos: &mut usize, field_type: u8) -> Result<ThriftValue
             }
             let mut items = Vec::with_capacity((size as usize).min(1024));
             for _ in 0..size {
-                let k = read_value(buf, pos, kt)?;
-                let v = read_value(buf, pos, vt)?;
+                let k = read_value(buf, pos, kt, depth)?;
+                let v = read_value(buf, pos, vt, depth)?;
                 items.push((k, v));
             }
             Ok(ThriftValue::Map(items))
@@ -252,7 +264,7 @@ fn read_value(buf: &[u8], pos: &mut usize, field_type: u8) -> Result<ThriftValue
             }
             let mut items = Vec::with_capacity((size as usize).min(1024));
             for _ in 0..size {
-                items.push(read_value(buf, pos, et)?);
+                items.push(read_value(buf, pos, et, depth)?);
             }
             Ok(ThriftValue::List(items))
         }
@@ -260,7 +272,7 @@ fn read_value(buf: &[u8], pos: &mut usize, field_type: u8) -> Result<ThriftValue
     }
 }
 
-fn read_struct(buf: &[u8], pos: &mut usize) -> Result<BTreeMap<i16, ThriftValue>> {
+fn read_struct(buf: &[u8], pos: &mut usize, depth: usize) -> Result<BTreeMap<i16, ThriftValue>> {
     let mut map = BTreeMap::new();
     while *pos < buf.len() {
         let field_type = read_byte(buf, pos)?;
@@ -268,7 +280,7 @@ fn read_struct(buf: &[u8], pos: &mut usize) -> Result<BTreeMap<i16, ThriftValue>
             break;
         }
         let field_id = read_i16(buf, pos)?;
-        let val = read_value(buf, pos, field_type)?;
+        let val = read_value(buf, pos, field_type, depth)?;
         map.insert(field_id, val);
     }
     Ok(map)
