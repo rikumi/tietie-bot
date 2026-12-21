@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::server::ServerState;
 use crate::utils::update::{
-    current_git_branch, infer_github_repo, run_update_pipeline, UpdateOptions, UpdateTarget,
+    infer_github_repo, resolve_update_branch, run_update_pipeline, UpdateOptions, UpdateTarget,
 };
 
 pub const ROUTE: &str = "/github-webhook";
@@ -58,7 +58,7 @@ async fn handler(
         .update_options
         .clone()
         .unwrap_or_else(UpdateOptions::production);
-    let Some(branch) = current_git_branch(&opts.repo_dir).await else {
+    let Some(branch) = resolve_update_branch(&opts.repo_dir).await else {
         return StatusCode::OK.into_response();
     };
     let expected_ref = format!("refs/heads/{branch}");

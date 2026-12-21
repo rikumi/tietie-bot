@@ -51,6 +51,15 @@ impl UpdateOptions {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let pull_cmd = if has_git_repo(&repo_dir) {
+            vec![
+                "git".to_string(),
+                "pull".to_string(),
+                "--ff-only".to_string(),
+            ]
+        } else {
+            Vec::new()
+        };
         Self {
             repo_dir,
             target_binary,
@@ -58,11 +67,7 @@ impl UpdateOptions {
             github_release_base: "https://github.com".to_string(),
             workflow_file: "build.yml".to_string(),
             github_token,
-            pull_cmd: vec![
-                "git".to_string(),
-                "pull".to_string(),
-                "--ff-only".to_string(),
-            ],
+            pull_cmd,
             poll_interval: Duration::from_secs(12),
             actions_timeout: Duration::from_secs(15 * 60),
             edit_throttle: Duration::from_millis(2500),
@@ -89,6 +94,24 @@ pub fn resolve_repo_dir() -> PathBuf {
         }
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub fn has_git_repo(repo_dir: &Path) -> bool {
+    repo_dir.join(".git").exists()
+}
+
+pub async fn resolve_update_branch(repo_dir: &Path) -> Option<String> {
+    if let Ok(branch) = std::env::var("TIETIE_UPDATE_BRANCH") {
+        let trimmed = branch.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if has_git_repo(repo_dir) {
+        current_git_branch(repo_dir).await
+    } else {
+        Some("main".to_string())
+    }
 }
 
 pub async fn current_git_branch(repo_dir: &Path) -> Option<String> {
@@ -690,17 +713,17 @@ pub async fn run_update_pipeline(
         return UpdateOutcome::ArtifactFailed;
     }
 
-    // Step 3: Sync local git repo (git pull --ff-only)
-    clients
-        .edit_update_messages(
-            &sent_messages,
-            &title,
-            changelog.as_deref(),
-            "🔄 产物校验通过，正在同步仓库并替换二进制...",
-        )
-        .await;
-
+    // Step 3: Optionally sync local git repo (git pull --ff-only) when running inside a git checkout
     if !opts.pull_cmd.is_empty() {
+        clients
+            .edit_update_messages(
+                &sent_messages,
+                &title,
+                changelog.as_deref(),
+                "🔄 产物已就绪，正在同步仓库并替换二进制...",
+            )
+            .await;
+
         let pull_res = Command::new(&opts.pull_cmd[0])
             .args(&opts.pull_cmd[1..])
             .current_dir(&opts.repo_dir)
