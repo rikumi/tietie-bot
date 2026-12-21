@@ -20,6 +20,7 @@ hkdf = "0.12"
 imagesize = "0.13"
 jieba-rs = "0.7"
 mime_guess = "2"
+numbat = { version = "1.24", default-features = false }
 p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "jwk"] }
 poly1305 = "0.8"
 rand = "0.8"
