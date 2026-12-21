@@ -35,6 +35,7 @@ pub async fn handle_unknown_slash(
                 url,
                 thumbnail: None,
                 mime_type: "video/mp4".to_string(),
+                filename: None,
                 size: 0,
                 width: None,
                 height: None,

@@ -106,6 +106,7 @@ pub async fn handle_slash_command(
                 url: String::new(),
                 thumbnail: None,
                 mime_type: "image/jpeg".to_string(),
+                filename: None,
                 size: 0,
                 width: None,
                 height: None,

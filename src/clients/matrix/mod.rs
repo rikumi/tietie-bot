@@ -810,9 +810,20 @@ impl MatrixUserBotClient {
         Ok(())
     }
 
-    async fn upload_url_to_mxc(&self, url: &str) -> Result<String> {
-        self.upload_url_to_mxc_with_auth(&self.base_url, &self.access_token, url)
-            .await
+    async fn upload_media_to_mxc(
+        &self,
+        media: &GenericMedia,
+    ) -> Result<(String, String, u64)> {
+        let filename = media.resolved_filename();
+        let preferred_mime = media.resolved_mime_type();
+        self.upload_url_to_mxc_with_auth(
+            &self.base_url,
+            &self.access_token,
+            &media.url,
+            Some(&preferred_mime),
+            Some(&filename),
+        )
+        .await
     }
 
     async fn upload_url_to_mxc_with_auth(
@@ -820,20 +831,57 @@ impl MatrixUserBotClient {
         base_url: &str,
         access_token: &str,
         url: &str,
-    ) -> Result<String> {
-        let cache_key = format!("{base_url}|{url}");
+        preferred_mime: Option<&str>,
+        filename: Option<&str>,
+    ) -> Result<(String, String, u64)> {
+        let clean_name = filename.and_then(crate::clients::sanitize_filename);
+        let preferred_clean = preferred_mime
+            .map(|s| s.split(';').next().unwrap_or(s).trim())
+            .filter(|s| !s.is_empty() && *s != "application/octet-stream");
+        let cache_key = format!(
+            "{base_url}|{url}|{}|{}",
+            preferred_clean.unwrap_or(""),
+            clean_name.as_deref().unwrap_or("")
+        );
         if let Some(existing) = self.cached_media.lock().await.get(&cache_key).cloned() {
-            return Ok(existing);
+            let mime = preferred_clean
+                .or_else(|| {
+                    clean_name
+                        .as_deref()
+                        .and_then(crate::clients::mime_from_filename)
+                })
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            return Ok((existing, mime, 0));
         }
         let resp = self.http.get(url).send().await?;
-        let content_type = resp
+        let resp_ct = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_string();
+            .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+            .filter(|s| !s.is_empty() && s != "application/octet-stream");
         let bytes = resp.bytes().await?;
-        let upload_url = format!("{base_url}/_matrix/media/v3/upload");
+        let byte_len = bytes.len() as u64;
+        let content_type = resp_ct
+            .or_else(|| preferred_clean.map(ToOwned::to_owned))
+            .or_else(|| {
+                crate::utils::ffmpeg::sniff_media_mime(&bytes).map(ToOwned::to_owned)
+            })
+            .or_else(|| {
+                clean_name
+                    .as_deref()
+                    .and_then(crate::clients::mime_from_filename)
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        let upload_url = match clean_name.as_deref() {
+            Some(name) => format!(
+                "{base_url}/_matrix/media/v3/upload?filename={}",
+                percent_encode_segment(name)
+            ),
+            None => format!("{base_url}/_matrix/media/v3/upload"),
+        };
         let res = self
             .http
             .post(&upload_url)
@@ -852,7 +900,7 @@ impl MatrixUserBotClient {
             .lock()
             .await
             .insert(cache_key, mxc.clone());
-        Ok(mxc)
+        Ok((mxc, content_type, byte_len))
     }
 
     pub async fn download_media(
@@ -1015,6 +1063,10 @@ impl MatrixUserBotClient {
                         url: self.mxc_to_url(mxc),
                         thumbnail: None,
                         mime_type,
+                        filename: target_content
+                            .get("filename")
+                            .and_then(|v| v.as_str())
+                            .and_then(crate::clients::sanitize_filename),
                         size,
                         width: target_content
                             .pointer("/info/w")
@@ -1042,11 +1094,17 @@ impl MatrixUserBotClient {
                     } else {
                         MediaType::File
                     };
+                    let incoming_filename = target_content
+                        .get("filename")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| target_content.get("body").and_then(|v| v.as_str()))
+                        .and_then(crate::clients::sanitize_filename);
                     Some(GenericMedia {
                         media_type,
                         url: self.mxc_to_url(mxc),
                         thumbnail: None,
                         mime_type: mt,
+                        filename: incoming_filename,
                         size: target_content
                             .pointer("/info/size")
                             .and_then(|v| v.as_u64())
@@ -1118,6 +1176,60 @@ fn extract_sticker_emoji(body: &str) -> Option<&str> {
         return None;
     }
     Some(trimmed)
+}
+
+fn build_matrix_media_event_content(
+    media: &GenericMedia,
+    mxc_uri: &str,
+    resolved_mime_override: Option<&str>,
+    resolved_size_override: Option<u64>,
+) -> (&'static str, Value) {
+    let mime = resolved_mime_override
+        .map(|s| s.split(';').next().unwrap_or(s).trim())
+        .filter(|s| !s.is_empty() && *s != "application/octet-stream")
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| media.resolved_mime_type());
+    let matrix_type = match media.media_type {
+        MediaType::Sticker if !mime.starts_with("image/") => "video",
+        MediaType::Sticker => "sticker",
+        MediaType::Photo => "image",
+        MediaType::Video => "video",
+        MediaType::File if mime.starts_with("audio/") => "audio",
+        MediaType::File => "file",
+    };
+    let ev_type = if matrix_type == "sticker" {
+        "m.sticker"
+    } else {
+        "m.room.message"
+    };
+    let filename = media.resolved_filename();
+    let size = if media.size > 0 {
+        Some(media.size)
+    } else {
+        resolved_size_override.filter(|&s| s > 0)
+    };
+    let mut info = serde_json::Map::new();
+    info.insert("mimetype".to_string(), json!(mime));
+    if let Some(sz) = size {
+        info.insert("size".to_string(), json!(sz));
+    }
+    if let Some(w) = media.width {
+        info.insert("w".to_string(), json!(w));
+    }
+    if let Some(h) = media.height {
+        info.insert("h".to_string(), json!(h));
+    }
+    let mut content = json!({
+        "body": filename,
+        "msgtype": format!("m.{matrix_type}"),
+        "url": mxc_uri,
+        "info": Value::Object(info),
+        "mx.rkm.tietie-bot.message": true,
+    });
+    if matrix_type != "sticker" {
+        content["filename"] = json!(filename);
+    }
+    (ev_type, content)
 }
 
 fn extract_matrix_429_delay(err: &anyhow::Error, attempts: u8) -> Option<Duration> {
@@ -1538,42 +1650,28 @@ impl GenericClient for MatrixUserBotClient {
                     let mut custom_media_id: Option<String> = None;
                     let mut custom_ok = true;
                     for (idx, media) in message.all_media().into_iter().enumerate() {
-                        let matrix_type = match media.media_type {
-                            MediaType::Sticker if !media.mime_type.starts_with("image/") => "video",
-                            MediaType::Sticker => "sticker",
-                            MediaType::Photo => "image",
-                            MediaType::Video => "video",
-                            MediaType::File => "file",
-                        };
+                        let filename = media.resolved_filename();
+                        let preferred_mime = media.resolved_mime_type();
                         let mxc_res = match self
                             .upload_url_to_mxc_with_auth(
                                 &custom_puppet.base_url,
                                 &custom_puppet.access_token,
                                 &media.url,
+                                Some(&preferred_mime),
+                                Some(&filename),
                             )
                             .await
                         {
-                            Ok(mxc) => Ok(mxc),
-                            Err(_) => self.upload_url_to_mxc(&media.url).await,
+                            Ok(res) => Ok(res),
+                            Err(_) => self.upload_media_to_mxc(media).await,
                         };
-                        if let Ok(mxc_uri) = mxc_res {
-                            let ev_type = if matrix_type == "sticker" {
-                                "m.sticker"
-                            } else {
-                                "m.room.message"
-                            };
-                            let mut media_content = json!({
-                                "body": "",
-                                "msgtype": format!("m.{matrix_type}"),
-                                "url": mxc_uri,
-                                "info": {
-                                    "w": media.width,
-                                    "h": media.height,
-                                    "mimetype": media.mime_type,
-                                    "size": media.size,
-                                },
-                                "mx.rkm.tietie-bot.message": true,
-                            });
+                        if let Ok((mxc_uri, uploaded_mime, uploaded_size)) = mxc_res {
+                            let (ev_type, mut media_content) = build_matrix_media_event_content(
+                                media,
+                                &mxc_uri,
+                                Some(&uploaded_mime),
+                                (uploaded_size > 0).then_some(uploaded_size),
+                            );
                             if idx == 0 && !has_extra_text {
                                 if let Some(replied) = &message.message_id_replied {
                                     media_content["m.relates_to"] =
@@ -1741,29 +1839,22 @@ impl GenericClient for MatrixUserBotClient {
                 let mut puppet_media_sent: Option<(String, String)> = None;
                 let mut puppet_ok = true;
                 for (idx, media) in message.all_media().into_iter().enumerate() {
-                    let matrix_type = match media.media_type {
-                        MediaType::Sticker if !media.mime_type.starts_with("image/") => "video",
-                        MediaType::Sticker => "sticker",
-                        MediaType::Photo => "image",
-                        MediaType::Video => "video",
-                        MediaType::File => "file",
-                    };
+                    let filename = media.resolved_filename();
+                    let resolved_mime = media.resolved_mime_type();
                     let mxc_res = fed
-                        .register_proxied_media(&media.url, &media.mime_type)
+                        .register_proxied_media_with_filename(
+                            &media.url,
+                            &resolved_mime,
+                            Some(&filename),
+                        )
                         .await;
                     if let Ok(mxc_uri) = mxc_res {
-                        let mut media_content = json!({
-                            "body": "",
-                            "msgtype": format!("m.{matrix_type}"),
-                            "url": mxc_uri,
-                            "info": {
-                                "w": media.width,
-                                "h": media.height,
-                                "mimetype": media.mime_type,
-                                "size": media.size,
-                            },
-                            "mx.rkm.tietie-bot.message": true,
-                        });
+                        let (_, mut media_content) = build_matrix_media_event_content(
+                            media,
+                            &mxc_uri,
+                            Some(&resolved_mime),
+                            None,
+                        );
                         if idx == 0 && !has_extra_text {
                             if let Some(replied) = &message.message_id_replied {
                                 media_content["m.relates_to"] =
@@ -1905,31 +1996,13 @@ impl GenericClient for MatrixUserBotClient {
 
         let mut media_message_id = None;
         for media in message.all_media() {
-            let matrix_type = match media.media_type {
-                MediaType::Sticker if !media.mime_type.starts_with("image/") => "video",
-                MediaType::Sticker => "sticker",
-                MediaType::Photo => "image",
-                MediaType::Video => "video",
-                MediaType::File => "file",
-            };
-            if let Ok(mxc_uri) = self.upload_url_to_mxc(&media.url).await {
-                let ev_type = if matrix_type == "sticker" {
-                    "m.sticker"
-                } else {
-                    "m.room.message"
-                };
-                let content = json!({
-                    "body": "",
-                    "msgtype": format!("m.{matrix_type}"),
-                    "url": mxc_uri,
-                    "info": {
-                        "w": media.width,
-                        "h": media.height,
-                        "mimetype": media.mime_type,
-                        "size": media.size,
-                    },
-                    "mx.rkm.tietie-bot.message": true,
-                });
+            if let Ok((mxc_uri, uploaded_mime, uploaded_size)) = self.upload_media_to_mxc(media).await {
+                let (ev_type, content) = build_matrix_media_event_content(
+                    media,
+                    &mxc_uri,
+                    Some(&uploaded_mime),
+                    (uploaded_size > 0).then_some(uploaded_size),
+                );
                 let ev_id = self
                     .send_event_with_retry(&message.chat_id, ev_type, &content)
                     .await?;

@@ -64,11 +64,18 @@ pub fn convert_discord_message(text: &str) -> String {
 }
 
 fn extract_single_discord_media(att: &Value) -> Option<GenericMedia> {
+    let filename = att
+        .get("filename")
+        .and_then(|v| v.as_str())
+        .and_then(super::sanitize_filename);
     let content_type = att
         .get("content_type")
         .or_else(|| att.get("contentType"))
         .and_then(|v| v.as_str())
-        .unwrap_or("");
+        .map(|s| s.split(';').next().unwrap_or(s).trim())
+        .filter(|s| !s.is_empty() && *s != "application/octet-stream")
+        .or_else(|| filename.as_deref().and_then(super::mime_from_filename))
+        .unwrap_or("application/octet-stream");
     let media_type = match content_type.split('/').next() {
         Some("image") => MediaType::Photo,
         Some("video") => MediaType::Video,
@@ -79,6 +86,7 @@ fn extract_single_discord_media(att: &Value) -> Option<GenericMedia> {
         url: att.get("url")?.as_str()?.to_string(),
         thumbnail: None,
         mime_type: content_type.to_string(),
+        filename,
         size: att.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
         width: att.get("width").and_then(|v| v.as_u64()).map(|n| n as u32),
         height: att.get("height").and_then(|v| v.as_u64()).map(|n| n as u32),

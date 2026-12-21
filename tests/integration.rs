@@ -516,6 +516,7 @@ async fn stores_commands_entities_log_sink_and_http_routes() -> Result<()> {
         url: "https://example.com/a.jpg".to_string(),
         thumbnail: None,
         mime_type: "image/jpeg".to_string(),
+        filename: None,
         size: 100,
         width: None,
         height: None,
@@ -1306,6 +1307,7 @@ async fn remaining_five_commands_and_github_webhook() -> Result<()> {
                     url: "https://bot.test/f/x.webp".to_string(),
                     thumbnail: None,
                     mime_type: "image/webp".to_string(),
+                    filename: None,
                     size: 10,
                     width: None,
                     height: None,
@@ -1362,6 +1364,7 @@ async fn remaining_five_commands_and_github_webhook() -> Result<()> {
                     url: "https://bot.test/v.mp4".to_string(),
                     thumbnail: None,
                     mime_type: "video/mp4".to_string(),
+                    filename: None,
                     size: 100,
                     width: None,
                     height: None,
@@ -3841,6 +3844,7 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
                 url: photo_url.clone(),
                 thumbnail: None,
                 mime_type: "image/jpeg".to_string(),
+                filename: None,
                 size: 4,
                 width: Some(10),
                 height: Some(10),
@@ -4007,6 +4011,7 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
                 url: photo_url.clone(),
                 thumbnail: None,
                 mime_type: "image/jpeg".to_string(),
+                filename: None,
                 size: 4,
                 width: Some(10),
                 height: Some(10),
@@ -4019,6 +4024,7 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
                 url: photo_url,
                 thumbnail: None,
                 mime_type: "image/jpeg".to_string(),
+                filename: None,
                 size: 4,
                 width: Some(10),
                 height: Some(10),
@@ -4286,6 +4292,7 @@ async fn telegram_bot_puppeting_command_send_edit_reaction_and_fallback() -> Res
                 url: "https://bot.test/p.jpg".to_string(),
                 thumbnail: None,
                 mime_type: "image/jpeg".to_string(),
+                filename: None,
                 size: 100,
                 width: Some(10),
                 height: Some(10),
@@ -4322,6 +4329,7 @@ async fn telegram_bot_puppeting_command_send_edit_reaction_and_fallback() -> Res
                 url: "https://bot.test/s.webp".to_string(),
                 thumbnail: None,
                 mime_type: "image/webp".to_string(),
+                filename: None,
                 size: 100,
                 width: Some(512),
                 height: Some(512),
@@ -4873,6 +4881,7 @@ async fn matrix_self_puppeting_command_send_edit_reaction_and_fallback() -> Resu
                 url: img_url.clone(),
                 thumbnail: None,
                 mime_type: "image/jpeg".to_string(),
+                filename: None,
                 size: 4,
                 width: Some(10),
                 height: Some(10),
@@ -4885,6 +4894,7 @@ async fn matrix_self_puppeting_command_send_edit_reaction_and_fallback() -> Resu
                 url: format!("{img_url}?2"),
                 thumbnail: None,
                 mime_type: "image/jpeg".to_string(),
+                filename: None,
                 size: 4,
                 width: Some(10),
                 height: Some(10),
@@ -5944,6 +5954,306 @@ async fn matrix_stickers_webm_and_image_convert_and_send_as_telegram_stickers() 
     }
 
     mx_srv.abort();
+    tg_srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_attachment_preserves_filename_and_mime_in_matrix() -> Result<()> {
+    use axum::http::{HeaderMap, Uri};
+    use tietie_bot::clients::matrix::federation::MatrixFederationServer;
+    use tietie_bot::clients::matrix::MatrixUserBotClient;
+    use tietie_bot::clients::telegram::TelegramBotClient;
+    use tietie_bot::clients::{GenericClient, MessageToSend};
+    use tietie_bot::config::MatrixFederationConfig;
+    use tietie_bot::server::{build_router, ServerState};
+
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(dir.path().join("att.db"))?;
+    db.init_all().await?;
+
+    // 1. Mock Telegram API + file server returning application/octet-stream (like real Telegram CDN)
+    let tg_app = axum::Router::new()
+        .route(
+            "/botTOKEN/getFile",
+            axum::routing::post(|axum::Json(payload): axum::Json<Value>| async move {
+                let fid = payload["file_id"].as_str().unwrap_or("unknown");
+                axum::Json(json!({
+                    "ok": true,
+                    "result": {
+                        "file_id": fid,
+                        "file_path": format!("documents/{fid}")
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/file/botTOKEN/documents/{fid}",
+            axum::routing::get(|| async {
+                (
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        "application/octet-stream",
+                    )],
+                    b"%PDF-1.7 mock pdf content".to_vec(),
+                )
+            }),
+        );
+    let tg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let tg_port = tg_listener.local_addr()?.port();
+    let tg_srv = tokio::spawn(async move {
+        let _ = axum::serve(tg_listener, tg_app).await;
+    });
+
+    // 2. Real tietie-bot HTTP router exposing /f/{file}
+    let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let app_port = app_listener.local_addr()?.port();
+    let server_root = format!("http://127.0.0.1:{app_port}");
+
+    let tg = TelegramBotClient::with_api_root(
+        "TOKEN".to_string(),
+        format!("http://127.0.0.1:{tg_port}"),
+        server_root.clone(),
+        db.clone(),
+    );
+
+    let router = build_router(ServerState {
+        config: Arc::new(AppConfig::default()),
+        db: db.clone(),
+        telegram: Some(Arc::clone(&tg)),
+        matrix: None,
+        matrix_federation: None,
+        http: reqwest::Client::new(),
+        log_sink: None,
+        update_options: None,
+        clients: None,
+        xchat_cache_dir: dir.path().join("xmedia"),
+    });
+    let app_srv = tokio::spawn(async move {
+        let _ = axum::serve(app_listener, router).await;
+    });
+
+    // 3. Parse Telegram document messages (octet-stream with .pdf name, missing mime with .apk name, audio .flac)
+    let pdf_msg = tg
+        .transform_message(&json!({
+            "message_id": 10,
+            "date": 1700000000,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 42, "first_name": "Alice" },
+            "document": {
+                "file_id": "FILE_PDF_1",
+                "file_unique_id": "uniq_pdf_1",
+                "file_name": "报告_v2.pdf",
+                "mime_type": "application/octet-stream",
+                "file_size": 25
+            }
+        }))
+        .await;
+    let pdf_media = pdf_msg.media.clone().expect("pdf media");
+    assert_eq!(pdf_media.filename.as_deref(), Some("报告_v2.pdf"));
+    assert_eq!(pdf_media.mime_type, "application/pdf");
+    assert!(
+        pdf_media.url.ends_with("/f/uniq_pdf_1.pdf"),
+        "expected .pdf extension in URL, got {}",
+        pdf_media.url
+    );
+
+    let apk_msg = tg
+        .transform_message(&json!({
+            "message_id": 11,
+            "date": 1700000001,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 42, "first_name": "Alice" },
+            "document": {
+                "file_id": "FILE_APK_1",
+                "file_unique_id": "uniq_apk_1",
+                "file_name": "app-release.apk",
+                "file_size": 1024
+            }
+        }))
+        .await;
+    let apk_media = apk_msg.media.clone().expect("apk media");
+    assert_eq!(apk_media.filename.as_deref(), Some("app-release.apk"));
+    assert_eq!(
+        apk_media.mime_type,
+        "application/vnd.android.package-archive"
+    );
+    assert!(apk_media.url.ends_with("/f/uniq_apk_1.apk"));
+
+    let audio_msg = tg
+        .transform_message(&json!({
+            "message_id": 12,
+            "date": 1700000002,
+            "chat": { "id": -1001, "type": "supergroup" },
+            "from": { "id": 42, "first_name": "Alice" },
+            "audio": {
+                "file_id": "FILE_FLAC_1",
+                "file_unique_id": "uniq_flac_1",
+                "file_name": "demo.flac",
+                "mime_type": "audio/flac",
+                "file_size": 2048
+            }
+        }))
+        .await;
+    let audio_media = audio_msg.media.clone().expect("audio media");
+    assert_eq!(audio_media.filename.as_deref(), Some("demo.flac"));
+    assert_eq!(audio_media.mime_type, "audio/flac");
+    assert!(audio_media.url.ends_with("/f/uniq_flac_1.flac"));
+
+    // 4. Verify /f/ proxy route serves accurate Content-Type instead of application/octet-stream
+    let http = reqwest::Client::new();
+    let proxied_pdf = http.get(&pdf_media.url).send().await?;
+    assert_eq!(proxied_pdf.status(), 200);
+    assert_eq!(
+        proxied_pdf
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/pdf")
+    );
+    let proxied_apk = http.get(&apk_media.url).send().await?;
+    assert_eq!(proxied_apk.status(), 200);
+    assert_eq!(
+        proxied_apk
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/vnd.android.package-archive")
+    );
+
+    // 5. Mock Matrix homeserver capturing upload query/Content-Type and sent room events
+    let uploads: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let uploads_c = Arc::clone(&uploads);
+    let sent_events: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent_events_c = Arc::clone(&sent_events);
+    let mx_app = axum::Router::new()
+        .route(
+            "/_matrix/media/v3/upload",
+            axum::routing::post(move |uri: Uri, headers: HeaderMap| {
+                let ups = Arc::clone(&uploads_c);
+                async move {
+                    let ct = headers
+                        .get(axum::http::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    ups.lock()
+                        .await
+                        .push((uri.query().unwrap_or("").to_string(), ct));
+                    axum::Json(json!({ "content_uri": "mxc://mx.test/uploaded1" }))
+                }
+            }),
+        )
+        .route(
+            "/_matrix/client/v3/rooms/{room_id}/send/{ev_type}/{txn}",
+            axum::routing::put(
+                move |axum::extract::Path((_room, ev_type, _txn)): axum::extract::Path<(
+                    String,
+                    String,
+                    String,
+                )>,
+                      axum::Json(body): axum::Json<Value>| {
+                    let evs = Arc::clone(&sent_events_c);
+                    async move {
+                        evs.lock().await.push((ev_type, body));
+                        axum::Json(json!({ "event_id": "$ev1" }))
+                    }
+                },
+            ),
+        );
+    let mx_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mx_port = mx_listener.local_addr()?.port();
+    let mx_srv = tokio::spawn(async move {
+        let _ = axum::serve(mx_listener, mx_app).await;
+    });
+
+    let mx = MatrixUserBotClient::new(
+        format!("http://127.0.0.1:{mx_port}"),
+        "mx-tok".to_string(),
+        server_root.clone(),
+        dir.path().join("mx-att-storage.json"),
+    );
+
+    // Send PDF and FLAC audio to Matrix via host bot path
+    mx.send_message(MessageToSend {
+        client_name: "matrix".to_string(),
+        chat_id: "!room:mx.test".to_string(),
+        text: String::new(),
+        media: Some(pdf_media.clone()),
+        bridged_message: Some(Box::new(pdf_msg.clone())),
+        ..Default::default()
+    })
+    .await?;
+
+    mx.send_message(MessageToSend {
+        client_name: "matrix".to_string(),
+        chat_id: "!room:mx.test".to_string(),
+        text: String::new(),
+        media: Some(audio_media.clone()),
+        bridged_message: Some(Box::new(audio_msg)),
+        ..Default::default()
+    })
+    .await?;
+
+    {
+        let ups = uploads.lock().await;
+        assert_eq!(ups.len(), 2);
+        assert!(
+            ups[0].0.contains("filename="),
+            "expected filename query param on upload, got {:?}",
+            ups[0].0
+        );
+        assert_eq!(ups[0].1, "application/pdf");
+        assert!(ups[1].0.contains("filename=demo.flac"));
+        assert_eq!(ups[1].1, "audio/flac");
+
+        let evs = sent_events.lock().await;
+        let pdf_ev = &evs[0].1;
+        assert_eq!(pdf_ev["msgtype"], "m.file");
+        assert_eq!(pdf_ev["body"], "报告_v2.pdf");
+        assert_eq!(pdf_ev["filename"], "报告_v2.pdf");
+        assert_eq!(pdf_ev["info"]["mimetype"], "application/pdf");
+        assert_eq!(pdf_ev["info"]["size"], 25);
+        assert!(pdf_ev["info"].get("w").is_none());
+
+        let audio_ev = &evs[2].1;
+        assert_eq!(audio_ev["msgtype"], "m.audio");
+        assert_eq!(audio_ev["body"], "demo.flac");
+        assert_eq!(audio_ev["filename"], "demo.flac");
+        assert_eq!(audio_ev["info"]["mimetype"], "audio/flac");
+    }
+
+    // 6. Verify federation media proxy preserves MIME and Content-Disposition filename even when
+    //    the upstream endpoint responds with application/octet-stream
+    let fed_cfg = MatrixFederationConfig {
+        server_name: "fed.test".to_string(),
+        signing_key_path: dir.path().join("fed.key").to_string_lossy().to_string(),
+        user_prefix: "_tietie_".to_string(),
+        ..Default::default()
+    };
+    let fed = MatrixFederationServer::new(fed_cfg, db.clone(), reqwest::Client::new()).await?;
+    let octet_upstream_url = format!("http://127.0.0.1:{tg_port}/file/botTOKEN/documents/FILE_PDF_1");
+    let mxc = fed
+        .register_proxied_media_with_filename(
+            &octet_upstream_url,
+            "application/pdf",
+            Some("报告_v2.pdf"),
+        )
+        .await?;
+    let media_id = mxc.rsplit('/').next().unwrap();
+    let (_boundary, multipart_body) = fed.serve_federation_media(media_id).await?;
+    let body_str = String::from_utf8_lossy(&multipart_body);
+    assert!(
+        body_str.contains("Content-Type: application/pdf\r\n"),
+        "federation media must keep stored MIME when upstream returns octet-stream: {body_str}"
+    );
+    assert!(
+        body_str.contains("filename*=UTF-8''") && body_str.contains(".pdf"),
+        "federation media must include Content-Disposition filename: {body_str}"
+    );
+
+    mx_srv.abort();
+    app_srv.abort();
     tg_srv.abort();
     Ok(())
 }

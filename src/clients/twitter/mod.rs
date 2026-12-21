@@ -1161,6 +1161,7 @@ impl TwitterGroupClient {
             url: format!("{}/xmedia/{token}.{ext}", self.server_root),
             thumbnail: None,
             mime_type,
+            filename: att.filename.clone(),
             size: plaintext.len() as u64,
             width: att.width,
             height: att.height,

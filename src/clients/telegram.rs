@@ -10,10 +10,11 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
 
 use super::{
-    apply_outgoing_prefixes, prepend_bridging_prefix, BotCommandSpec, ChatMembershipAction,
-    ClientEvent, GenericChatMember, GenericChatMemberEvent, GenericClient, GenericMedia,
-    GenericMediaThumbnail, GenericMessage, GenericMessageEntity, GenericMessageReaction, MediaType,
-    MessageToEdit, MessageToSend, ReactionStack,
+    apply_outgoing_prefixes, mime_from_filename, preferred_ext_for_mime, prepend_bridging_prefix,
+    sanitize_filename, BotCommandSpec, ChatMembershipAction, ClientEvent, GenericChatMember,
+    GenericChatMemberEvent, GenericClient, GenericMedia, GenericMediaThumbnail, GenericMessage,
+    GenericMessageEntity, GenericMessageReaction, MediaType, MessageToEdit, MessageToSend,
+    ReactionStack,
 };
 use crate::db::Database;
 use crate::utils::ffmpeg::{
@@ -85,6 +86,7 @@ pub fn is_bridgable_telegram_message(msg: &Value) -> bool {
         "animation",
         "document",
         "audio",
+        "voice",
     ]
     .iter()
     .any(|k| msg.get(*k).is_some_and(|v| !v.is_null()));
@@ -471,6 +473,18 @@ impl TelegramBotClient {
         mime_type: &str,
         gzipped: bool,
     ) -> String {
+        self.file_id_to_url_with_filename(file_id, file_unique_id, mime_type, None, gzipped)
+            .await
+    }
+
+    pub async fn file_id_to_url_with_filename(
+        &self,
+        file_id: &str,
+        file_unique_id: Option<&str>,
+        mime_type: &str,
+        filename: Option<&str>,
+        gzipped: bool,
+    ) -> String {
         let id = if let Some(uniq) = file_unique_id {
             if self.db.set_telegram_file_id(uniq, file_id).await.is_ok() {
                 uniq.to_string()
@@ -480,9 +494,23 @@ impl TelegramBotClient {
         } else {
             file_id.to_string()
         };
-        let ext = mime_guess::get_mime_extensions_str(mime_type)
-            .and_then(|exts| exts.first().copied())
-            .unwrap_or("bin");
+        let filename_ext = filename
+            .and_then(sanitize_filename)
+            .and_then(|name| {
+                let (_, ext) = name.rsplit_once('.')?;
+                let ext = ext.to_ascii_lowercase();
+                if !ext.is_empty()
+                    && ext.len() <= 16
+                    && ext
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    Some(ext)
+                } else {
+                    None
+                }
+            });
+        let ext = filename_ext.unwrap_or_else(|| preferred_ext_for_mime(mime_type).to_string());
         format!(
             "{}/f/{}.{}{}",
             self.server_root,
@@ -1258,7 +1286,10 @@ impl TelegramBotClient {
             .and_then(|arr| arr.last());
         let video = msg.get("video").or_else(|| msg.get("animation"));
         let sticker = msg.get("sticker");
-        let document = msg.get("document").or_else(|| msg.get("audio"));
+        let document = msg
+            .get("document")
+            .or_else(|| msg.get("audio"))
+            .or_else(|| msg.get("voice"));
 
         if let Some(st) = sticker {
             if let Some(fid) = st.get("file_id").and_then(|v| v.as_str()) {
@@ -1293,6 +1324,7 @@ impl TelegramBotClient {
                         url,
                         thumbnail: extract_thumbnail(st, self).await,
                         mime_type: mime.to_string(),
+                        filename: None,
                         size: st.get("file_size").and_then(|v| v.as_u64()).unwrap_or(0),
                         width: st.get("width").and_then(|v| v.as_u64()).map(|w| w as u32),
                         height: st.get("height").and_then(|v| v.as_u64()).map(|h| h as u32),
@@ -1305,11 +1337,18 @@ impl TelegramBotClient {
         } else if let Some(v) = video {
             if let Some(fid) = v.get("file_id").and_then(|x| x.as_str()) {
                 let uniq = v.get("file_unique_id").and_then(|x| x.as_str());
-                let mime = v
-                    .get("mime_type")
+                let filename = v
+                    .get("file_name")
                     .and_then(|x| x.as_str())
-                    .unwrap_or("video/mp4");
-                let url = self.file_id_to_url(fid, uniq, mime, false).await;
+                    .and_then(sanitize_filename);
+                let mime = resolve_telegram_mime(
+                    v.get("mime_type").and_then(|x| x.as_str()),
+                    filename.as_deref(),
+                    "video/mp4",
+                );
+                let url = self
+                    .file_id_to_url_with_filename(fid, uniq, &mime, filename.as_deref(), false)
+                    .await;
                 if has_media_spoiler {
                     prepend_bridging_prefix(
                         &mut result.bridging_prefix,
@@ -1321,7 +1360,8 @@ impl TelegramBotClient {
                         media_type: MediaType::Video,
                         url,
                         thumbnail: extract_thumbnail(v, self).await,
-                        mime_type: mime.to_string(),
+                        mime_type: mime,
+                        filename,
                         size: v.get("file_size").and_then(|x| x.as_u64()).unwrap_or(0),
                         width: v.get("width").and_then(|x| x.as_u64()).map(|w| w as u32),
                         height: v.get("height").and_then(|x| x.as_u64()).map(|h| h as u32),
@@ -1351,6 +1391,7 @@ impl TelegramBotClient {
                         url,
                         thumbnail: None,
                         mime_type: "image/jpeg".to_string(),
+                        filename: None,
                         size: p.get("file_size").and_then(|x| x.as_u64()).unwrap_or(0),
                         width: p.get("width").and_then(|x| x.as_u64()).map(|w| w as u32),
                         height: p.get("height").and_then(|x| x.as_u64()).map(|h| h as u32),
@@ -1363,17 +1404,51 @@ impl TelegramBotClient {
         } else if let Some(d) = document {
             if let Some(fid) = d.get("file_id").and_then(|x| x.as_str()) {
                 let uniq = d.get("file_unique_id").and_then(|x| x.as_str());
-                let mime = d
-                    .get("mime_type")
+                let is_voice = msg.get("document").is_none()
+                    && msg.get("audio").is_none()
+                    && msg.get("voice").is_some();
+                let is_audio = msg.get("document").is_none() && msg.get("audio").is_some();
+                let default_mime = if is_voice {
+                    "audio/ogg"
+                } else if is_audio {
+                    "audio/mpeg"
+                } else {
+                    "application/octet-stream"
+                };
+                let mut filename = d
+                    .get("file_name")
                     .and_then(|x| x.as_str())
-                    .unwrap_or("application/octet-stream");
-                let url = self.file_id_to_url(fid, uniq, mime, false).await;
+                    .and_then(sanitize_filename);
+                let mime = resolve_telegram_mime(
+                    d.get("mime_type").and_then(|x| x.as_str()),
+                    filename.as_deref(),
+                    default_mime,
+                );
+                if filename.is_none() {
+                    if is_voice {
+                        let ext = preferred_ext_for_mime(&mime);
+                        filename = Some(format!("voice.{ext}"));
+                    } else if is_audio {
+                        let ext = preferred_ext_for_mime(&mime);
+                        let title = d.get("title").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                        let performer = d.get("performer").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                        filename = match (performer, title) {
+                            (Some(p), Some(t)) => sanitize_filename(&format!("{p} - {t}.{ext}")),
+                            (None, Some(t)) => sanitize_filename(&format!("{t}.{ext}")),
+                            _ => Some(format!("audio.{ext}")),
+                        };
+                    }
+                }
+                let url = self
+                    .file_id_to_url_with_filename(fid, uniq, &mime, filename.as_deref(), false)
+                    .await;
                 prepend_bridging_prefix(&mut result.media_bridging_prefix, "[文件] ");
                 result.media = Some(GenericMedia {
                     media_type: MediaType::File,
                     url,
                     thumbnail: extract_thumbnail(d, self).await,
-                    mime_type: mime.to_string(),
+                    mime_type: mime,
+                    filename,
                     size: d.get("file_size").and_then(|x| x.as_u64()).unwrap_or(0),
                     width: None,
                     height: None,
@@ -1386,6 +1461,23 @@ impl TelegramBotClient {
 
         result
     }
+}
+
+fn resolve_telegram_mime(
+    raw_mime: Option<&str>,
+    filename: Option<&str>,
+    default_mime: &str,
+) -> String {
+    if let Some(m) = raw_mime
+        .map(|s| s.split(';').next().unwrap_or(s).trim())
+        .filter(|s| !s.is_empty() && *s != "application/octet-stream")
+    {
+        return m.to_string();
+    }
+    if let Some(inferred) = filename.and_then(mime_from_filename) {
+        return inferred.to_string();
+    }
+    default_mime.to_string()
 }
 
 struct MultipartUpload<'a> {

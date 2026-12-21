@@ -65,11 +65,30 @@ pub async fn proxy_upstream_bytes(
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(bytes) => return build_binary_response(mime, bytes, gzipped, false),
-                Err(_) if attempt == 0 => continue,
-                Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
-            },
+            Ok(resp) if resp.status().is_success() => {
+                let upstream_ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+                    .filter(|s| !s.is_empty() && s != "application/octet-stream");
+                match resp.bytes().await {
+                    Ok(bytes) => {
+                        let resolved_mime = if mime != "application/octet-stream" {
+                            mime
+                        } else if let Some(ct) = upstream_ct.as_deref() {
+                            ct
+                        } else if let Some(sniffed) = crate::utils::ffmpeg::sniff_media_mime(&bytes) {
+                            sniffed
+                        } else {
+                            mime
+                        };
+                        return build_binary_response(resolved_mime, bytes, gzipped, false);
+                    }
+                    Err(_) if attempt == 0 => continue,
+                    Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+                }
+            }
             Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
                 return StatusCode::NOT_FOUND.into_response();
             }

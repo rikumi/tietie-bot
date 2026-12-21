@@ -6,6 +6,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, MethodRouter};
 use regex::Regex;
 
+use crate::clients::mime_from_extension;
 use crate::clients::telegram::TelegramApiError;
 use crate::server::routes::helpers::proxy_upstream_bytes;
 use crate::server::ServerState;
@@ -28,9 +29,7 @@ async fn handler(State(state): State<ServerState>, Path(file): Path<String>) -> 
     let id = &cap[1];
     let ext = &cap[2];
     let gz = cap.get(3).is_some();
-    let mime = mime_guess::from_ext(ext)
-        .first_raw()
-        .unwrap_or("application/octet-stream");
+    let mime = mime_from_extension(ext).unwrap_or("application/octet-stream");
 
     let file_id = if id.len() <= 20 {
         match state.db.get_telegram_file_id(id).await {

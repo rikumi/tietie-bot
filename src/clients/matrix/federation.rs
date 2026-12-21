@@ -145,16 +145,37 @@ impl MatrixFederationServer {
         source_url: &str,
         content_type: &str,
     ) -> Result<String> {
+        self.register_proxied_media_with_filename(source_url, content_type, None)
+            .await
+    }
+
+    pub async fn register_proxied_media_with_filename(
+        &self,
+        source_url: &str,
+        content_type: &str,
+        filename: Option<&str>,
+    ) -> Result<String> {
         let mut hasher = Sha256::new();
         hasher.update(source_url.as_bytes());
         let digest = hasher.finalize();
         let media_id = hex::encode(&digest[..12]);
-        let mime = if content_type.trim().is_empty() {
-            "application/octet-stream"
+        let clean_name = filename.and_then(crate::clients::sanitize_filename);
+        let declared = content_type
+            .split(';')
+            .next()
+            .unwrap_or(content_type)
+            .trim();
+        let mime = if !declared.is_empty() && declared != "application/octet-stream" {
+            declared
         } else {
-            content_type.trim()
+            clean_name
+                .as_deref()
+                .and_then(crate::clients::mime_from_filename)
+                .unwrap_or("application/octet-stream")
         };
-        self.store.register_media(&media_id, source_url, mime).await?;
+        self.store
+            .register_media(&media_id, source_url, mime, clean_name.as_deref())
+            .await?;
         Ok(format!("mxc://{}/{media_id}", self.config.server_name))
     }
 
@@ -169,7 +190,7 @@ impl MatrixFederationServer {
             let mime = meta
                 .split(';')
                 .next()
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && *s != "application/octet-stream")
                 .unwrap_or(&rec.content_type)
                 .to_string();
             let decoded = if meta.ends_with(";base64") {
@@ -192,22 +213,56 @@ impl MatrixFederationServer {
                     resp.status()
                 ));
             }
-            let mime = resp
+            let upstream_mime = resp
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| rec.content_type.clone());
+                .filter(|s| !s.is_empty() && s != "application/octet-stream");
             let bytes = resp.bytes().await?.to_vec();
+            let stored_mime = (!rec.content_type.trim().is_empty()
+                && rec.content_type.trim() != "application/octet-stream")
+                .then(|| rec.content_type.trim().to_string());
+            let mime = upstream_mime
+                .or(stored_mime)
+                .or_else(|| {
+                    crate::utils::ffmpeg::sniff_media_mime(&bytes).map(ToOwned::to_owned)
+                })
+                .or_else(|| {
+                    rec.filename
+                        .as_deref()
+                        .and_then(crate::clients::mime_from_filename)
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "application/octet-stream".to_string());
             (bytes, mime)
+        };
+
+        let disposition = match rec.filename.as_deref().and_then(crate::clients::sanitize_filename) {
+            Some(name) => {
+                let ascii_fallback: String = name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_graphic() && !matches!(c, '"' | '\\' | ';') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let encoded = pct_encode(&name);
+                format!(
+                    "inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
+                )
+            }
+            None => "inline".to_string(),
         };
 
         let boundary = format!("tietie_fed_{}", Uuid::new_v4().simple());
         let mut body = Vec::with_capacity(bytes.len() + 256);
         body.extend_from_slice(
             format!(
-                "--{boundary}\r\nContent-Type: application/json\r\n\r\n{{}}\r\n--{boundary}\r\nContent-Type: {resolved_mime}\r\nContent-Disposition: inline\r\n\r\n"
+                "--{boundary}\r\nContent-Type: application/json\r\n\r\n{{}}\r\n--{boundary}\r\nContent-Type: {resolved_mime}\r\nContent-Disposition: {disposition}\r\n\r\n"
             )
             .as_bytes(),
         );

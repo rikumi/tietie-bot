@@ -48,6 +48,8 @@ pub struct GenericMedia {
     pub url: String,
     pub thumbnail: Option<GenericMediaThumbnail>,
     pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
     pub size: u64,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -55,6 +57,176 @@ pub struct GenericMedia {
     pub is_animation: Option<bool>,
     #[serde(skip)]
     pub raw_data: Option<Vec<u8>>,
+}
+
+pub fn mime_from_extension(ext: &str) -> Option<&'static str> {
+    let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let known = match lower.as_str() {
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "avif" => Some("image/avif"),
+        "heic" => Some("image/heic"),
+        "svg" => Some("image/svg+xml"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "mkv" => Some("video/x-matroska"),
+        "mov" => Some("video/quicktime"),
+        "avi" => Some("video/x-msvideo"),
+        "mp3" => Some("audio/mpeg"),
+        "ogg" | "oga" | "opus" => Some("audio/ogg"),
+        "flac" => Some("audio/flac"),
+        "wav" => Some("audio/wav"),
+        "m4a" | "aac" => Some("audio/mp4"),
+        "pdf" => Some("application/pdf"),
+        "zip" => Some("application/zip"),
+        "gz" | "tgz" => Some("application/gzip"),
+        "tar" => Some("application/x-tar"),
+        "7z" => Some("application/x-7z-compressed"),
+        "rar" => Some("application/vnd.rar"),
+        "zst" => Some("application/zstd"),
+        "apk" => Some("application/vnd.android.package-archive"),
+        "json" => Some("application/json"),
+        "xml" => Some("application/xml"),
+        "toml" => Some("application/toml"),
+        "yaml" | "yml" => Some("application/yaml"),
+        "md" | "markdown" => Some("text/markdown"),
+        "txt" | "log" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "sh" | "c" | "h" | "cpp"
+        | "go" | "java" | "kt" | "swift" | "ini" | "conf" | "cfg" => Some("text/plain"),
+        "csv" => Some("text/csv"),
+        "html" | "htm" => Some("text/html"),
+        "css" => Some("text/css"),
+        "doc" => Some("application/msword"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "xls" => Some("application/vnd.ms-excel"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "ppt" => Some("application/vnd.ms-powerpoint"),
+        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "epub" => Some("application/epub+zip"),
+        "tgs" => Some("application/x-tgsticker"),
+        _ => None,
+    };
+    known.or_else(|| mime_guess::from_ext(&lower).first_raw())
+}
+
+pub fn mime_from_filename(filename: &str) -> Option<&'static str> {
+    let base = sanitize_filename(filename)?;
+    let (_, ext) = base.rsplit_once('.')?;
+    if ext.is_empty() || ext.len() > 16 {
+        return None;
+    }
+    mime_from_extension(ext)
+}
+
+pub fn preferred_ext_for_mime(mime: &str) -> &'static str {
+    let base = mime.split(';').next().unwrap_or(mime).trim();
+    match base {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/avif" => "avif",
+        "image/svg+xml" => "svg",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/x-matroska" => "mkv",
+        "video/quicktime" => "mov",
+        "audio/mpeg" => "mp3",
+        "audio/ogg" => "ogg",
+        "audio/flac" => "flac",
+        "audio/wav" => "wav",
+        "audio/mp4" => "m4a",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "application/gzip" => "gz",
+        "application/x-7z-compressed" => "7z",
+        "application/vnd.android.package-archive" => "apk",
+        "application/json" => "json",
+        "text/plain" => "txt",
+        "text/markdown" => "md",
+        "text/csv" => "csv",
+        "text/html" => "html",
+        other => mime_guess::get_mime_extensions_str(other)
+            .and_then(|exts| exts.first().copied())
+            .unwrap_or("bin"),
+    }
+}
+
+pub fn sanitize_filename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| !c.is_control())
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+impl GenericMedia {
+    pub fn resolved_mime_type(&self) -> String {
+        let declared = self
+            .mime_type
+            .split(';')
+            .next()
+            .unwrap_or(&self.mime_type)
+            .trim();
+        if !declared.is_empty() && declared != "application/octet-stream" {
+            return declared.to_string();
+        }
+        if let Some(name) = self.filename.as_deref() {
+            if let Some(inferred) = mime_from_filename(name) {
+                return inferred.to_string();
+            }
+        }
+        if let Some(raw) = self.raw_data.as_deref() {
+            if let Some(sniffed) = crate::utils::ffmpeg::sniff_media_mime(raw) {
+                return sniffed.to_string();
+            }
+        }
+        if let Some(url_path) = self.url.split('?').next() {
+            if let Some(inferred) = mime_from_filename(url_path) {
+                if inferred != "application/octet-stream" {
+                    return inferred.to_string();
+                }
+            }
+        }
+        if !declared.is_empty() {
+            declared.to_string()
+        } else {
+            "application/octet-stream".to_string()
+        }
+    }
+
+    pub fn resolved_filename(&self) -> String {
+        if let Some(name) = self.filename.as_deref().and_then(sanitize_filename) {
+            return name;
+        }
+        let mime = self.resolved_mime_type();
+        let ext = preferred_ext_for_mime(&mime);
+        let stem = match self.media_type {
+            MediaType::Photo => "image",
+            MediaType::Video => "video",
+            MediaType::Sticker => "sticker",
+            MediaType::File if mime.starts_with("audio/") => "audio",
+            MediaType::File => "file",
+        };
+        format!("{stem}.{ext}")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -48,6 +48,7 @@ pub struct FedMediaRecord {
     pub media_id: String,
     pub source_url: String,
     pub content_type: String,
+    pub filename: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +133,7 @@ impl FederationStore {
                 media_id TEXT PRIMARY KEY,
                 source_url TEXT NOT NULL,
                 content_type TEXT NOT NULL,
+                filename TEXT,
                 created_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS fed_inbound_txns (
@@ -151,6 +153,7 @@ impl FederationStore {
             CREATE INDEX IF NOT EXISTS fed_outbound_retry_idx ON fed_outbound_queue (next_retry_ts);
             ",
         )?;
+        let _ = conn.execute("ALTER TABLE fed_media ADD COLUMN filename TEXT", []);
         Ok(())
     }
 
@@ -548,12 +551,18 @@ impl FederationStore {
     }
 
     // --- Media proxy registry ---
-    pub async fn register_media(&self, media_id: &str, source_url: &str, content_type: &str) -> Result<()> {
+    pub async fn register_media(
+        &self,
+        media_id: &str,
+        source_url: &str,
+        content_type: &str,
+        filename: Option<&str>,
+    ) -> Result<()> {
         let conn = self.db.lock_conn().await;
         conn.execute(
-            "INSERT OR REPLACE INTO fed_media (media_id, source_url, content_type, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![media_id, source_url, content_type, now_millis()],
+            "INSERT OR REPLACE INTO fed_media (media_id, source_url, content_type, filename, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![media_id, source_url, content_type, filename, now_millis()],
         )?;
         Ok(())
     }
@@ -562,13 +571,14 @@ impl FederationStore {
         let conn = self.db.lock_conn().await;
         let row = conn
             .query_row(
-                "SELECT media_id, source_url, content_type FROM fed_media WHERE media_id = ?1",
+                "SELECT media_id, source_url, content_type, filename FROM fed_media WHERE media_id = ?1",
                 params![media_id],
                 |r| {
                     Ok(FedMediaRecord {
                         media_id: r.get(0)?,
                         source_url: r.get(1)?,
                         content_type: r.get(2)?,
+                        filename: r.get(3)?,
                     })
                 },
             )
