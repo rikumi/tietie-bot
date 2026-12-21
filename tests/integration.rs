@@ -5448,6 +5448,129 @@ mod xchat_receive {
         Ok(())
     }
 
+    /// An edit event of its own, targeting `target_message_id`.
+    fn edit_event(sequence_id: &str, event_message_id: &str, target_message_id: &str, c_key: &[u8; 32]) -> Result<String> {
+        let plaintext = encode_edit_contents(&XChatEditContents {
+            target_sequence_id: None,
+            target_message_id: Some(target_message_id.to_string()),
+            updated_text: "edited".to_string(),
+        });
+        let msg_key = derive_message_key(c_key, SENDER_UID, event_message_id);
+        let encrypted = encrypt_with_secretbox(&plaintext, &msg_key)?;
+        let create_b64 = encode_message_create_event(&encrypted, "1", None, false);
+        let create = base64::engine::general_purpose::STANDARD.decode(&create_b64)?;
+        let mut detail = Vec::new();
+        w_struct(&mut detail, 1, &create);
+        let mut ev = Vec::new();
+        w_str(&mut ev, 1, sequence_id);
+        w_str(&mut ev, 2, event_message_id);
+        w_str(&mut ev, 3, SENDER_UID);
+        w_str(&mut ev, 4, CONV);
+        w_str(&mut ev, 6, "1763600000000");
+        w_struct(&mut ev, 7, &detail);
+        Ok(base64::engine::general_purpose::STANDARD.encode(ev))
+    }
+
+    #[tokio::test]
+    async fn per_message_state_is_bounded() -> Result<()> {
+        let c_key = [0x55u8; 32];
+        let (first_event, media) = image_message_event("1001", "msg-oldest", "1", &c_key)?;
+        let (last_event, _) = image_message_event("9002", "msg-newest", "1", &c_key)?;
+        let edit_old = edit_event("9003", "edit-old", "msg-oldest", &c_key)?;
+        let edit_new = edit_event("9004", "edit-new", "msg-newest", &c_key)?;
+        // Filler messages between the two, enough to push the oldest out of the
+        // bounded per-message state.
+        let filler: Vec<String> = (0..5000)
+            .map(|i| {
+                image_message_event(&format!("{}", 10_000 + i), &format!("filler-{i}"), "1", &c_key)
+                    .map(|(ev, _)| ev)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_c = Arc::clone(&calls);
+        let media_c = media.clone();
+        let bot_sk = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let pages = Arc::new(vec![
+            page(vec![], vec![], vec![]),
+            page(vec![first_event], vec![], vec![]),
+            page(filler, vec![], vec![]),
+            page(vec![last_event], vec![], vec![]),
+            page(vec![edit_old], vec![], vec![]),
+            page(vec![edit_new], vec![], vec![]),
+        ]);
+        let pages_c = Arc::clone(&pages);
+        let mock = axum::Router::new()
+            .route(
+                "/graphql/YAfk8zGqRyZoqxfpotxgLA/GetInitialXChatPageQuery",
+                axum::routing::get(move || {
+                    let calls = Arc::clone(&calls_c);
+                    let pages = Arc::clone(&pages_c);
+                    async move {
+                        let mut idx = calls.lock().await;
+                        let page = pages.get(*idx).cloned().unwrap_or_else(|| pages[0].clone());
+                        *idx += 1;
+                        axum::Json(page)
+                    }
+                }),
+            )
+            .route(
+                "/dl/{conv}/{hash}",
+                axum::routing::get(move || {
+                    let media = media_c.clone();
+                    async move { media }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+        let mut conv_keys = std::collections::HashMap::new();
+        conv_keys.insert(
+            CONV.to_string(),
+            TwitterConversationKey {
+                key: hex::encode(c_key),
+                version: "1".to_string(),
+            },
+        );
+        let cfg = TwitterConfig {
+            username: "tietie_x".to_string(),
+            auth_token: "auth-tok".to_string(),
+            ct0: "ct0".to_string(),
+            public_key_version: "1".to_string(),
+            identity_private_key: hex::encode(bot_sk.to_bytes()),
+            conversation_keys: conv_keys,
+            poll_interval_ms: Some(600_000),
+            ..Default::default()
+        };
+        let dir = tempdir()?;
+        let client = TwitterGroupClient::with_endpoints(
+            cfg,
+            "Bot".to_string(),
+            "https://bot.test".to_string(),
+            dir.path().to_path_buf(),
+            format!("http://127.0.0.1:{port}/graphql"),
+            format!("http://127.0.0.1:{port}/ton"),
+            format!("http://127.0.0.1:{port}/dl"),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        client.start(tx.clone()).await?;
+        for _ in 1..pages.len() {
+            client.poll_once(&tx).await?;
+        }
+        let mut edits = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let ClientEvent::EditMessage(m) = ev {
+                edits.push(m.message_id);
+            }
+        }
+        client.stop().await?;
+        srv.abort();
+        assert_eq!(edits, vec!["msg-newest".to_string()], "only the recent message keeps edit context");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn event_outside_the_bridged_scope_is_not_retried() -> Result<()> {
         let c_key_v2 = [0x66u8; 32];

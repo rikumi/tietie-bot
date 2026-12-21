@@ -55,6 +55,10 @@ const MAX_GIF_BYTES: usize = 15 * 1024 * 1024;
 const DEFAULT_GIF_TARGET_BYTES: usize = 1_572_864;
 const LINK_PREVIEW_MAX_HTML_BYTES: usize = 512 * 1024;
 const LINK_PREVIEW_MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Message ids kept for reply quotes, edits, reactions and reply previews.
+/// Every processed message would otherwise stay in memory for the life of
+/// the process.
+const MAX_TRACKED_MESSAGES: usize = 5000;
 const MAX_PENDING_EVENTS: usize = 256;
 const MAX_EVENT_RETRIES: u32 = 12;
 
@@ -157,6 +161,10 @@ struct InnerState {
     msg_by_seq: HashMap<String, String>,
     quote_by_msg: HashMap<String, (String, String)>,
     edit_ctx_by_msg: HashMap<String, EditContext>,
+    /// Message ids in the order they were first tracked, oldest first, so the
+    /// per-message maps above can drop the oldest together.
+    tracked_message_ids: VecDeque<String>,
+    tracked_message_set: HashSet<String>,
     outgoing_reactions: HashMap<String, HashSet<String>>,
     pending_events: VecDeque<PendingEvent>,
     /// Events dropped because `pending_events` was full, reported once per page.
@@ -243,6 +251,8 @@ impl TwitterGroupClient {
             msg_by_seq: HashMap::new(),
             quote_by_msg: HashMap::new(),
             edit_ctx_by_msg: HashMap::new(),
+            tracked_message_ids: VecDeque::new(),
+            tracked_message_set: HashSet::new(),
             outgoing_reactions: HashMap::new(),
             pending_events: VecDeque::new(),
             pending_overflow_dropped: 0,
@@ -726,6 +736,7 @@ impl TwitterGroupClient {
             if !ev.sequence_id.is_empty() {
                 advance_seq(&mut guard.max_sequence_id, &ev.sequence_id);
                 if !ev.message_id.is_empty() && ev.message_id != ev.sequence_id {
+                    track_message(&mut guard, &ev.message_id);
                     guard
                         .seq_by_msg
                         .insert(ev.message_id.clone(), ev.sequence_id.clone());
@@ -983,6 +994,7 @@ impl TwitterGroupClient {
                     .get(uid)
                     .and_then(|x| x.name.clone().or_else(|| x.screen_name.clone()))
             });
+            track_message(&mut guard, &ev.message_id);
             guard
                 .quote_by_msg
                 .insert(ev.message_id.clone(), (ev.sender_id.clone(), trimmed_text.clone()));
@@ -1029,16 +1041,23 @@ impl TwitterGroupClient {
             user_name_replied: reply_name,
             ..Default::default()
         };
-        self.inner.lock().await.edit_ctx_by_msg.insert(
-            ev.message_id.clone(),
-            EditContext {
-                sender_id: ev.sender_id,
-                bridging_prefix: first_prefix,
-                media_bridging_prefix: first_media_prefix,
-                media: first_media,
-                link_suffix: String::new(),
-            },
-        );
+        {
+            let mut guard = self.inner.lock().await;
+            track_message(&mut guard, &ev.message_id);
+            guard.edit_ctx_by_msg.insert(
+                ev.message_id.clone(),
+                EditContext {
+                    sender_id: ev.sender_id,
+                    bridging_prefix: first_prefix,
+                    media_bridging_prefix: first_media_prefix,
+                    media: first_media.map(|m| GenericMedia {
+                        raw_data: None,
+                        ..m
+                    }),
+                    link_suffix: String::new(),
+                },
+            );
+        }
         let _ = tx.send(ClientEvent::Message(gm));
         EventOutcome::Handled
     }
@@ -1555,6 +1574,7 @@ impl TwitterGroupClient {
                 .filter(|s| !s.is_empty())
             {
                 mark_processed(&mut guard, seq);
+                track_message(&mut guard, &returned_id);
                 guard.seq_by_msg.insert(returned_id.clone(), seq.to_string());
                 guard.msg_by_seq.insert(seq.to_string(), returned_id.clone());
             }
@@ -1947,6 +1967,7 @@ impl GenericClient for TwitterGroupClient {
 
         {
             let mut guard = self.inner.lock().await;
+            track_message(&mut guard, &returned_id);
             guard
                 .quote_by_msg
                 .insert(returned_id.clone(), (self_uid.clone(), text.clone()));
@@ -2262,6 +2283,26 @@ fn mark_event_processed(guard: &mut InnerState, ev: &DecodedXChatEvent) {
     mark_processed(guard, &key);
     if !ev.message_id.is_empty() {
         mark_processed(guard, &ev.message_id);
+    }
+}
+
+/// Record a message id in the per-message maps and drop the oldest entries
+/// once the bound is reached, so the maps stay proportional to recent traffic.
+fn track_message(guard: &mut InnerState, message_id: &str) {
+    if message_id.is_empty() || !guard.tracked_message_set.insert(message_id.to_string()) {
+        return;
+    }
+    guard.tracked_message_ids.push_back(message_id.to_string());
+    while guard.tracked_message_ids.len() > MAX_TRACKED_MESSAGES {
+        let Some(old) = guard.tracked_message_ids.pop_front() else {
+            break;
+        };
+        guard.tracked_message_set.remove(&old);
+        guard.quote_by_msg.remove(&old);
+        guard.edit_ctx_by_msg.remove(&old);
+        if let Some(seq) = guard.seq_by_msg.remove(&old) {
+            guard.msg_by_seq.remove(&seq);
+        }
     }
 }
 
