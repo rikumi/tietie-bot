@@ -1119,6 +1119,8 @@ async fn discord_clients_parsing_kicked_and_rest() -> Result<()> {
 
     let sent_payloads = Arc::new(Mutex::new(Vec::<Value>::new()));
     let sp = Arc::clone(&sent_payloads);
+    let interaction_payloads = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let ip = Arc::clone(&interaction_payloads);
     let mock_dc = axum::Router::new()
         .route(
             "/channels/{id}/messages",
@@ -1141,8 +1143,94 @@ async fn discord_clients_parsing_kicked_and_rest() -> Result<()> {
                 }
                 (
                     StatusCode::OK,
-                    axum::Json(json!({ "id": id, "name": "general" })),
+                    axum::Json(json!({
+                        "id": id,
+                        "guild_id": "287149539822141441",
+                        "name": "general"
+                    })),
                 )
+            }),
+        )
+        .route(
+            "/guilds/{gid}/application-command-index",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "application_commands": [
+                        {
+                            "id": "1550664425512632353",
+                            "type": 1,
+                            "application_id": "287174051095642122",
+                            "guild_id": "287149539822141441",
+                            "version": "1550664425512632359",
+                            "name": "list",
+                            "options": [{ "type": 3, "name": "group", "required": false }],
+                            "integration_types": [0]
+                        },
+                        {
+                            "id": "1550664425512632350",
+                            "type": 1,
+                            "application_id": "287174051095642122",
+                            "guild_id": "287149539822141441",
+                            "version": "1550664425512632356",
+                            "name": "msg",
+                            "options": [
+                                { "type": 3, "name": "username", "required": true },
+                                { "type": 3, "name": "message", "required": true }
+                            ]
+                        },
+                        {
+                            "id": "1550664425512632399",
+                            "type": 1,
+                            "application_id": "287174051095642122",
+                            "guild_id": "287149539822141441",
+                            "version": "1550664425512632400",
+                            "name": "role",
+                            "options": [
+                                {
+                                    "type": 1,
+                                    "name": "add",
+                                    "options": [
+                                        { "type": 3, "name": "target", "required": true },
+                                        { "type": 4, "name": "level", "required": false }
+                                    ]
+                                }
+                            ]
+                        },
+                        {
+                            "id": "9990001",
+                            "type": 1,
+                            "application_id": "8880001",
+                            "version": "9990002",
+                            "name": "ping",
+                            "options": []
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/interactions",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let store = Arc::clone(&ip);
+                async move {
+                    // Simulate Discord rejecting guild-scoped commands that omit data.guild_id with code 10005
+                    let cmd_has_guild = body
+                        .pointer("/data/application_command/guild_id")
+                        .and_then(|v| v.as_str())
+                        .is_some();
+                    let data_has_guild = body
+                        .pointer("/data/guild_id")
+                        .and_then(|v| v.as_str())
+                        .is_some();
+                    if cmd_has_guild && !data_has_guild {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(json!({ "code": 10005, "message": "Unknown Integration" })),
+                        );
+                    }
+                    store.lock().await.push(body);
+                    (StatusCode::NO_CONTENT, axum::Json(Value::Null))
+                }
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1184,6 +1272,45 @@ async fn discord_clients_parsing_kicked_and_rest() -> Result<()> {
     assert!(!dc.is_possibly_kicked_error(&err_50013));
     assert!(dc.verify_removed_from_chat("403chan", &err_50001).await);
     assert!(!dc.verify_removed_from_chat("12345", &err_50001).await);
+
+    // Bridged command forwarding to other Discord bots:
+    // 1. Guild-scoped /list must populate data.guild_id (falls back to GET channels/{id} when guild cache is cold)
+    dc.call_other_bot_command("/list", "12345").await?;
+    // 2. Multi-word trailing string option (/msg Steve hello world!) keeps all words
+    dc.call_other_bot_command("/msg Steve hello world!", "12345")
+        .await?;
+    // 3. Subcommand with typed integer option
+    dc.call_other_bot_command("/role add admin 42", "12345")
+        .await?;
+    // 4. Global command without command.guild_id omits data.guild_id
+    dc.call_other_bot_command("/ping", "12345").await?;
+
+    let interactions = interaction_payloads.lock().await;
+    assert_eq!(interactions.len(), 4);
+    assert_eq!(interactions[0]["data"]["name"], "list");
+    assert_eq!(interactions[0]["data"]["guild_id"], "287149539822141441");
+    assert_eq!(interactions[0]["analytics_location"], "slash_ui");
+    assert_eq!(
+        interactions[1]["data"]["options"],
+        json!([
+            { "type": 3, "name": "username", "value": "Steve" },
+            { "type": 3, "name": "message", "value": "hello world!" }
+        ])
+    );
+    assert_eq!(
+        interactions[2]["data"]["options"],
+        json!([{
+            "type": 1,
+            "name": "add",
+            "options": [
+                { "type": 3, "name": "target", "value": "admin" },
+                { "type": 4, "name": "level", "value": 42 }
+            ]
+        }])
+    );
+    assert_eq!(interactions[3]["data"]["name"], "ping");
+    assert!(interactions[3]["data"].get("guild_id").is_none());
+    drop(interactions);
 
     let dir = tempdir()?;
     let db = Database::open(dir.path().join("dcb.db"))?;

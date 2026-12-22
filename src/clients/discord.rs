@@ -27,6 +27,7 @@ const GATEWAY_CAPABILITIES: u64 = 30_717;
 const NON_RECOVERABLE_CODES: &[u16] = &[4004, 4010, 4011, 4012, 4013, 4014];
 const SPAM_MODE_INTERVAL: Duration = Duration::from_secs(3);
 const SPAM_MODE_COUNT: u32 = 10;
+const DISCORD_MSG_FLAG_LOADING: u64 = 1 << 7;
 
 pub fn convert_discord_message(text: &str) -> String {
     static RTL_RE: OnceLock<Regex> = OnceLock::new();
@@ -493,19 +494,31 @@ impl GenericClient for DiscordUserBotClient {
                                                     reconnect_attempts = 0;
                                                     tracing::info!("[DiscordUserBotClient] Session resumed");
                                                 }
-                                                "GUILD_CREATE" | "GUILD_UPDATE" => {
+                                                "GUILD_CREATE" => {
                                                     if let Some(id) = d.get("id").and_then(|v| v.as_str()) {
                                                         runner.guilds.lock().await.insert(id.to_string(), d.clone());
                                                     }
-                                                    if t == "GUILD_CREATE" {
-                                                        let self_uid = runner.self_user_id.lock().await.clone();
-                                                        let self_opt = if self_uid.is_empty() { None } else { Some(self_uid.as_str()) };
-                                                        emit_discord_guild_members(
-                                                            "discord",
-                                                            d,
-                                                            self_opt,
-                                                            &tx,
-                                                        );
+                                                    let self_uid = runner.self_user_id.lock().await.clone();
+                                                    let self_opt = if self_uid.is_empty() { None } else { Some(self_uid.as_str()) };
+                                                    emit_discord_guild_members(
+                                                        "discord",
+                                                        d,
+                                                        self_opt,
+                                                        &tx,
+                                                    );
+                                                }
+                                                "GUILD_UPDATE" => {
+                                                    if let Some(id) = d.get("id").and_then(|v| v.as_str()) {
+                                                        let mut guilds = runner.guilds.lock().await;
+                                                        if let (Some(Value::Object(existing)), Some(updates)) =
+                                                            (guilds.get_mut(id), d.as_object())
+                                                        {
+                                                            for (k, v) in updates {
+                                                                existing.insert(k.clone(), v.clone());
+                                                            }
+                                                        } else {
+                                                            guilds.insert(id.to_string(), d.clone());
+                                                        }
                                                     }
                                                 }
                                                 "GUILD_DELETE" => {
@@ -588,7 +601,17 @@ impl GenericClient for DiscordUserBotClient {
                                                             continue;
                                                         }
                                                     }
+                                                    let flags = d.get("flags").and_then(|v| v.as_u64()).unwrap_or(0);
                                                     let gm = runner.transform_message(d);
+                                                    // Deferred slash-command placeholders arrive with LOADING flag and empty body;
+                                                    // wait for the subsequent MESSAGE_UPDATE carrying the actual bot reply.
+                                                    if (flags & DISCORD_MSG_FLAG_LOADING) != 0
+                                                        && gm.text.trim().is_empty()
+                                                        && gm.media.is_none()
+                                                        && gm.extra_media.is_empty()
+                                                    {
+                                                        continue;
+                                                    }
                                                     if let Some(first_hit) = runner.check_spam(&gm.chat_id).await {
                                                         if first_hit {
                                                             let _ = tx.send(ClientEvent::BotMessage(MessageToSend {
@@ -608,7 +631,9 @@ impl GenericClient for DiscordUserBotClient {
                                                             continue;
                                                         }
                                                         let gm = runner.transform_message(d);
-                                                        let _ = tx.send(if d.get("interaction").is_some() {
+                                                        let is_interaction_reply = d.get("interaction").is_some()
+                                                            || d.get("interaction_metadata").is_some();
+                                                        let _ = tx.send(if is_interaction_reply {
                                                             ClientEvent::Message(gm)
                                                         } else {
                                                             ClientEvent::EditMessage(gm)
@@ -894,17 +919,34 @@ impl GenericClient for DiscordUserBotClient {
         if self.token.trim().is_empty() {
             return Ok(());
         }
-        let guild_id = {
+        let mut guild_id = {
             let guilds = self.guilds.lock().await;
             guilds
                 .iter()
                 .find(|(_, g)| {
-                    g.get("channels")
-                        .and_then(|c| c.as_array())
-                        .is_some_and(|cs| cs.iter().any(|c| c.get("id").and_then(|v| v.as_str()) == Some(chat_id)))
+                    ["channels", "threads"].iter().any(|field| {
+                        g.get(*field)
+                            .and_then(|c| c.as_array())
+                            .is_some_and(|cs| {
+                                cs.iter()
+                                    .any(|c| c.get("id").and_then(|v| v.as_str()) == Some(chat_id))
+                            })
+                    })
                 })
                 .map(|(id, _)| id.clone())
         };
+        if guild_id.is_none() {
+            if let Ok(ch) = self
+                .rest_json(reqwest::Method::GET, &format!("channels/{chat_id}"), None)
+                .await
+            {
+                guild_id = ch
+                    .get("guild_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+            }
+        }
         let Some(guild_id) = guild_id else {
             return Ok(());
         };
@@ -916,37 +958,61 @@ impl GenericClient for DiscordUserBotClient {
             )
             .await?;
         let mut parts = text.trim_start_matches('/').split_whitespace();
-        let Some(command_name) = parts.next() else {
+        let Some(raw_cmd_name) = parts.next() else {
             return Ok(());
         };
+        let command_name = raw_cmd_name.split('@').next().unwrap_or(raw_cmd_name);
+        if command_name.is_empty() {
+            return Ok(());
+        }
         let args: Vec<&str> = parts.collect();
         let command = index
             .pointer("/application_commands")
             .and_then(|v| v.as_array())
             .and_then(|cmds| {
-                cmds.iter()
-                    .find(|c| c.get("name").and_then(|v| v.as_str()) == Some(command_name))
+                cmds.iter().find(|c| {
+                    let is_chat_input = c.get("type").and_then(|v| v.as_i64()).unwrap_or(1) == 1;
+                    if !is_chat_input {
+                        return false;
+                    }
+                    let name_matches = c
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(command_name));
+                    let default_matches = c
+                        .get("name_default")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(command_name));
+                    name_matches || default_matches
+                })
             })
             .cloned();
         let Some(command) = command else {
             return Ok(());
         };
-        let options = command
-            .get("options")
-            .and_then(|v| v.as_array())
-            .map(|opts| {
-                opts.iter()
-                    .zip(args.iter())
-                    .map(|(opt, value)| {
-                        json!({
-                            "type": opt.get("type").and_then(|v| v.as_i64()).unwrap_or(3),
-                            "name": opt.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-                            "value": value,
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let options = build_discord_interaction_options(&command, &args);
+        let mut data = json!({
+            "version": command.get("version"),
+            "id": command.get("id"),
+            "name": command
+                .get("name_default")
+                .or_else(|| command.get("name")),
+            "type": command.get("type").and_then(|v| v.as_i64()).unwrap_or(1),
+            "options": options,
+            "application_command": command,
+            "attachments": [],
+        });
+        // Guild-scoped application commands MUST carry `data.guild_id` in POST /interactions;
+        // omitting it causes Discord to fail with HTTP 400 code 10005 (Unknown Integration).
+        if let Some(cmd_guild_id) = command
+            .get("guild_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("guild_id".to_string(), json!(cmd_guild_id));
+            }
+        }
         let body = json!({
             "type": 2,
             "application_id": command.get("application_id"),
@@ -958,21 +1024,94 @@ impl GenericClient for DiscordUserBotClient {
                 .await
                 .clone()
                 .unwrap_or_else(generate_snowflake_nonce),
-            "data": {
-                "version": command.get("version"),
-                "id": command.get("id"),
-                "name": command.get("name"),
-                "type": command.get("type").and_then(|v| v.as_i64()).unwrap_or(1),
-                "options": options,
-                "application_command": command,
-                "attachments": [],
-            },
+            "data": data,
             "nonce": generate_snowflake_nonce(),
+            "analytics_location": "slash_ui",
         });
         self.rest_json(reqwest::Method::POST, "interactions", Some(&body))
             .await?;
         Ok(())
     }
+}
+
+fn coerce_discord_option_value(opt_type: i64, raw: &str) -> Value {
+    match opt_type {
+        4 => raw
+            .parse::<i64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| Value::String(raw.to_string())),
+        5 => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Value::Bool(true),
+            "false" | "0" | "no" => Value::Bool(false),
+            _ => Value::String(raw.to_string()),
+        },
+        10 => raw
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::String(raw.to_string())),
+        _ => Value::String(raw.to_string()),
+    }
+}
+
+fn map_discord_value_options(opts: &[Value], args: &[&str]) -> Vec<Value> {
+    if opts.is_empty() || args.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (idx, opt) in opts.iter().enumerate() {
+        if idx >= args.len() {
+            break;
+        }
+        let opt_type = opt.get("type").and_then(|v| v.as_i64()).unwrap_or(3);
+        let opt_name = opt.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if opt_name.is_empty() {
+            continue;
+        }
+        // For the last string option, join all remaining whitespace-separated tokens so
+        // commands like `/msg player hello world` or `/execute say hi there` keep full text.
+        let value = if idx + 1 == opts.len() && opt_type == 3 && args.len() > opts.len() {
+            Value::String(args[idx..].join(" "))
+        } else {
+            coerce_discord_option_value(opt_type, args[idx])
+        };
+        out.push(json!({
+            "type": opt_type,
+            "name": opt_name,
+            "value": value,
+        }));
+    }
+    out
+}
+
+fn build_discord_interaction_options(command: &Value, args: &[&str]) -> Vec<Value> {
+    let Some(opts) = command.get("options").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    if opts.is_empty() || args.is_empty() {
+        return Vec::new();
+    }
+    // Support subcommands (type 1) if the first argument matches a subcommand option
+    if let Some(sub) = opts.iter().find(|o| {
+        o.get("type").and_then(|v| v.as_i64()) == Some(1)
+            && o.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(args[0]))
+    }) {
+        let sub_name = sub.get("name").and_then(|v| v.as_str()).unwrap_or(args[0]);
+        let sub_opts = sub
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|inner| map_discord_value_options(inner, &args[1..]))
+            .unwrap_or_default();
+        return vec![json!({
+            "type": 1,
+            "name": sub_name,
+            "options": sub_opts,
+        })];
+    }
+    map_discord_value_options(opts, args)
 }
 
 const DISCORD_PERM_ADMINISTRATOR: u64 = 1 << 3;
