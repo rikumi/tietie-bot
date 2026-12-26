@@ -17,6 +17,7 @@ futures-util = "0.3"
 hex = "0.4"
 hkdf = "0.12"
 imagesize = "0.13"
+matrix-sdk = { version = "0.21", default-features = false, features = ["rustls-aws-lc-rs"] }
 mime_guess = "2"
 p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "jwk"] }
 poly1305 = "0.8"
