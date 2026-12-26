@@ -1,11 +1,10 @@
 use axum::extract::{OriginalUri, Path, State};
-use axum::http::{HeaderMap, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, Method};
+use axum::response::Response;
 use axum::routing::{get, MethodRouter};
-use axum::Json;
 
 use crate::clients::matrix::federation::signing::pct_decode;
-use crate::server::routes::helpers::{matrix_error, verify_federation_request};
+use crate::server::routes::helpers::{federation_json_result, verify_federation_request};
 use crate::server::ServerState;
 
 pub const ROUTE: &str = "/_matrix/federation/v1/backfill/{room_id}";
@@ -44,8 +43,5 @@ async fn handler(
             }
         }
     }
-    match fed.get_backfill_response(&room_id, &v_ids, limit).await {
-        Ok(res) => Json(res).into_response(),
-        Err(err) => matrix_error(StatusCode::INTERNAL_SERVER_ERROR, "M_UNKNOWN", err.to_string()),
-    }
+    federation_json_result(fed.get_backfill_response(&room_id, &v_ids, limit).await)
 }

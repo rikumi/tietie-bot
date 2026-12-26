@@ -1,11 +1,10 @@
 use axum::extract::{OriginalUri, Query, State};
-use axum::http::{HeaderMap, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, Method};
+use axum::response::Response;
 use axum::routing::{get, MethodRouter};
-use axum::Json;
 use serde::Deserialize;
 
-use crate::server::routes::helpers::{matrix_error, verify_federation_request};
+use crate::server::routes::helpers::{federation_opt_json_result, verify_federation_request};
 use crate::server::ServerState;
 
 pub const ROUTE: &str = "/_matrix/federation/v1/query/profile";
@@ -31,12 +30,9 @@ async fn handler(
             Ok(ok) => ok,
             Err(resp) => return resp,
         };
-    match fed
-        .get_profile_response(&query.user_id, query.field.as_deref())
-        .await
-    {
-        Ok(Some(profile)) => Json(profile).into_response(),
-        Ok(None) => matrix_error(StatusCode::NOT_FOUND, "M_NOT_FOUND", "User not found"),
-        Err(err) => matrix_error(StatusCode::INTERNAL_SERVER_ERROR, "M_UNKNOWN", err.to_string()),
-    }
+    federation_opt_json_result(
+        fed.get_profile_response(&query.user_id, query.field.as_deref())
+            .await,
+        "User not found",
+    )
 }

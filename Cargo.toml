@@ -26,6 +26,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "mul
 rquickjs = { version = "0.9", features = ["futures", "loader", "parallel"] }
 ruma-common = { version = "0.21", features = ["rand", "compat-server-signing-key-version"] }
 ruma-events = "0.36"
+ruma-federation-api = { version = "0.17", features = ["client", "server", "compat-optional-txn-pdus"] }
 ruma-signatures = "0.23"
 ruma-state-res = "0.19"
 rusqlite = { version = "0.32", features = ["bundled"] }

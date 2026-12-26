@@ -5,7 +5,20 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
+use ruma_common::{OwnedEventId, OwnedMxcUri};
+use ruma_events::reaction::ReactionEventContent;
+use ruma_events::relation::{Annotation, InReplyTo, Reply};
+use ruma_events::room::message::{
+    AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent,
+    ImageMessageEventContent, MessageType, Relation, ReplacementMetadata, RoomMessageEventContent,
+    VideoInfo, VideoMessageEventContent,
+};
+use ruma_events::room::redaction::RoomRedactionEventContent;
+use ruma_events::room::ImageInfo;
+use ruma_events::sticker::StickerEventContent;
+use ruma_events::StaticEventContent;
 use scraper::Html;
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex, Notify};
 use uuid::Uuid;
@@ -1257,58 +1270,206 @@ fn extract_sticker_emoji(body: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-fn build_matrix_media_event_content(
+fn serialize_tietie_event<T: StaticEventContent + Serialize>(content: &T) -> (&'static str, Value) {
+    let mut val = serde_json::to_value(content).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("mx.rkm.tietie-bot.message".to_string(), json!(true));
+    }
+    (T::TYPE, val)
+}
+
+fn try_event_id(id: &str) -> Option<OwnedEventId> {
+    OwnedEventId::try_from(id).ok()
+}
+
+fn attach_reply_fallback(val: &mut Value, reply_to: Option<&str>) {
+    if let Some(replied) = reply_to.filter(|s| !s.is_empty()) {
+        if val.get("m.relates_to").is_none() {
+            val["m.relates_to"] = json!({ "m.in_reply_to": { "event_id": replied } });
+        }
+    }
+}
+
+pub(crate) fn build_matrix_media_event_content(
     media: &GenericMedia,
     mxc_uri: &str,
     resolved_mime_override: Option<&str>,
     resolved_size_override: Option<u64>,
+    reply_to: Option<&str>,
 ) -> (&'static str, Value) {
     let mime = resolved_mime_override
         .map(|s| s.split(';').next().unwrap_or(s).trim())
         .filter(|s| !s.is_empty() && *s != "application/octet-stream")
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| media.resolved_mime_type());
-    let matrix_type = match media.media_type {
-        MediaType::Sticker if !mime.starts_with("image/") => "video",
-        MediaType::Sticker => "sticker",
-        MediaType::Photo => "image",
-        MediaType::Video => "video",
-        MediaType::File if mime.starts_with("audio/") => "audio",
-        MediaType::File => "file",
-    };
-    let ev_type = if matrix_type == "sticker" {
-        "m.sticker"
-    } else {
-        "m.room.message"
-    };
     let filename = media.resolved_filename();
     let size = if media.size > 0 {
         Some(media.size)
     } else {
         resolved_size_override.filter(|&s| s > 0)
     };
-    let mut info = serde_json::Map::new();
-    info.insert("mimetype".to_string(), json!(mime));
-    if let Some(sz) = size {
-        info.insert("size".to_string(), json!(sz));
+    let mxc = OwnedMxcUri::from(mxc_uri);
+    let reply_id = reply_to.and_then(try_event_id);
+
+    let (ev_type, mut val) = match media.media_type {
+        MediaType::Sticker if mime.starts_with("image/") => {
+            let mut info = ImageInfo::new();
+            info.mimetype = Some(mime);
+            info.size = size.and_then(|s| s.try_into().ok());
+            info.width = media.width.map(Into::into);
+            info.height = media.height.map(Into::into);
+            let mut sticker = StickerEventContent::new(filename, info, mxc);
+            sticker.relates_to = reply_id.map(|id| Relation::Reply(Reply::new(InReplyTo::new(id))));
+            serialize_tietie_event(&sticker)
+        }
+        MediaType::Photo => {
+            let mut info = ImageInfo::new();
+            info.mimetype = Some(mime);
+            info.size = size.and_then(|s| s.try_into().ok());
+            info.width = media.width.map(Into::into);
+            info.height = media.height.map(Into::into);
+            let mut img = ImageMessageEventContent::plain(filename.clone(), mxc);
+            img.filename = Some(filename);
+            img.info = Some(Box::new(info));
+            let mut msg = RoomMessageEventContent::new(MessageType::Image(img));
+            msg.relates_to = reply_id.map(|id| Relation::Reply(Reply::new(InReplyTo::new(id))));
+            serialize_tietie_event(&msg)
+        }
+        MediaType::Video | MediaType::Sticker => {
+            let mut info = VideoInfo::new();
+            info.mimetype = Some(mime);
+            info.size = size.and_then(|s| s.try_into().ok());
+            info.width = media.width.map(Into::into);
+            info.height = media.height.map(Into::into);
+            let mut vid = VideoMessageEventContent::plain(filename.clone(), mxc);
+            vid.filename = Some(filename);
+            vid.info = Some(Box::new(info));
+            let mut msg = RoomMessageEventContent::new(MessageType::Video(vid));
+            msg.relates_to = reply_id.map(|id| Relation::Reply(Reply::new(InReplyTo::new(id))));
+            serialize_tietie_event(&msg)
+        }
+        MediaType::File if mime.starts_with("audio/") => {
+            let mut info = AudioInfo::new();
+            info.mimetype = Some(mime);
+            info.size = size.and_then(|s| s.try_into().ok());
+            let mut audio = AudioMessageEventContent::plain(filename.clone(), mxc);
+            audio.filename = Some(filename);
+            audio.info = Some(Box::new(info));
+            let mut msg = RoomMessageEventContent::new(MessageType::Audio(audio));
+            msg.relates_to = reply_id.map(|id| Relation::Reply(Reply::new(InReplyTo::new(id))));
+            serialize_tietie_event(&msg)
+        }
+        MediaType::File => {
+            let mut info = FileInfo::new();
+            info.mimetype = Some(mime);
+            info.size = size.and_then(|s| s.try_into().ok());
+            let mut file = FileMessageEventContent::plain(filename.clone(), mxc);
+            file.filename = Some(filename);
+            file.info = Some(Box::new(info));
+            let mut msg = RoomMessageEventContent::new(MessageType::File(file));
+            msg.relates_to = reply_id.map(|id| Relation::Reply(Reply::new(InReplyTo::new(id))));
+            serialize_tietie_event(&msg)
+        }
+    };
+    attach_reply_fallback(&mut val, reply_to);
+    (ev_type, val)
+}
+
+fn make_room_text_message(
+    text: &str,
+    entities: Option<&[GenericMessageEntity]>,
+) -> RoomMessageEventContent {
+    match entities {
+        Some(ents) => RoomMessageEventContent::text_html(text, render_entities_to_html(ents, text)),
+        None => RoomMessageEventContent::text_plain(text),
     }
-    if let Some(w) = media.width {
-        info.insert("w".to_string(), json!(w));
+}
+
+pub(crate) fn build_matrix_text_event_content(
+    text: &str,
+    entities: Option<&[GenericMessageEntity]>,
+    reply_to: Option<&str>,
+) -> (&'static str, Value) {
+    let mut msg = make_room_text_message(text, entities);
+    if let Some(id) = reply_to.and_then(try_event_id) {
+        msg.relates_to = Some(Relation::Reply(Reply::new(InReplyTo::new(id))));
     }
-    if let Some(h) = media.height {
-        info.insert("h".to_string(), json!(h));
+    let (ev_type, mut val) = serialize_tietie_event(&msg);
+    attach_reply_fallback(&mut val, reply_to);
+    (ev_type, val)
+}
+
+pub(crate) fn build_matrix_edit_event_content(
+    target_event_id: &str,
+    new_text: &str,
+    new_entities: Option<&[GenericMessageEntity]>,
+) -> (&'static str, Value) {
+    let new_msg = make_room_text_message(new_text, new_entities);
+    if let Some(target_id) = try_event_id(target_event_id) {
+        let replacement = new_msg.make_replacement(ReplacementMetadata::new(target_id, None));
+        let (ev_type, mut val) = serialize_tietie_event(&replacement);
+        if let Some(inner) = val.get_mut("m.new_content").and_then(|v| v.as_object_mut()) {
+            inner.insert("mx.rkm.tietie-bot.message".to_string(), json!(true));
+        }
+        (ev_type, val)
+    } else {
+        let (_, new_val) = serialize_tietie_event(&new_msg);
+        let fallback = match new_entities {
+            Some(ents) => RoomMessageEventContent::text_html(
+                format!("* {new_text}"),
+                format!("* {}", render_entities_to_html(ents, new_text)),
+            ),
+            None => RoomMessageEventContent::text_plain(format!("* {new_text}")),
+        };
+        let (ev_type, mut val) = serialize_tietie_event(&fallback);
+        val["m.new_content"] = new_val;
+        val["m.relates_to"] = json!({ "rel_type": "m.replace", "event_id": target_event_id });
+        (ev_type, val)
     }
-    let mut content = json!({
-        "body": filename,
-        "msgtype": format!("m.{matrix_type}"),
-        "url": mxc_uri,
-        "info": Value::Object(info),
-        "mx.rkm.tietie-bot.message": true,
-    });
-    if matrix_type != "sticker" {
-        content["filename"] = json!(filename);
+}
+
+pub(crate) fn build_matrix_reaction_event_content(
+    target_event_id: &str,
+    emoji: &str,
+) -> (&'static str, Value) {
+    if let Some(target_id) = try_event_id(target_event_id) {
+        let react = ReactionEventContent::new(Annotation::new(target_id, emoji.to_string()));
+        serialize_tietie_event(&react)
+    } else {
+        (
+            ReactionEventContent::TYPE,
+            json!({
+                "m.relates_to": {
+                    "rel_type": "m.annotation",
+                    "event_id": target_event_id,
+                    "key": emoji,
+                },
+                "mx.rkm.tietie-bot.message": true,
+            }),
+        )
     }
-    (ev_type, content)
+}
+
+pub(crate) fn build_matrix_redaction_event_content(
+    target_event_id: &str,
+    reason: Option<&str>,
+) -> (&'static str, Value) {
+    if let Some(target_id) = try_event_id(target_event_id) {
+        let mut content = RoomRedactionEventContent::new_v11(target_id);
+        if let Some(r) = reason {
+            content = content.with_reason(r.to_string());
+        }
+        (
+            RoomRedactionEventContent::TYPE,
+            serde_json::to_value(&content).unwrap_or_else(|_| json!({ "redacts": target_event_id })),
+        )
+    } else {
+        let mut content = json!({ "redacts": target_event_id });
+        if let Some(r) = reason {
+            content["reason"] = json!(r);
+        }
+        (RoomRedactionEventContent::TYPE, content)
+    }
 }
 
 impl MatrixUserBotClient {
@@ -1768,18 +1929,18 @@ impl GenericClient for MatrixUserBotClient {
                             Err(_) => self.upload_media_to_mxc(media).await,
                         };
                         if let Ok((mxc_uri, uploaded_mime, uploaded_size)) = mxc_res {
-                            let (ev_type, mut media_content) = build_matrix_media_event_content(
+                            let media_reply = if idx == 0 && !has_extra_text {
+                                message.message_id_replied.as_deref()
+                            } else {
+                                None
+                            };
+                            let (ev_type, media_content) = build_matrix_media_event_content(
                                 media,
                                 &mxc_uri,
                                 Some(&uploaded_mime),
                                 (uploaded_size > 0).then_some(uploaded_size),
+                                media_reply,
                             );
-                            if idx == 0 && !has_extra_text {
-                                if let Some(replied) = &message.message_id_replied {
-                                    media_content["m.relates_to"] =
-                                        json!({ "m.in_reply_to": { "event_id": replied } });
-                                }
-                            }
                             match self
                                 .send_event_with_auth_retry(
                                     &custom_puppet.base_url,
@@ -1856,26 +2017,17 @@ impl GenericClient for MatrixUserBotClient {
                             (text_with_media_prefix, entities_with_media_prefix)
                         };
 
-                        let mut text_content = json!({
-                            "body": puppet_text,
-                            "msgtype": "m.text",
-                            "mx.rkm.tietie-bot.message": true,
-                        });
-                        if let Some(ents) = &puppet_entities {
-                            text_content["format"] = json!("org.matrix.custom.html");
-                            text_content["formatted_body"] =
-                                json!(render_entities_to_html(ents, &puppet_text));
-                        }
-                        if let Some(replied) = &message.message_id_replied {
-                            text_content["m.relates_to"] =
-                                json!({ "m.in_reply_to": { "event_id": replied } });
-                        }
+                        let (text_ev_type, text_content) = build_matrix_text_event_content(
+                            &puppet_text,
+                            puppet_entities.as_deref(),
+                            message.message_id_replied.as_deref(),
+                        );
                         match self
                             .send_event_with_auth_retry(
                                 &custom_puppet.base_url,
                                 &custom_puppet.access_token,
                                 &message.chat_id,
-                                "m.room.message",
+                                text_ev_type,
                                 &text_content,
                             )
                             .await
@@ -1967,22 +2119,23 @@ impl GenericClient for MatrixUserBotClient {
                         )
                         .await;
                     if let Ok(mxc_uri) = mxc_res {
-                        let (_, mut media_content) = build_matrix_media_event_content(
+                        let media_reply = if idx == 0 && !has_extra_text {
+                            message.message_id_replied.as_deref()
+                        } else {
+                            None
+                        };
+                        let (ev_type, media_content) = build_matrix_media_event_content(
                             media,
                             &mxc_uri,
                             Some(&resolved_mime),
                             None,
+                            media_reply,
                         );
-                        if idx == 0 && !has_extra_text {
-                            if let Some(replied) = &message.message_id_replied {
-                                media_content["m.relates_to"] =
-                                    json!({ "m.in_reply_to": { "event_id": replied } });
-                            }
-                        }
                         match fed
-                            .send_puppet_message(
+                            .send_puppet_event(
                                 &message.chat_id,
                                 &puppet_input,
+                                ev_type,
                                 media_content,
                                 via.as_deref(),
                                 Some(self.make_invite_callback()),
@@ -2045,24 +2198,16 @@ impl GenericClient for MatrixUserBotClient {
                         (text_with_media_prefix, entities_with_media_prefix)
                     };
 
-                    let mut text_content = json!({
-                        "body": puppet_text,
-                        "msgtype": "m.text",
-                        "mx.rkm.tietie-bot.message": true,
-                    });
-                    if let Some(ents) = &puppet_entities {
-                        text_content["format"] = json!("org.matrix.custom.html");
-                        text_content["formatted_body"] =
-                            json!(render_entities_to_html(ents, &puppet_text));
-                    }
-                    if let Some(replied) = &message.message_id_replied {
-                        text_content["m.relates_to"] =
-                            json!({ "m.in_reply_to": { "event_id": replied } });
-                    }
+                    let (text_ev_type, text_content) = build_matrix_text_event_content(
+                        &puppet_text,
+                        puppet_entities.as_deref(),
+                        message.message_id_replied.as_deref(),
+                    );
                     match fed
-                        .send_puppet_message(
+                        .send_puppet_event(
                             &message.chat_id,
                             &puppet_input,
+                            text_ev_type,
                             text_content,
                             via.as_deref(),
                             Some(self.make_invite_callback()),
@@ -2120,6 +2265,7 @@ impl GenericClient for MatrixUserBotClient {
                     &mxc_uri,
                     Some(&uploaded_mime),
                     (uploaded_size > 0).then_some(uploaded_size),
+                    None,
                 );
                 let ev_id = self
                     .send_event_with_retry(&message.chat_id, ev_type, &content)
@@ -2130,20 +2276,13 @@ impl GenericClient for MatrixUserBotClient {
             }
         }
 
-        let mut text_content = json!({
-            "body": message.text,
-            "msgtype": "m.text",
-            "mx.rkm.tietie-bot.message": true,
-        });
-        if let Some(ents) = &message.entities {
-            text_content["format"] = json!("org.matrix.custom.html");
-            text_content["formatted_body"] = json!(render_entities_to_html(ents, &message.text));
-        }
-        if let Some(replied) = &message.message_id_replied {
-            text_content["m.relates_to"] = json!({ "m.in_reply_to": { "event_id": replied } });
-        }
+        let (text_ev_type, text_content) = build_matrix_text_event_content(
+            &message.text,
+            message.entities.as_deref(),
+            message.message_id_replied.as_deref(),
+        );
         let message_id = self
-            .send_event_with_retry(&message.chat_id, "m.room.message", &text_content)
+            .send_event_with_retry(&message.chat_id, text_ev_type, &text_content)
             .await?;
 
         let self_id = self
@@ -2198,23 +2337,17 @@ impl GenericClient for MatrixUserBotClient {
                     if puppet_text.trim().is_empty() {
                         return Ok(());
                     }
-                    let mut reply_content = json!({
-                        "body": puppet_text,
-                        "msgtype": "m.text",
-                        "m.relates_to": { "m.in_reply_to": { "event_id": message.message_id } },
-                        "mx.rkm.tietie-bot.message": true,
-                    });
-                    if let Some(ents) = &puppet_entities {
-                        reply_content["format"] = json!("org.matrix.custom.html");
-                        reply_content["formatted_body"] =
-                            json!(render_entities_to_html(ents, &puppet_text));
-                    }
+                    let (ev_type, reply_content) = build_matrix_text_event_content(
+                        &puppet_text,
+                        puppet_entities.as_deref(),
+                        Some(&message.message_id),
+                    );
                     match self
                         .send_event_with_auth_retry(
                             &custom_puppet.base_url,
                             &custom_puppet.access_token,
                             &message.chat_id,
-                            "m.room.message",
+                            ev_type,
                             &reply_content,
                         )
                         .await
@@ -2228,29 +2361,17 @@ impl GenericClient for MatrixUserBotClient {
                         }
                     }
                 } else {
-                    let mut new_content = json!({
-                        "body": puppet_text,
-                        "msgtype": "m.text",
-                        "mx.rkm.tietie-bot.message": true,
-                    });
-                    if let Some(ents) = &puppet_entities {
-                        new_content["format"] = json!("org.matrix.custom.html");
-                        new_content["formatted_body"] =
-                            json!(render_entities_to_html(ents, &puppet_text));
-                    }
-                    let content = json!({
-                        "body": format!("* {puppet_text}"),
-                        "msgtype": "m.text",
-                        "m.new_content": new_content,
-                        "m.relates_to": { "rel_type": "m.replace", "event_id": message.message_id },
-                        "mx.rkm.tietie-bot.message": true,
-                    });
+                    let (ev_type, content) = build_matrix_edit_event_content(
+                        &message.message_id,
+                        &puppet_text,
+                        puppet_entities.as_deref(),
+                    );
                     match self
                         .send_event_with_auth_retry(
                             &custom_puppet.base_url,
                             &custom_puppet.access_token,
                             &message.chat_id,
-                            "m.room.message",
+                            ev_type,
                             &content,
                         )
                         .await
@@ -2293,21 +2414,16 @@ impl GenericClient for MatrixUserBotClient {
                     if puppet_text.trim().is_empty() {
                         return Ok(());
                     }
-                    let mut reply_content = json!({
-                        "body": puppet_text,
-                        "msgtype": "m.text",
-                        "m.relates_to": { "m.in_reply_to": { "event_id": message.message_id } },
-                        "mx.rkm.tietie-bot.message": true,
-                    });
-                    if let Some(ents) = &puppet_entities {
-                        reply_content["format"] = json!("org.matrix.custom.html");
-                        reply_content["formatted_body"] =
-                            json!(render_entities_to_html(ents, &puppet_text));
-                    }
+                    let (ev_type, reply_content) = build_matrix_text_event_content(
+                        &puppet_text,
+                        puppet_entities.as_deref(),
+                        Some(&message.message_id),
+                    );
                     match fed
-                        .send_puppet_message(
+                        .send_puppet_event(
                             &message.chat_id,
                             &puppet_input,
+                            ev_type,
                             reply_content,
                             via.as_deref(),
                             Some(self.make_invite_callback()),
@@ -2323,16 +2439,11 @@ impl GenericClient for MatrixUserBotClient {
                         }
                     }
                 } else {
-                    let mut new_content = json!({
-                        "body": puppet_text,
-                        "msgtype": "m.text",
-                        "mx.rkm.tietie-bot.message": true,
-                    });
-                    if let Some(ents) = &puppet_entities {
-                        new_content["format"] = json!("org.matrix.custom.html");
-                        new_content["formatted_body"] =
-                            json!(render_entities_to_html(ents, &puppet_text));
-                    }
+                    let (_, new_content) = build_matrix_text_event_content(
+                        &puppet_text,
+                        puppet_entities.as_deref(),
+                        None,
+                    );
                     match fed
                         .edit_puppet_message(
                             &message.chat_id,
@@ -2370,22 +2481,12 @@ impl GenericClient for MatrixUserBotClient {
             sender_prefix.as_deref(),
             true,
         );
-        let mut new_content = json!({
-            "body": message.text,
-            "msgtype": "m.text",
-        });
-        if let Some(ents) = &message.entities {
-            new_content["format"] = json!("org.matrix.custom.html");
-            new_content["formatted_body"] = json!(render_entities_to_html(ents, &message.text));
-        }
-        let content = json!({
-            "body": format!("* {}", message.text),
-            "msgtype": "m.text",
-            "m.new_content": new_content,
-            "m.relates_to": { "rel_type": "m.replace", "event_id": message.message_id },
-            "mx.rkm.tietie-bot.message": true,
-        });
-        self.send_event_with_retry(&message.chat_id, "m.room.message", &content)
+        let (ev_type, content) = build_matrix_edit_event_content(
+            &message.message_id,
+            &message.text,
+            message.entities.as_deref(),
+        );
+        self.send_event_with_retry(&message.chat_id, ev_type, &content)
             .await?;
         Ok(())
     }
@@ -2422,20 +2523,16 @@ impl GenericClient for MatrixUserBotClient {
                     .get_custom_puppet_for_user(&reaction.client_name, uid, &reaction.chat_id)
                     .await
                 {
-                    let content = json!({
-                        "m.relates_to": {
-                            "rel_type": "m.annotation",
-                            "event_id": reaction.message_id,
-                            "key": reaction.reaction,
-                        },
-                        "mx.rkm.tietie-bot.message": true,
-                    });
+                    let (ev_type, content) = build_matrix_reaction_event_content(
+                        &reaction.message_id,
+                        &reaction.reaction,
+                    );
                     match self
                         .send_event_with_auth_retry(
                             &custom_puppet.base_url,
                             &custom_puppet.access_token,
                             &reaction.chat_id,
-                            "m.reaction",
+                            ev_type,
                             &content,
                         )
                         .await
@@ -2572,15 +2669,10 @@ impl GenericClient for MatrixUserBotClient {
             return Ok(());
         }
 
-        let content = json!({
-            "m.relates_to": {
-                "rel_type": "m.annotation",
-                "event_id": reaction.message_id,
-                "key": reaction.reaction,
-            }
-        });
+        let (ev_type, content) =
+            build_matrix_reaction_event_content(&reaction.message_id, &reaction.reaction);
         match self
-            .send_event_with_retry(&reaction.chat_id, "m.reaction", &content)
+            .send_event_with_retry(&reaction.chat_id, ev_type, &content)
             .await
         {
             Ok(ev_id) => {

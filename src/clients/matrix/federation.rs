@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -7,6 +7,18 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
+use ruma_common::api::{OutgoingResponse, OutgoingResponseExt};
+use ruma_common::{MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedMxcUri, OwnedServerName};
+use ruma_events::room::member::{MembershipState, RoomMemberEventContent};
+use ruma_events::room::message::{ReplacementMetadata, RoomMessageEventContent};
+use ruma_events::StaticEventContent;
+use ruma_federation_api::authorization::get_event_authorization;
+use ruma_federation_api::backfill::get_backfill;
+use ruma_federation_api::discovery::discover_homeserver;
+use ruma_federation_api::event::{get_event, get_missing_events, get_room_state, get_room_state_ids};
+use ruma_federation_api::query::get_profile_information;
+use ruma_federation_api::transactions::send_transaction_message;
+use serde_json::value::RawValue as RawJsonValue;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -24,6 +36,28 @@ use self::state::{
 use crate::db::matrix_federation::{
     extract_event_id_ref, FedPuppetMembership, FedPuppetRecord, FedRoomMeta, FederationStore,
 };
+
+fn ruma_outgoing_to_json<R: OutgoingResponse>(resp: R) -> Result<Value> {
+    let http_resp = resp
+        .try_into_http_response::<Vec<u8>>()
+        .map_err(|e| anyhow!("failed to serialize ruma federation response: {e}"))?;
+    serde_json::from_slice(http_resp.body())
+        .context("failed to parse serialized ruma federation response as JSON")
+}
+
+fn value_to_raw_json(val: &Value) -> Result<Box<RawJsonValue>> {
+    RawJsonValue::from_string(serde_json::to_string(val)?)
+        .context("failed to encode JSON value as RawJsonValue")
+}
+
+fn now_matrix_ts() -> MilliSecondsSinceUnixEpoch {
+    MilliSecondsSinceUnixEpoch(
+        (now_millis().max(0) as u64)
+            .min((1u64 << 53) - 1)
+            .try_into()
+            .unwrap_or_default(),
+    )
+}
 
 pub type InviteCallback<'a> =
     Box<dyn FnOnce(String, String) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + 'a>;
@@ -94,7 +128,15 @@ impl MatrixFederationServer {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("{}:443", self.config.server_name));
-        json!({ "m.server": target })
+        OwnedServerName::try_from(target.as_str())
+            .ok()
+            .and_then(|server| ruma_outgoing_to_json(discover_homeserver::Response::new(server)).ok())
+            .unwrap_or_else(|| json!({ "m.server": target }))
+    }
+
+    fn owned_server_name(&self) -> Result<OwnedServerName> {
+        OwnedServerName::try_from(self.server_name())
+            .map_err(|e| anyhow!("invalid federation server_name {}: {e}", self.server_name()))
     }
 
     pub fn is_local_user(&self, mxid: &str) -> bool {
@@ -396,20 +438,15 @@ impl MatrixFederationServer {
             let mem = existing_mem.expect("checked is_some");
             if mem.last_displayname != puppet.displayname || mem.last_avatar_mxc != puppet.avatar_mxc
             {
-                let mut content = json!({
-                    "membership": "join",
-                });
-                if let Some(name) = &puppet.displayname {
-                    content["displayname"] = json!(name);
-                }
-                if let Some(av) = &puppet.avatar_mxc {
-                    content["avatar_url"] = json!(av);
-                }
+                let mut member_content = RoomMemberEventContent::new(MembershipState::Join);
+                member_content.displayname = puppet.displayname.clone();
+                member_content.avatar_url = puppet.avatar_mxc.as_deref().map(OwnedMxcUri::from);
+                let content = serde_json::to_value(&member_content)?;
                 if let Err(err) = self
                     .build_and_send_pdu_locked(
                         room_id,
                         &puppet.mxid,
-                        "m.room.member",
+                        RoomMemberEventContent::TYPE,
                         Some(&puppet.mxid),
                         content,
                         None,
@@ -715,10 +752,11 @@ impl MatrixFederationServer {
         Ok(leave_id)
     }
 
-    pub async fn send_puppet_message(
+    pub async fn send_puppet_event(
         &self,
         room_id: &str,
         puppet_input: &PuppetProfileInput,
+        event_type: &str,
         content: Value,
         via_server: Option<&str>,
         invite_cb: Option<InviteCallback<'_>>,
@@ -732,13 +770,32 @@ impl MatrixFederationServer {
             .build_and_send_pdu_locked(
                 room_id,
                 &puppet.mxid,
-                "m.room.message",
+                event_type,
                 None,
                 content,
                 None,
             )
             .await?;
         Ok((event_id, puppet.mxid))
+    }
+
+    pub async fn send_puppet_message(
+        &self,
+        room_id: &str,
+        puppet_input: &PuppetProfileInput,
+        content: Value,
+        via_server: Option<&str>,
+        invite_cb: Option<InviteCallback<'_>>,
+    ) -> Result<(String, String)> {
+        self.send_puppet_event(
+            room_id,
+            puppet_input,
+            RoomMessageEventContent::TYPE,
+            content,
+            via_server,
+            invite_cb,
+        )
+        .await
     }
 
     pub async fn edit_puppet_message(
@@ -753,34 +810,65 @@ impl MatrixFederationServer {
         let puppet = self
             .ensure_puppet_joined(room_id, puppet_input, via_server, invite_cb)
             .await?;
-        let fallback_body = new_content
-            .get("body")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let mut content = json!({
-            "msgtype": new_content.get("msgtype").and_then(|v| v.as_str()).unwrap_or("m.text"),
-            "body": format!("* {fallback_body}"),
-            "m.new_content": new_content,
-            "m.relates_to": {
-                "rel_type": "m.replace",
-                "event_id": target_event_id,
+        let tietie_marker = new_content.get("mx.rkm.tietie-bot.message").cloned();
+        let content = match (
+            OwnedEventId::try_from(target_event_id),
+            serde_json::from_value::<RoomMessageEventContent>(new_content.clone()),
+        ) {
+            (Ok(target_id), Ok(typed_msg)) => {
+                let replacement =
+                    typed_msg.make_replacement(ReplacementMetadata::new(target_id, None));
+                let mut val = serde_json::to_value(&replacement)?;
+                if let Some(marker) = tietie_marker {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("mx.rkm.tietie-bot.message".to_string(), marker.clone());
+                    }
+                    if let Some(inner) = val.get_mut("m.new_content").and_then(|v| v.as_object_mut())
+                    {
+                        inner.insert("mx.rkm.tietie-bot.message".to_string(), marker);
+                    }
+                }
+                val
             }
-        });
-        if let Some(fmt) = content["m.new_content"].get("format").cloned() {
-            content["format"] = fmt;
-        }
-        if let Some(fb) = content["m.new_content"]
-            .get("formatted_body")
-            .and_then(|v| v.as_str())
-        {
-            content["formatted_body"] = json!(format!("* {fb}"));
-        }
+            _ => {
+                let fallback_body = new_content
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mut val = json!({
+                    "msgtype": new_content.get("msgtype").and_then(|v| v.as_str()).unwrap_or("m.text"),
+                    "body": format!("* {fallback_body}"),
+                    "m.new_content": new_content,
+                    "m.relates_to": {
+                        "rel_type": "m.replace",
+                        "event_id": target_event_id,
+                    }
+                });
+                if let Some(fmt) = val["m.new_content"].get("format").cloned() {
+                    val["format"] = fmt;
+                }
+                if let Some(fb) = val["m.new_content"]
+                    .get("formatted_body")
+                    .and_then(|v| v.as_str())
+                {
+                    val["formatted_body"] = json!(format!("* {fb}"));
+                }
+                val
+            }
+        };
 
         let lock = self.room_lock(room_id).await;
         let _guard = lock.lock().await;
-        self.build_and_send_pdu_locked(room_id, &puppet.mxid, "m.room.message", None, content, None)
-            .await
+        self.build_and_send_pdu_locked(
+            room_id,
+            &puppet.mxid,
+            RoomMessageEventContent::TYPE,
+            None,
+            content,
+            None,
+        )
+        .await
     }
 
     pub async fn send_puppet_reaction(
@@ -795,16 +883,11 @@ impl MatrixFederationServer {
         let puppet = self
             .ensure_puppet_joined(room_id, puppet_input, via_server, invite_cb)
             .await?;
-        let content = json!({
-            "m.relates_to": {
-                "rel_type": "m.annotation",
-                "event_id": target_event_id,
-                "key": reaction_key,
-            }
-        });
+        let (event_type, content) =
+            super::build_matrix_reaction_event_content(target_event_id, reaction_key);
         let lock = self.room_lock(room_id).await;
         let _guard = lock.lock().await;
-        self.build_and_send_pdu_locked(room_id, &puppet.mxid, "m.reaction", None, content, None)
+        self.build_and_send_pdu_locked(room_id, &puppet.mxid, event_type, None, content, None)
             .await
     }
 
@@ -817,14 +900,12 @@ impl MatrixFederationServer {
     ) -> Result<String> {
         let lock = self.room_lock(room_id).await;
         let _guard = lock.lock().await;
-        let mut content = json!({ "redacts": target_event_id });
-        if let Some(r) = reason {
-            content["reason"] = json!(r);
-        }
+        let (event_type, content) =
+            super::build_matrix_redaction_event_content(target_event_id, reason);
         self.build_and_send_pdu_locked(
             room_id,
             mxid,
-            "m.room.redaction",
+            event_type,
             None,
             content,
             Some(target_event_id),
@@ -1006,10 +1087,11 @@ impl MatrixFederationServer {
     ) -> Result<Value> {
         let is_new = self.store.mark_inbound_txn(origin, txn_id).await?;
         if !is_new {
-            return Ok(json!({ "pdus": {} }));
+            return ruma_outgoing_to_json(send_transaction_message::v1::Response::default());
         }
 
-        let mut pdu_results = serde_json::Map::new();
+        let mut pdu_results: BTreeMap<OwnedEventId, std::result::Result<(), String>> =
+            BTreeMap::new();
         let pdus = body
             .get("pdus")
             .and_then(|v| v.as_array())
@@ -1036,15 +1118,20 @@ impl MatrixFederationServer {
                     continue;
                 }
             };
+            let owned_event_id = OwnedEventId::try_from(event_id.as_str()).ok();
 
             if let Err(err) = self.keys.verify_remote_pdu(&pdu, &room_version).await {
                 tracing::warn!("[MatrixFed] rejecting unverified PDU {event_id} from {origin}: {err}");
-                pdu_results.insert(event_id, json!({ "error": err.to_string() }));
+                if let Some(oid) = owned_event_id {
+                    pdu_results.insert(oid, Err(err.to_string()));
+                }
                 continue;
             }
 
             if self.store.has_event(&event_id).await? {
-                pdu_results.insert(event_id, json!({}));
+                if let Some(oid) = owned_event_id {
+                    pdu_results.insert(oid, Ok(()));
+                }
                 continue;
             }
 
@@ -1164,10 +1251,12 @@ impl MatrixFederationServer {
             }
 
             self.store.upsert_room(&room).await?;
-            pdu_results.insert(event_id, json!({}));
+            if let Some(oid) = owned_event_id {
+                pdu_results.insert(oid, Ok(()));
+            }
         }
 
-        Ok(json!({ "pdus": Value::Object(pdu_results) }))
+        ruma_outgoing_to_json(send_transaction_message::v1::Response::new(pdu_results))
     }
 
     async fn fetch_missing_events_from_remote(
@@ -1251,11 +1340,12 @@ impl MatrixFederationServer {
         let Some(pdu) = self.store.get_event(event_id).await? else {
             return Ok(None);
         };
-        Ok(Some(json!({
-            "origin": self.server_name(),
-            "origin_server_ts": now_millis(),
-            "pdus": [pdu],
-        })))
+        let resp = get_event::v1::Response::new(
+            self.owned_server_name()?,
+            now_matrix_ts(),
+            value_to_raw_json(&pdu)?,
+        );
+        Ok(Some(ruma_outgoing_to_json(resp)?))
     }
 
     pub async fn get_event_auth_response(&self, event_id: &str) -> Result<Value> {
@@ -1266,10 +1356,10 @@ impl MatrixFederationServer {
                 continue;
             }
             if let Some(ev) = self.store.get_event(&id).await? {
-                chain.push(ev);
+                chain.push(value_to_raw_json(&ev)?);
             }
         }
-        Ok(json!({ "auth_chain": chain }))
+        ruma_outgoing_to_json(get_event_authorization::v1::Response::new(chain))
     }
 
     pub async fn get_state_response(&self, room_id: &str) -> Result<Option<Value>> {
@@ -1282,7 +1372,7 @@ impl MatrixFederationServer {
         let mut pdus = Vec::new();
         for id in &pdu_ids {
             if let Some(ev) = self.store.get_event(id).await? {
-                pdus.push(ev);
+                pdus.push(value_to_raw_json(&ev)?);
             }
         }
         let pdu_set: HashSet<&str> = pdu_ids.iter().map(String::as_str).collect();
@@ -1290,14 +1380,13 @@ impl MatrixFederationServer {
         for id in auth_ids {
             if !pdu_set.contains(id.as_str()) {
                 if let Some(ev) = self.store.get_event(&id).await? {
-                    auth_chain.push(ev);
+                    auth_chain.push(value_to_raw_json(&ev)?);
                 }
             }
         }
-        Ok(Some(json!({
-            "pdus": pdus,
-            "auth_chain": auth_chain,
-        })))
+        Ok(Some(ruma_outgoing_to_json(
+            get_room_state::v1::Response::new(auth_chain, pdus),
+        )?))
     }
 
     pub async fn get_state_ids_response(&self, room_id: &str) -> Result<Option<Value>> {
@@ -1307,10 +1396,17 @@ impl MatrixFederationServer {
         let state = self.store.get_room_state(room_id).await?;
         let pdu_ids: Vec<String> = state.values().cloned().collect();
         let auth_chain_ids = self.store.get_auth_chain_ids(&pdu_ids).await?;
-        Ok(Some(json!({
-            "pdu_ids": pdu_ids,
-            "auth_chain_ids": auth_chain_ids,
-        })))
+        let typed_pdu_ids = pdu_ids
+            .into_iter()
+            .filter_map(|id| OwnedEventId::try_from(id).ok())
+            .collect();
+        let typed_auth_ids = auth_chain_ids
+            .into_iter()
+            .filter_map(|id| OwnedEventId::try_from(id).ok())
+            .collect();
+        Ok(Some(ruma_outgoing_to_json(
+            get_room_state_ids::v1::Response::new(typed_auth_ids, typed_pdu_ids),
+        )?))
     }
 
     pub async fn get_missing_events_response(
@@ -1324,7 +1420,11 @@ impl MatrixFederationServer {
             .store
             .get_missing_events_between(room_id, earliest, latest, limit.clamp(1, 100))
             .await?;
-        Ok(json!({ "events": events }))
+        let raw_events = events
+            .iter()
+            .map(value_to_raw_json)
+            .collect::<Result<Vec<_>>>()?;
+        ruma_outgoing_to_json(get_missing_events::v1::Response::new(raw_events))
     }
 
     pub async fn get_backfill_response(
@@ -1337,11 +1437,15 @@ impl MatrixFederationServer {
             .store
             .backfill_events(room_id, v_ids, limit.clamp(1, 100))
             .await?;
-        Ok(json!({
-            "origin": self.server_name(),
-            "origin_server_ts": now_millis(),
-            "pdus": pdus,
-        }))
+        let raw_pdus = pdus
+            .iter()
+            .map(value_to_raw_json)
+            .collect::<Result<Vec<_>>>()?;
+        ruma_outgoing_to_json(get_backfill::v1::Response::new(
+            self.owned_server_name()?,
+            now_matrix_ts(),
+            raw_pdus,
+        ))
     }
 
     pub async fn get_profile_response(
@@ -1352,28 +1456,28 @@ impl MatrixFederationServer {
         let Some(puppet) = self.store.get_puppet_by_mxid(user_id).await? else {
             return Ok(None);
         };
-        let mut obj = serde_json::Map::new();
+        let mut resp = get_profile_information::v1::Response::new();
         match field {
             Some("displayname") => {
                 if let Some(dn) = puppet.displayname {
-                    obj.insert("displayname".to_string(), json!(dn));
+                    resp.set("displayname".to_string(), json!(dn));
                 }
             }
             Some("avatar_url") => {
                 if let Some(av) = puppet.avatar_mxc {
-                    obj.insert("avatar_url".to_string(), json!(av));
+                    resp.set("avatar_url".to_string(), json!(av));
                 }
             }
             _ => {
                 if let Some(dn) = puppet.displayname {
-                    obj.insert("displayname".to_string(), json!(dn));
+                    resp.set("displayname".to_string(), json!(dn));
                 }
                 if let Some(av) = puppet.avatar_mxc {
-                    obj.insert("avatar_url".to_string(), json!(av));
+                    resp.set("avatar_url".to_string(), json!(av));
                 }
             }
         }
-        Ok(Some(Value::Object(obj)))
+        Ok(Some(ruma_outgoing_to_json(resp)?))
     }
 }
 
@@ -1384,10 +1488,19 @@ pub mod signing {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use anyhow::{anyhow, Context, Result};
+    use axum::http;
     use base64::Engine as _;
+    use ruma_common::api::IncomingResponseExt;
     use ruma_common::room_version_rules::RoomVersionRules;
     use ruma_common::serde::Base64;
-    use ruma_common::{CanonicalJsonObject, CanonicalJsonValue, RoomVersionId};
+    use ruma_common::{
+        CanonicalJsonObject, CanonicalJsonValue, MilliSecondsSinceUnixEpoch, OwnedServerName,
+        OwnedServerSigningKeyId, RoomVersionId,
+    };
+    use ruma_federation_api::authentication::{XMatrix, XMatrixSigningInput};
+    use ruma_federation_api::discovery::{
+        discover_homeserver, ServerSigningKeys, VerifyKey,
+    };
     use ruma_signatures::{
         hash_and_sign_event, reference_hash, sign_json, verify_event, verify_json, Ed25519KeyPair,
         PublicKeyMap, Verified,
@@ -1491,18 +1604,22 @@ pub mod signing {
         }
 
         pub fn build_server_keys_response(&self) -> Result<Value> {
-            let valid_until_ts = now_millis() + 7 * 24 * 60 * 60 * 1000;
-            let payload = json!({
-                "server_name": self.server_name,
-                "valid_until_ts": valid_until_ts,
-                "verify_keys": {
-                    &self.key_id: {
-                        "key": self.public_key_b64
-                    }
-                },
-                "old_verify_keys": {}
-            });
-            let mut canonical = json_to_canonical_object(&payload)?;
+            let server_name = OwnedServerName::try_from(self.server_name.as_str())
+                .map_err(|e| anyhow!("invalid server_name {}: {e}", self.server_name))?;
+            let key_id = OwnedServerSigningKeyId::try_from(self.key_id.as_str())
+                .map_err(|e| anyhow!("invalid key_id {}: {e}", self.key_id))?;
+            let valid_until_ts = MilliSecondsSinceUnixEpoch(
+                ((now_millis() + 7 * 24 * 60 * 60 * 1000).max(0) as u64)
+                    .min((1u64 << 53) - 1)
+                    .try_into()
+                    .unwrap_or_default(),
+            );
+            let mut keys = ServerSigningKeys::new(server_name, valid_until_ts);
+            keys.verify_keys.insert(
+                key_id,
+                VerifyKey::new(Base64::new(self.key_pair.public_key().to_vec())),
+            );
+            let mut canonical = json_to_canonical_object(&serde_json::to_value(&keys)?)?;
             sign_json(&self.server_name, self.key_pair.as_ref(), &mut canonical)
                 .map_err(|e| anyhow!("failed to self-sign /_matrix/key/v2/server: {e}"))?;
             canonical_object_to_json(&canonical)
@@ -1515,30 +1632,27 @@ pub mod signing {
             destination: &str,
             content: Option<&Value>,
         ) -> Result<String> {
-            let mut envelope = json!({
-                "method": method.to_ascii_uppercase(),
-                "uri": uri,
-                "origin": self.server_name,
-                "destination": destination,
-            });
-            if let Some(body) = content {
-                envelope["content"] = body.clone();
-            }
-            let mut canonical = json_to_canonical_object(&envelope)?;
-            sign_json(&self.server_name, self.key_pair.as_ref(), &mut canonical)
-                .map_err(|e| anyhow!("failed to sign X-Matrix request: {e}"))?;
-            let sig = canonical
-                .get("signatures")
-                .and_then(|v| v.as_object())
-                .and_then(|m| m.get(&self.server_name))
-                .and_then(|v| v.as_object())
-                .and_then(|m| m.get(&self.key_id))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("missing signature after sign_json"))?;
-            Ok(format!(
-                "X-Matrix origin=\"{}\",destination=\"{}\",key=\"{}\",sig=\"{}\"",
-                self.server_name, destination, self.key_id, sig
-            ))
+            let origin = OwnedServerName::try_from(self.server_name.as_str())
+                .map_err(|e| anyhow!("invalid origin server_name {}: {e}", self.server_name))?;
+            let dest = OwnedServerName::try_from(destination)
+                .map_err(|e| anyhow!("invalid destination server_name {destination}: {e}"))?;
+            let http_method = http::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+                .map_err(|e| anyhow!("invalid HTTP method {method}: {e}"))?;
+            let body_bytes = match content {
+                Some(val) => canonical_json_bytes(val)?,
+                None => Vec::new(),
+            };
+            let req = http::Request::builder()
+                .method(http_method)
+                .uri(uri)
+                .body(body_bytes)
+                .map_err(|e| anyhow!("failed to build HTTP request for X-Matrix signing: {e}"))?;
+            let xmatrix = XMatrix::sign_http_request(
+                &req,
+                XMatrixSigningInput::new(origin, dest, self.key_pair.as_ref()),
+            )
+            .map_err(|e| anyhow!("failed to sign X-Matrix request: {e}"))?;
+            Ok(xmatrix.to_string())
         }
 
         pub async fn verify_x_matrix_request(
@@ -1548,39 +1662,41 @@ pub mod signing {
             uri: &str,
             content: Option<&Value>,
         ) -> Result<String> {
-            let parsed = parse_x_matrix_header(auth_header)?;
+            let parsed = XMatrix::parse(auth_header)
+                .map_err(|e| anyhow!("invalid X-Matrix Authorization header: {e}"))?;
+            let local_server = OwnedServerName::try_from(self.server_name.as_str())
+                .map_err(|e| anyhow!("invalid local server_name {}: {e}", self.server_name))?;
             if let Some(dest) = &parsed.destination {
-                if dest != &self.server_name {
+                if dest != &local_server {
                     return Err(anyhow!(
                         "X-Matrix destination mismatch: expected {}, got {dest}",
                         self.server_name
                     ));
                 }
             }
-            let pub_b64 = self
-                .get_remote_verify_key(&parsed.origin, &parsed.key_id)
-                .await?;
-            let pk_map = build_public_key_map(&parsed.origin, &parsed.key_id, &pub_b64)?;
+            let origin_str = parsed.origin.as_str();
+            let key_id_str = parsed.key.as_str();
+            let pub_b64 = self.get_remote_verify_key(origin_str, key_id_str).await?;
+            let pk_map = build_public_key_map(origin_str, key_id_str, &pub_b64)?;
+
+            let http_method = http::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+                .map_err(|e| anyhow!("invalid HTTP method {method}: {e}"))?;
+            let body_bytes = match content {
+                Some(val) => canonical_json_bytes(val)?,
+                None => Vec::new(),
+            };
 
             let mut last_err = None;
             for candidate_uri in build_x_matrix_uri_candidates(uri) {
-                let mut envelope = json!({
-                    "method": method.to_ascii_uppercase(),
-                    "uri": candidate_uri,
-                    "origin": parsed.origin,
-                    "destination": self.server_name,
-                    "signatures": {
-                        &parsed.origin: {
-                            &parsed.key_id: parsed.sig
-                        }
-                    }
-                });
-                if let Some(body) = content {
-                    envelope["content"] = body.clone();
-                }
-                let canonical = json_to_canonical_object(&envelope)?;
-                match verify_json(&pk_map, &canonical) {
-                    Ok(()) => return Ok(parsed.origin),
+                let Ok(req) = http::Request::builder()
+                    .method(http_method.clone())
+                    .uri(candidate_uri.as_str())
+                    .body(body_bytes.as_slice())
+                else {
+                    continue;
+                };
+                match parsed.verify_http_request(&req, &local_server, &pk_map) {
+                    Ok(()) => return Ok(origin_str.to_string()),
                     Err(e) => last_err = Some(e),
                 }
             }
@@ -1699,20 +1815,28 @@ pub mod signing {
                 .await
             {
                 if resp.status().is_success() {
-                    if let Ok(val) = resp.json::<Value>().await {
-                        if let Some(delegated) = val.get("m.server").and_then(|v| v.as_str()) {
-                            let target = delegated.trim();
-                            if !target.is_empty() {
-                                let url = if has_explicit_port(target) {
-                                    format!("https://{target}")
-                                } else {
-                                    format!("https://{target}:8448")
-                                };
-                                self.endpoint_cache
-                                    .lock()
-                                    .await
-                                    .insert(server_name.to_string(), (url.clone(), now + 3_600_000));
-                                return url;
+                    if let Ok(bytes) = resp.bytes().await {
+                        if let Ok(http_resp) = http::Response::builder()
+                            .status(http::StatusCode::OK)
+                            .header(http::header::CONTENT_TYPE, "application/json")
+                            .body(bytes.as_ref())
+                        {
+                            if let Ok(parsed) =
+                                discover_homeserver::Response::try_from_http_response(http_resp)
+                            {
+                                let target = parsed.server.as_str().trim();
+                                if !target.is_empty() {
+                                    let url = if has_explicit_port(target) {
+                                        format!("https://{target}")
+                                    } else {
+                                        format!("https://{target}:8448")
+                                    };
+                                    self.endpoint_cache.lock().await.insert(
+                                        server_name.to_string(),
+                                        (url.clone(), now + 3_600_000),
+                                    );
+                                    return url;
+                                }
                             }
                         }
                     }
@@ -1811,42 +1935,29 @@ pub mod signing {
             expected_server: &str,
             doc: &Value,
         ) -> Result<HashMap<String, String>> {
-            let doc_server = doc
-                .get("server_name")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("key doc missing server_name"))?;
-            if doc_server != expected_server {
+            let parsed: ServerSigningKeys = serde_json::from_value(doc.clone())
+                .context("invalid Matrix ServerSigningKeys document")?;
+            if parsed.server_name.as_str() != expected_server {
                 return Err(anyhow!("key doc server_name mismatch"));
             }
-            let valid_until_ts = doc
-                .get("valid_until_ts")
-                .and_then(|v| v.as_i64())
-                .unwrap_or_else(|| now_millis() + 86_400_000);
+            let valid_until_ts = u64::from(parsed.valid_until_ts.0) as i64;
             let mut keys = HashMap::new();
             let mut verify_set = BTreeMap::new();
-            if let Some(vk) = doc.get("verify_keys").and_then(|v| v.as_object()) {
-                for (kid, entry) in vk {
-                    if let Some(k) = entry.get("key").and_then(|v| v.as_str()) {
-                        keys.insert(kid.clone(), k.to_string());
-                        if let Ok(b) = Base64::parse(k.as_bytes()) {
-                            verify_set.insert(kid.clone(), b);
-                        }
-                    }
-                }
+            for (kid, entry) in parsed.verify_keys {
+                let kid_str = kid.to_string();
+                keys.insert(kid_str.clone(), entry.key.encode());
+                verify_set.insert(kid_str, entry.key);
             }
-            if let Some(old) = doc.get("old_verify_keys").and_then(|v| v.as_object()) {
-                for (kid, entry) in old {
-                    if let Some(k) = entry.get("key").and_then(|v| v.as_str()) {
-                        keys.insert(kid.clone(), k.to_string());
-                    }
-                }
+            for (kid, entry) in parsed.old_verify_keys {
+                keys.insert(kid.to_string(), entry.key.encode());
             }
             if !verify_set.is_empty() {
                 let canonical = json_to_canonical_object(doc)?;
                 let mut pk_map = BTreeMap::new();
                 pk_map.insert(expected_server.to_string(), verify_set);
-                verify_json(&pk_map, &canonical)
-                    .map_err(|e| anyhow!("invalid self-signature on key doc from {expected_server}: {e}"))?;
+                verify_json(&pk_map, &canonical).map_err(|e| {
+                    anyhow!("invalid self-signature on key doc from {expected_server}: {e}")
+                })?;
             }
             for (kid, pub_b64) in &keys {
                 let _ = self
@@ -1860,48 +1971,6 @@ pub mod signing {
         pub fn key_version(&self) -> &str {
             self.key_pair.version()
         }
-    }
-
-    pub struct ParsedXMatrix {
-        pub origin: String,
-        pub destination: Option<String>,
-        pub key_id: String,
-        pub sig: String,
-    }
-
-    pub fn parse_x_matrix_header(header: &str) -> Result<ParsedXMatrix> {
-        let trimmed = header.trim();
-        let rest = trimmed
-            .strip_prefix("X-Matrix ")
-            .or_else(|| trimmed.strip_prefix("x-matrix "))
-            .ok_or_else(|| anyhow!("Authorization header is not X-Matrix"))?;
-
-        let mut origin = None;
-        let mut destination = None;
-        let mut key_id = None;
-        let mut sig = None;
-
-        for part in rest.split(',') {
-            let part = part.trim();
-            let Some((k, v)) = part.split_once('=') else {
-                continue;
-            };
-            let val = v.trim().trim_matches('"').to_string();
-            match k.trim() {
-                "origin" => origin = Some(val),
-                "destination" => destination = Some(val),
-                "key" => key_id = Some(val),
-                "sig" => sig = Some(val),
-                _ => {}
-            }
-        }
-
-        Ok(ParsedXMatrix {
-            origin: origin.ok_or_else(|| anyhow!("X-Matrix missing origin"))?,
-            destination,
-            key_id: key_id.ok_or_else(|| anyhow!("X-Matrix missing key"))?,
-            sig: sig.ok_or_else(|| anyhow!("X-Matrix missing sig"))?,
-        })
     }
 
     fn build_public_key_map(server: &str, key_id: &str, pub_b64: &str) -> Result<PublicKeyMap> {

@@ -1,10 +1,9 @@
 use axum::extract::{OriginalUri, Path, State};
-use axum::http::{HeaderMap, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, Method};
+use axum::response::Response;
 use axum::routing::{get, MethodRouter};
-use axum::Json;
 
-use crate::server::routes::helpers::{matrix_error, verify_federation_request};
+use crate::server::routes::helpers::{federation_opt_json_result, verify_federation_request};
 use crate::server::ServerState;
 
 pub const ROUTE: &str = "/_matrix/federation/v1/state/{room_id}";
@@ -24,9 +23,5 @@ async fn handler(
             Ok(ok) => ok,
             Err(resp) => return resp,
         };
-    match fed.get_state_response(&room_id).await {
-        Ok(Some(res)) => Json(res).into_response(),
-        Ok(None) => matrix_error(StatusCode::NOT_FOUND, "M_NOT_FOUND", "Room not found"),
-        Err(err) => matrix_error(StatusCode::INTERNAL_SERVER_ERROR, "M_UNKNOWN", err.to_string()),
-    }
+    federation_opt_json_result(fed.get_state_response(&room_id).await, "Room not found")
 }

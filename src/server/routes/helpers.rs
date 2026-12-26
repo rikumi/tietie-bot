@@ -1,10 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
+use ruma_common::api::{OutgoingResponse, OutgoingResponseExt};
 use serde_json::{json, Value};
 
 use crate::clients::matrix::federation::MatrixFederationServer;
@@ -130,6 +131,60 @@ pub fn matrix_error(status: StatusCode, errcode: &str, error: impl Into<String>)
         })),
     )
         .into_response()
+}
+
+pub fn ruma_response<R: OutgoingResponse>(resp: R) -> Response {
+    match resp.try_into_http_response::<Vec<u8>>() {
+        Ok(http_resp) => {
+            let (parts, body) = http_resp.into_parts();
+            Response::from_parts(parts, Body::from(body))
+        }
+        Err(err) => matrix_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "M_UNKNOWN",
+            format!("Failed to serialize Matrix response: {err}"),
+        ),
+    }
+}
+
+pub fn parse_json_body(body: &Bytes) -> Result<Value, Response> {
+    serde_json::from_slice(body).map_err(|err| {
+        matrix_error(
+            StatusCode::BAD_REQUEST,
+            "M_NOT_JSON",
+            format!("Invalid JSON body: {err}"),
+        )
+    })
+}
+
+pub fn federation_json_result(res: anyhow::Result<Value>) -> Response {
+    match res {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => matrix_error(StatusCode::INTERNAL_SERVER_ERROR, "M_UNKNOWN", err.to_string()),
+    }
+}
+
+pub fn federation_opt_json_result(
+    res: anyhow::Result<Option<Value>>,
+    not_found_msg: &str,
+) -> Response {
+    match res {
+        Ok(Some(val)) => Json(val).into_response(),
+        Ok(None) => matrix_error(StatusCode::NOT_FOUND, "M_NOT_FOUND", not_found_msg),
+        Err(err) => matrix_error(StatusCode::INTERNAL_SERVER_ERROR, "M_UNKNOWN", err.to_string()),
+    }
+}
+
+pub async fn verify_federation_json_request(
+    state: &ServerState,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    body: &Bytes,
+) -> Result<(Arc<MatrixFederationServer>, String, Value), Response> {
+    let val = parse_json_body(body)?;
+    let (fed, origin) = verify_federation_request(state, headers, method, uri, Some(&val)).await?;
+    Ok((fed, origin, val))
 }
 
 pub fn require_federation(state: &ServerState) -> Result<Arc<MatrixFederationServer>, Response> {

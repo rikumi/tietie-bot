@@ -4,9 +4,8 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{put, MethodRouter};
 use axum::Json;
-use serde_json::Value;
 
-use crate::server::routes::helpers::{matrix_error, verify_federation_request};
+use crate::server::routes::helpers::{matrix_error, verify_federation_json_request};
 use crate::server::ServerState;
 
 pub const ROUTE: &str = "/_matrix/federation/v2/invite/{room_id}/{event_id}";
@@ -22,18 +21,8 @@ async fn handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let val: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(err) => {
-            return matrix_error(
-                StatusCode::BAD_REQUEST,
-                "M_NOT_JSON",
-                format!("Invalid JSON body: {err}"),
-            )
-        }
-    };
-    let (fed, origin) =
-        match verify_federation_request(&state, &headers, &Method::PUT, &uri, Some(&val)).await {
+    let (fed, origin, val) =
+        match verify_federation_json_request(&state, &headers, &Method::PUT, &uri, &body).await {
             Ok(ok) => ok,
             Err(resp) => return resp,
         };

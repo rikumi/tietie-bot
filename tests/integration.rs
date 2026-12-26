@@ -3768,8 +3768,10 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
 
     let puppet_pdus: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let bot_events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let bot_event_types: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let pp_c = Arc::clone(&puppet_pdus);
     let be_c = Arc::clone(&bot_events);
+    let bet_c = Arc::clone(&bot_event_types);
     let c_pdu = create_pdu.clone();
     let p_pdu = pl_pdu.clone();
     let c_id = create_id.clone();
@@ -3782,13 +3784,20 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
         )
         .route(
             "/_matrix/client/v3/rooms/{room}/send/{ev_type}/{txn}",
-            put(move |axum::Json(body): axum::Json<Value>| {
-                let log = Arc::clone(&be_c);
-                async move {
-                    log.lock().await.push(body);
-                    axum::Json(json!({ "event_id": format!("$bot-ev-{}", log.lock().await.len()) }))
-                }
-            }),
+            put(
+                move |AxumPath((_, ev_type, _)): AxumPath<(String, String, String)>,
+                      axum::Json(body): axum::Json<Value>| {
+                    let log = Arc::clone(&be_c);
+                    let types = Arc::clone(&bet_c);
+                    async move {
+                        types.lock().await.push(ev_type);
+                        log.lock().await.push(body);
+                        axum::Json(
+                            json!({ "event_id": format!("$bot-ev-{}", log.lock().await.len()) }),
+                        )
+                    }
+                },
+            ),
         )
         .route(
             "/_matrix/media/v3/upload",
@@ -3800,6 +3809,15 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
                 (
                     [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
                     vec![0xFFu8, 0xD8, 0xFF, 0xD9],
+                )
+            }),
+        )
+        .route(
+            "/mock-sticker.webp",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "image/webp")],
+                    b"RIFF\x00\x00\x00\x00WEBPVP8 ".to_vec(),
                 )
             }),
         )
@@ -3848,7 +3866,10 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
                 async move {
                     if let Some(pdus) = body.get("pdus").and_then(|v| v.as_array()) {
                         for p in pdus {
-                            if p.get("type").and_then(|v| v.as_str()) == Some("m.room.message") {
+                            if matches!(
+                                p.get("type").and_then(|v| v.as_str()),
+                                Some("m.room.message" | "m.sticker")
+                            ) {
                                 log.lock().await.push(p.clone());
                             }
                         }
@@ -4142,6 +4163,86 @@ async fn puppet_media_omits_placeholder_prefix_while_non_puppet_keeps_it() -> Re
         assert_eq!(evs[0]["msgtype"], "m.image");
         assert_eq!(evs[1]["msgtype"], "m.text");
         assert_eq!(evs[1]["body"], "Alice: [图片] ");
+    }
+
+    // 4d-sticker: Static image sticker -> both Matrix Federation puppet and fallback bot MUST send
+    // event type `m.sticker` (NOT `m.room.message` with `msgtype: "m.sticker"`), with no `msgtype` field.
+    let sticker_url = format!("{mx_base}/mock-sticker.webp");
+    puppet_pdus.lock().await.clear();
+    clients
+        .bridge_message(GenericMessage {
+            client_name: "telegram".to_string(),
+            chat_id: "-1001".to_string(),
+            message_id: "tg-sticker-99".to_string(),
+            user_id: "101".to_string(),
+            user_display_name: Some("Alice".to_string()),
+            text: String::new(),
+            media: Some(GenericMedia {
+                media_type: MediaType::Sticker,
+                url: sticker_url.clone(),
+                thumbnail: None,
+                mime_type: "image/webp".to_string(),
+                filename: Some("cat.webp".to_string()),
+                size: 16,
+                width: Some(512),
+                height: Some(512),
+                telegram_file_id: None,
+                is_animation: Some(false),
+                raw_data: None,
+            }),
+            media_bridging_prefix: Some("[贴纸] ".to_string()),
+            ..Default::default()
+        })
+        .await;
+    {
+        let pdus = puppet_pdus.lock().await;
+        assert_eq!(pdus.len(), 1, "expected only m.sticker PDU, got {pdus:?}");
+        assert_eq!(pdus[0]["type"], "m.sticker");
+        assert!(
+            pdus[0]["content"].get("msgtype").is_none(),
+            "m.sticker content must not contain msgtype: {:?}",
+            pdus[0]["content"]
+        );
+        assert!(pdus[0]["content"].get("filename").is_none());
+        assert_eq!(pdus[0]["content"]["info"]["mimetype"], "image/webp");
+    }
+
+    bot_events.lock().await.clear();
+    bot_event_types.lock().await.clear();
+    mx_fallback
+        .send_message(MessageToSend {
+            client_name: "matrix".to_string(),
+            chat_id: room_id.to_string(),
+            text: String::new(),
+            media: Some(GenericMedia {
+                media_type: MediaType::Sticker,
+                url: sticker_url,
+                thumbnail: None,
+                mime_type: "image/webp".to_string(),
+                filename: Some("cat.webp".to_string()),
+                size: 16,
+                width: Some(512),
+                height: Some(512),
+                telegram_file_id: None,
+                is_animation: Some(false),
+                raw_data: None,
+            }),
+            media_bridging_prefix: Some("[贴纸] ".to_string()),
+            bridged_message: Some(Box::new(GenericMessage {
+                user_id: "101".to_string(),
+                user_display_name: Some("Alice".to_string()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+        .await?;
+    {
+        let types = bot_event_types.lock().await;
+        let evs = bot_events.lock().await;
+        assert_eq!(types[0], "m.sticker");
+        assert!(evs[0].get("msgtype").is_none());
+        assert!(evs[0].get("filename").is_none());
+        assert_eq!(evs[0]["info"]["mimetype"], "image/webp");
     }
 
     // 4f. Multi-photo/video album (Telegram media_group_id) -> Matrix sends all attachments first, then caption once
