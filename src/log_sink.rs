@@ -55,7 +55,20 @@ pub struct LogSink {
 
 fn bot_token_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b\d{6,}:[A-Za-z0-9_-]{30,}").expect("valid regex"))
+    RE.get_or_init(|| Regex::new(r"\b(?:bot)?\d{6,}:[A-Za-z0-9_-]{30,}").expect("valid regex"))
+}
+
+fn discord_webhook_token_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(/webhooks/\d+/)[^/?\s"')]+"#).expect("valid regex"))
+}
+
+/// Redact Telegram bot tokens and Discord webhook tokens embedded in URLs or error messages.
+pub fn redact_url_secrets(text: &str) -> String {
+    let step1 = bot_token_regex().replace_all(text, "[redacted]");
+    discord_webhook_token_regex()
+        .replace_all(&step1, "${1}[redacted]")
+        .into_owned()
 }
 
 impl LogSink {
@@ -111,20 +124,20 @@ impl LogSink {
                 acc = acc.replace(secret, "[redacted]");
             }
         }
-        bot_token_regex().replace_all(&acc, "[redacted]").into_owned()
+        redact_url_secrets(&acc)
     }
 
     pub async fn log(&self, level: LogLevel, message: impl AsRef<str>) {
-        let raw = message.as_ref();
+        let redacted = self.redact(message.as_ref());
         match level {
-            LogLevel::Info => tracing::info!("{raw}"),
-            LogLevel::Warn => tracing::warn!("{raw}"),
-            LogLevel::Error => tracing::error!("{raw}"),
+            LogLevel::Info => tracing::info!("{redacted}"),
+            LogLevel::Warn => tracing::warn!("{redacted}"),
+            LogLevel::Error => tracing::error!("{redacted}"),
         }
         if level == LogLevel::Info && !self.forward_all {
             return;
         }
-        let mut entry = self.redact(raw);
+        let mut entry = redacted;
         let char_len = entry.chars().count();
         if char_len > MAX_ENTRY_CHARS {
             let truncated: String = entry.chars().take(MAX_ENTRY_CHARS).collect();

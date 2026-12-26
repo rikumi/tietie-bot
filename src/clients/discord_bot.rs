@@ -12,7 +12,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use super::discord::{
     can_member_view_discord_channel, convert_discord_message, emit_discord_guild_members,
     extract_discord_media_list, extract_discord_text_channels, is_discord_thread_channel,
-    parse_discord_guild_member, parse_discord_user_member,
+    parse_discord_guild_member, parse_discord_retry_after, parse_discord_user_member,
+    split_discord_content, truncate_discord_content, DISCORD_MAX_CONTENT_CHARS,
 };
 use super::{
     apply_outgoing_prefixes, merge_platform_extra, render_entities, BotCommandSpec,
@@ -153,33 +154,60 @@ impl DiscordBotClient {
         body: Option<&Value>,
     ) -> Result<Value> {
         let url = format!("{}/{}", self.api_base, endpoint.trim_start_matches('/'));
-        let mut req = self
-            .http
-            .request(method, &url)
-            .header("Authorization", format!("Bot {}", self.token));
-        if let Some(b) = body {
-            req = req.json(b);
+        for attempt in 0..=3u8 {
+            let mut req = self
+                .http
+                .request(method.clone(), &url)
+                .header("Authorization", format!("Bot {}", self.token));
+            if let Some(b) = body {
+                req = req.json(b);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(err) => {
+                    if attempt < 3 && (err.is_timeout() || err.is_connect()) {
+                        tokio::time::sleep(Duration::from_secs(1u64 << attempt)).await;
+                        continue;
+                    }
+                    return Err(anyhow!(
+                        "{}",
+                        crate::log_sink::redact_url_secrets(&err.to_string())
+                    ));
+                }
+            };
+            let status = resp.status().as_u16();
+            let headers = resp.headers().clone();
+            if status == 204 {
+                return Ok(Value::Null);
+            }
+            let text = resp.text().await.unwrap_or_default();
+            let parsed: Value =
+                serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+            if (200..300).contains(&status) {
+                return Ok(parsed);
+            }
+            if status == 429 && attempt < 3 {
+                if let Some(wait) = parse_discord_retry_after(&headers, &parsed) {
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+            }
+            if matches!(status, 500 | 502 | 503 | 504) && attempt < 3 {
+                tokio::time::sleep(Duration::from_secs(1u64 << attempt)).await;
+                continue;
+            }
+            return Err(DiscordBotApiError {
+                status,
+                code: parsed.get("code").and_then(|v| v.as_i64()),
+                message: parsed
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&text)
+                    .to_string(),
+            }
+            .into());
         }
-        let resp = req.send().await?;
-        let status = resp.status().as_u16();
-        if status == 204 {
-            return Ok(Value::Null);
-        }
-        let text = resp.text().await.unwrap_or_default();
-        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
-        if (200..300).contains(&status) {
-            return Ok(parsed);
-        }
-        Err(DiscordBotApiError {
-            status,
-            code: parsed.get("code").and_then(|v| v.as_i64()),
-            message: parsed
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&text)
-                .to_string(),
-        }
-        .into())
+        unreachable!()
     }
 
     async fn get_webhook_for_channel(&self, channel_id: &str) -> Option<CachedWebhook> {
@@ -674,93 +702,110 @@ impl GenericClient for DiscordBotClient {
         if content.is_empty() {
             content = "[空消息]".to_string();
         }
+        let chunks = split_discord_content(&content, DISCORD_MAX_CONTENT_CHARS);
 
         let used_webhook = webhook.is_some();
-        let sent = if let Some(wh) = webhook {
-            let mut body = json!({ "content": content });
-            if let Some(bm) = &message.bridged_message {
-                if let Some(name) = &bm.user_display_name {
-                    body["username"] = json!(name);
+        let mut first_transformed: Option<GenericMessage> = None;
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let sent = if let Some(wh) = &webhook {
+                let mut body = json!({ "content": chunk });
+                if let Some(bm) = &message.bridged_message {
+                    if let Some(name) = &bm.user_display_name {
+                        body["username"] = json!(name);
+                    }
+                    if let Some(avatar) = &bm.user_avatar_url {
+                        body["avatar_url"] = json!(avatar);
+                    }
                 }
-                if let Some(avatar) = &bm.user_avatar_url {
-                    body["avatar_url"] = json!(avatar);
+                merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
+                self.rest_json(
+                    reqwest::Method::POST,
+                    &format!("webhooks/{}/{}?wait=true", wh.id, wh.token),
+                    Some(&body),
+                )
+                .await?
+            } else {
+                let mut body = json!({ "content": chunk });
+                if idx == 0 {
+                    if let Some(replied) = &message.message_id_replied {
+                        body["message_reference"] = json!({
+                            "message_id": replied,
+                            "fail_if_not_exists": false
+                        });
+                    }
                 }
+                merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
+                self.rest_json(
+                    reqwest::Method::POST,
+                    &format!("channels/{}/messages", message.chat_id),
+                    Some(&body),
+                )
+                .await?
+            };
+            let transformed = self.transform_message(&sent);
+            if used_webhook && !transformed.message_id.is_empty() {
+                let mut ids = self.webhook_message_ids.lock().await;
+                if ids.len() > 2000 {
+                    ids.clear();
+                }
+                ids.insert(transformed.message_id.clone());
             }
-            merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
-            self.rest_json(
-                reqwest::Method::POST,
-                &format!("webhooks/{}/{}?wait=true", wh.id, wh.token),
-                Some(&body),
-            )
-            .await?
-        } else {
-            let mut body = json!({ "content": content });
-            if let Some(replied) = &message.message_id_replied {
-                body["message_reference"] = json!({
-                    "message_id": replied,
-                    "fail_if_not_exists": false
-                });
+            if first_transformed.is_none() {
+                first_transformed = Some(transformed);
             }
-            merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
-            self.rest_json(
-                reqwest::Method::POST,
-                &format!("channels/{}/messages", message.chat_id),
-                Some(&body),
-            )
-            .await?
-        };
-        let transformed = self.transform_message(&sent);
-        if used_webhook && !transformed.message_id.is_empty() {
-            let mut ids = self.webhook_message_ids.lock().await;
-            if ids.len() > 2000 {
-                ids.clear();
-            }
-            ids.insert(transformed.message_id.clone());
         }
-        Ok(transformed)
+        Ok(first_transformed.unwrap_or_default())
     }
 
-    async fn edit_message(&self, mut message: MessageToEdit) -> Result<()> {
+    async fn edit_message(&self, message: MessageToEdit) -> Result<()> {
         let is_webhook_msg = !message.is_service_message
             && self
                 .webhook_message_ids
                 .lock()
                 .await
                 .contains(&message.message_id);
-        let sender_prefix = if !is_webhook_msg {
-            message
-                .bridged_message
-                .as_ref()
-                .and_then(|b| b.user_handle.as_deref().or(b.user_display_name.as_deref()))
-                .filter(|s| !s.is_empty())
-                .map(|handle| format!("{handle}: "))
-        } else {
-            None
+
+        let build_content = |as_webhook: bool| -> String {
+            let mut msg = message.clone();
+            let sender_prefix = if !as_webhook {
+                msg.bridged_message
+                    .as_ref()
+                    .and_then(|b| b.user_handle.as_deref().or(b.user_display_name.as_deref()))
+                    .filter(|s| !s.is_empty())
+                    .map(|handle| format!("{handle}: "))
+            } else {
+                None
+            };
+            let include_media_prefix = !as_webhook || msg.media.is_none();
+            apply_outgoing_prefixes(
+                &mut msg.text,
+                &mut msg.entities,
+                &mut msg.bridging_prefix,
+                &mut msg.media_bridging_prefix,
+                sender_prefix.as_deref(),
+                include_media_prefix,
+            );
+            let rendered = Self::render_dfm(msg.entities.as_deref().unwrap_or(&[]), &msg.text);
+            let media_urls = msg
+                .media
+                .iter()
+                .chain(msg.extra_media.iter())
+                .map(|m| m.url.as_str())
+                .filter(|u| !u.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            truncate_discord_content(
+                format!("{rendered} {media_urls}").trim(),
+                DISCORD_MAX_CONTENT_CHARS,
+            )
         };
-        let include_media_prefix = !is_webhook_msg || message.media.is_none();
-        apply_outgoing_prefixes(
-            &mut message.text,
-            &mut message.entities,
-            &mut message.bridging_prefix,
-            &mut message.media_bridging_prefix,
-            sender_prefix.as_deref(),
-            include_media_prefix,
-        );
-        let rendered = Self::render_dfm(message.entities.as_deref().unwrap_or(&[]), &message.text);
-        let media_urls = message
-            .media
-            .iter()
-            .chain(message.extra_media.iter())
-            .map(|m| m.url.as_str())
-            .filter(|u| !u.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let content = format!("{rendered} {media_urls}").trim().to_string();
-        if content.is_empty() {
-            return Ok(());
-        }
+
         if is_webhook_msg {
-            if let Some(wh) = self.webhooks.lock().await.get(&message.chat_id).cloned() {
+            let content = build_content(true);
+            if content.is_empty() {
+                return Ok(());
+            }
+            if let Some(wh) = self.get_webhook_for_channel(&message.chat_id).await {
                 let mut body = json!({ "content": content });
                 merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
                 let _ = self
@@ -776,15 +821,57 @@ impl GenericClient for DiscordBotClient {
                 return Ok(());
             }
         }
+
+        let content = build_content(false);
+        if content.is_empty() {
+            return Ok(());
+        }
         let mut body = json!({ "content": content });
         merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
-        self.rest_json(
-            reqwest::Method::PATCH,
-            &format!("channels/{}/messages/{}", message.chat_id, message.message_id),
-            Some(&body),
-        )
-        .await?;
-        Ok(())
+        match self
+            .rest_json(
+                reqwest::Method::PATCH,
+                &format!("channels/{}/messages/{}", message.chat_id, message.message_id),
+                Some(&body),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            // After a restart or cache eviction, webhook-authored messages are no longer in
+            // `webhook_message_ids`, causing bot PATCH to return HTTP 403 code 50005.
+            // Retry via the channel webhook endpoint when that happens.
+            Err(err)
+                if !message.is_service_message
+                    && err
+                        .downcast_ref::<DiscordBotApiError>()
+                        .is_some_and(|e| e.status == 403 && e.code == Some(50005)) =>
+            {
+                if let Some(wh) = self.get_webhook_for_channel(&message.chat_id).await {
+                    let wh_content = build_content(true);
+                    if !wh_content.is_empty() {
+                        let mut wh_body = json!({ "content": wh_content });
+                        merge_platform_extra(&mut wh_body, message.platform_message_extra.as_ref());
+                        self.rest_json(
+                            reqwest::Method::PATCH,
+                            &format!(
+                                "webhooks/{}/{}/messages/{}",
+                                wh.id, wh.token, message.message_id
+                            ),
+                            Some(&wh_body),
+                        )
+                        .await?;
+                        let mut ids = self.webhook_message_ids.lock().await;
+                        if ids.len() > 2000 {
+                            ids.clear();
+                        }
+                        ids.insert(message.message_id.clone());
+                        return Ok(());
+                    }
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn apply_reaction(&self, reaction: GenericMessageReaction) -> Result<()> {
@@ -821,15 +908,60 @@ impl GenericClient for DiscordBotClient {
                 .await
                 .push(&key, &reaction.reaction, Duration::from_secs(3600));
             let enc = percent_encode_emoji(&reaction.reaction);
-            self.rest_json(
-                reqwest::Method::PUT,
-                &format!(
-                    "channels/{}/messages/{}/reactions/{enc}/@me",
-                    reaction.chat_id, reaction.message_id
-                ),
-                None,
-            )
-            .await?;
+            match self
+                .rest_json(
+                    reqwest::Method::PUT,
+                    &format!(
+                        "channels/{}/messages/{}/reactions/{enc}/@me",
+                        reaction.chat_id, reaction.message_id
+                    ),
+                    None,
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(err)
+                    if err
+                        .downcast_ref::<DiscordBotApiError>()
+                        .is_some_and(|e| e.status == 400 && e.code == Some(10014)) =>
+                {
+                    let stripped = reaction.reaction.replace('\u{FE0F}', "");
+                    if !stripped.is_empty() && stripped != reaction.reaction {
+                        let enc2 = percent_encode_emoji(&stripped);
+                        if let Err(err2) = self
+                            .rest_json(
+                                reqwest::Method::PUT,
+                                &format!(
+                                    "channels/{}/messages/{}/reactions/{enc2}/@me",
+                                    reaction.chat_id, reaction.message_id
+                                ),
+                                None,
+                            )
+                            .await
+                        {
+                            if err2
+                                .downcast_ref::<DiscordBotApiError>()
+                                .is_some_and(|e| e.status == 400 && e.code == Some(10014))
+                            {
+                                tracing::debug!(
+                                    "[DiscordBotClient] Ignoring unsupported emoji reaction {:?} in {}",
+                                    reaction.reaction,
+                                    reaction.chat_id
+                                );
+                                return Ok(());
+                            }
+                            return Err(err2);
+                        }
+                    } else {
+                        tracing::debug!(
+                            "[DiscordBotClient] Ignoring unsupported emoji reaction {:?} in {}",
+                            reaction.reaction,
+                            reaction.chat_id
+                        );
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
     }

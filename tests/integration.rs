@@ -7261,3 +7261,367 @@ mod xchat_media_cache {
         Ok(())
     }
 }
+
+#[tokio::test]
+async fn sg_log_fixes_redaction_retries_puppets_and_discord_edge_cases() -> Result<()> {
+    use std::sync::atomic::AtomicU32;
+    use tietie_bot::log_sink::redact_url_secrets;
+
+    // 1. URL secret redaction covers both Telegram bot tokens and Discord webhook tokens
+    let raw_err = "error sending request for url (https://api.telegram.org/bot5141199008:AAFQZNVGz04yYOpA9rfetIpjVreJrm41REg/getUpdates) and https://discord.com/api/v10/webhooks/1488459674062815375/Se8UVv68YzFJ7Snb0btg0mvpwDFLrrGzun3Qt4Bsh5SRdmjroUSpBW5A3HD8NG_jlGdd?wait=true";
+    let redacted = redact_url_secrets(raw_err);
+    assert!(!redacted.contains("AAFQZNVGz04yYOpA9rfetIpjVreJrm41REg"));
+    assert!(!redacted.contains("Se8UVv68YzFJ7Snb0btg0mvpwDFLrrGzun3Qt4Bsh5SRdmjroUSpBW5A3HD8NG_jlGdd"));
+    assert!(redacted.contains("/webhooks/1488459674062815375/[redacted]?wait=true"));
+
+    // 2. Matrix custom puppet caches 401 M_UNKNOWN_TOKEN until the user replaces the token
+    let whoami_calls = Arc::new(AtomicU32::new(0));
+    let wc = Arc::clone(&whoami_calls);
+    let mock_mx_app = axum::Router::new()
+        .route(
+            "/_matrix/client/v3/account/whoami",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let c = Arc::clone(&wc);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth.contains("NEW_VALID_TOKEN") {
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({ "user_id": "@alice:example.test" })),
+                        )
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({
+                                "errcode": "M_UNKNOWN_TOKEN",
+                                "error": "Token is not active"
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/_matrix/client/v3/rooms/{room}/state/m.room.member/{uid}",
+            axum::routing::get(|| async { axum::Json(json!({ "membership": "join" })) }),
+        )
+        .route(
+            "/_matrix/client/v3/rooms/{room}/send/{ev_type}/{txn}",
+            axum::routing::put(|| async { axum::Json(json!({ "event_id": "$ev1" })) }),
+        );
+    let mx_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mx_port = mx_listener.local_addr()?.port();
+    let mx_srv = tokio::spawn(async move {
+        let _ = axum::serve(mx_listener, mock_mx_app).await;
+    });
+
+    let dir = tempdir()?;
+    let db = Database::open(dir.path().join("fixes.db"))?;
+    db.init_all().await?;
+    let mx_base = format!("http://127.0.0.1:{mx_port}");
+    db.set_puppet(
+        "telegram",
+        "432451705",
+        "matrix",
+        &format!("EXPIRED_TOKEN@{mx_base}"),
+    )
+    .await?;
+
+    let mx = MatrixUserBotClient::new(
+        mx_base.clone(),
+        "HOST_TOKEN".to_string(),
+        "http://127.0.0.1:9999".to_string(),
+        dir.path().join("mx-store.json"),
+    );
+    mx.set_database(db.clone()).await;
+
+    let make_mx_msg = |txt: &str| MessageToSend {
+        client_name: "matrix".to_string(),
+        chat_id: "!r:test".to_string(),
+        text: txt.to_string(),
+        bridged_message: Some(Box::new(GenericMessage {
+            client_name: "telegram".to_string(),
+            user_id: "432451705".to_string(),
+            user_display_name: Some("Alice".to_string()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    mx.send_message(make_mx_msg("msg1")).await?;
+    mx.send_message(make_mx_msg("msg2")).await?;
+    mx.send_message(make_mx_msg("msg3")).await?;
+    assert_eq!(
+        whoami_calls.load(Ordering::SeqCst),
+        1,
+        "expired Matrix custom puppet token must only trigger /whoami once"
+    );
+    // Replacing the token in DB automatically invalidates the negative cache
+    db.set_puppet(
+        "telegram",
+        "432451705",
+        "matrix",
+        &format!("NEW_VALID_TOKEN@{mx_base}"),
+    )
+    .await?;
+    let sent_after_fix = mx.send_message(make_mx_msg("msg4")).await?;
+    assert_eq!(sent_after_fix.user_id, "@alice:example.test");
+    assert_eq!(whoami_calls.load(Ordering::SeqCst), 2);
+    mx_srv.abort();
+
+    // 3. Telegram: 401 puppet negative cache, reply-target-missing retry, ignorable reaction 400
+    let tg_getchat_calls = Arc::new(AtomicU32::new(0));
+    let tg_send_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let gc = Arc::clone(&tg_getchat_calls);
+    let sc = Arc::clone(&tg_send_calls);
+    let mock_tg_app = axum::Router::new().route(
+        "/bot{tok}/{method}",
+        axum::routing::post(
+            move |axum::extract::Path((tok, method)): axum::extract::Path<(String, String)>,
+                  axum::Json(payload): axum::Json<Value>| {
+                let gc = Arc::clone(&gc);
+                let sc = Arc::clone(&sc);
+                async move {
+                    if tok == "111111:BAD_PUPPET_TOKEN" && method == "getChat" {
+                        gc.fetch_add(1, Ordering::SeqCst);
+                        return axum::Json(json!({
+                            "ok": false,
+                            "error_code": 401,
+                            "description": "Unauthorized"
+                        }));
+                    }
+                    if method == "sendMessage" {
+                        sc.lock().await.push(payload.clone());
+                        if payload.get("reply_to_message_id").is_some() {
+                            return axum::Json(json!({
+                                "ok": false,
+                                "error_code": 400,
+                                "description": "Bad Request: message to be replied not found"
+                            }));
+                        }
+                        return axum::Json(json!({
+                            "ok": true,
+                            "result": {
+                                "message_id": 77,
+                                "chat": { "id": -1001, "type": "supergroup" },
+                                "text": payload.get("text").and_then(|v| v.as_str()).unwrap_or("")
+                            }
+                        }));
+                    }
+                    if method == "setMessageReaction" {
+                        return axum::Json(json!({
+                            "ok": false,
+                            "error_code": 400,
+                            "description": "Bad Request: message to react not found"
+                        }));
+                    }
+                    axum::Json(json!({ "ok": true, "result": {} }))
+                }
+            },
+        ),
+    );
+    let tg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let tg_port = tg_listener.local_addr()?.port();
+    let tg_srv = tokio::spawn(async move {
+        let _ = axum::serve(tg_listener, mock_tg_app).await;
+    });
+    db.set_puppet("matrix", "@bad:m", "telegram", "111111:BAD_PUPPET_TOKEN")
+        .await?;
+    let tg = TelegramBotClient::with_api_root(
+        "999999:HOST_TG_TOKEN".to_string(),
+        format!("http://127.0.0.1:{tg_port}"),
+        "http://127.0.0.1:9999".to_string(),
+        db.clone(),
+    );
+    for text in ["first", "second"] {
+        tg.send_message(MessageToSend {
+            client_name: "telegram".to_string(),
+            chat_id: "-1001".to_string(),
+            text: text.to_string(),
+            message_id_replied: Some("40404".to_string()),
+            bridged_message: Some(Box::new(GenericMessage {
+                client_name: "matrix".to_string(),
+                user_id: "@bad:m".to_string(),
+                user_display_name: Some("BadUser".to_string()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+        .await?;
+    }
+    assert_eq!(
+        tg_getchat_calls.load(Ordering::SeqCst),
+        1,
+        "401 Unauthorized Telegram puppet token must be negatively cached after first failure"
+    );
+    // Reaction on deleted message should silently succeed
+    tg.apply_reaction(GenericMessageReaction {
+        client_name: "telegram".to_string(),
+        chat_id: "-1001".to_string(),
+        message_id: "40404".to_string(),
+        reaction: "👍".to_string(),
+        ..Default::default()
+    })
+    .await?;
+    tg_srv.abort();
+
+    // 4. DiscordBot: 429 retry, >2000 char splitting, 50005 webhook edit fallback, 10014 reaction tolerance
+    let dc_rate_hits = Arc::new(AtomicU32::new(0));
+    let dc_webhook_posts = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let dc_webhook_edits = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let dc_reaction_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rh = Arc::clone(&dc_rate_hits);
+    let wp = Arc::clone(&dc_webhook_posts);
+    let we = Arc::clone(&dc_webhook_edits);
+    let rp = Arc::clone(&dc_reaction_paths);
+    let mock_dcb_app = axum::Router::new()
+        .route(
+            "/channels/{ch}/webhooks",
+            axum::routing::get(|| async {
+                axum::Json(json!([{
+                    "id": "wh1",
+                    "token": "wh_secret_tok",
+                    "application_id": "app1"
+                }]))
+            }),
+        )
+        .route(
+            "/webhooks/{id}/{tok}",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let rh = Arc::clone(&rh);
+                let wp = Arc::clone(&wp);
+                async move {
+                    if rh.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            axum::Json(json!({ "message": "You are being rate limited.", "retry_after": 0.02 })),
+                        );
+                    }
+                    let mut list = wp.lock().await;
+                    let idx = list.len() + 1;
+                    list.push(body.clone());
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "id": format!("wh-msg-{idx}"),
+                            "content": body["content"],
+                            "channel_id": "ch1",
+                            "author": { "id": "wh1", "username": "Alice" }
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/channels/{ch}/messages/{mid}",
+            axum::routing::patch(|| async {
+                (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(json!({
+                        "code": 50005,
+                        "message": "Cannot edit a message authored by another user"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/webhooks/{id}/{tok}/messages/{mid}",
+            axum::routing::patch(move |axum::Json(body): axum::Json<Value>| {
+                let we = Arc::clone(&we);
+                async move {
+                    we.lock().await.push(body);
+                    (StatusCode::OK, axum::Json(json!({ "id": "old-wh-msg" })))
+                }
+            }),
+        )
+        .route(
+            "/channels/{ch}/messages/{mid}/reactions/{emoji}/@me",
+            axum::routing::put(
+                move |axum::extract::Path((_, _, emoji)): axum::extract::Path<(
+                    String,
+                    String,
+                    String,
+                )>| {
+                    let rp = Arc::clone(&rp);
+                    async move {
+                        rp.lock().await.push(emoji.clone());
+                        if emoji.contains("unknown") {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                axum::Json(json!({ "code": 10014, "message": "Unknown Emoji" })),
+                            );
+                        }
+                        (StatusCode::NO_CONTENT, axum::Json(Value::Null))
+                    }
+                },
+            ),
+        );
+    let dcb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let dcb_port = dcb_listener.local_addr()?.port();
+    let dcb_srv = tokio::spawn(async move {
+        let _ = axum::serve(dcb_listener, mock_dcb_app).await;
+    });
+
+    let dcb = DiscordBotClient::with_api_base(
+        "bot-tok".to_string(),
+        "app1".to_string(),
+        "Bot".to_string(),
+        format!("http://127.0.0.1:{dcb_port}"),
+        db.clone(),
+    );
+    // Long message (>2000 chars) hits 429 once then splits cleanly into 2 webhook chunks
+    let long_text = format!("{} {}", "甲".repeat(1500), "乙".repeat(1000));
+    dcb.send_message(MessageToSend {
+        client_name: "discord-bot".to_string(),
+        chat_id: "ch1".to_string(),
+        text: long_text,
+        bridged_message: Some(Box::new(GenericMessage {
+            client_name: "telegram".to_string(),
+            user_id: "u1".to_string(),
+            user_display_name: Some("Alice".to_string()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+    .await?;
+    let posts = dc_webhook_posts.lock().await;
+    assert_eq!(posts.len(), 2, "2501-char message must split into 2 Discord messages");
+    assert!(posts
+        .iter()
+        .all(|p| p["content"].as_str().unwrap_or("").chars().count() <= 2000));
+    drop(posts);
+
+    // Editing a webhook-authored message whose ID is NOT in memory (e.g. post-restart) recovers from 50005
+    dcb.edit_message(MessageToEdit {
+        client_name: "discord-bot".to_string(),
+        chat_id: "ch1".to_string(),
+        message_id: "pre-restart-wh-msg".to_string(),
+        text: "edited cleanly".to_string(),
+        bridged_message: Some(Box::new(GenericMessage {
+            client_name: "telegram".to_string(),
+            user_id: "u1".to_string(),
+            user_display_name: Some("Alice".to_string()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+    .await?;
+    assert_eq!(dc_webhook_edits.lock().await.len(), 1);
+    assert_eq!(dc_webhook_edits.lock().await[0]["content"], "edited cleanly");
+
+    // Unsupported reaction emoji returning 10014 does not fail bridging
+    dcb.apply_reaction(GenericMessageReaction {
+        client_name: "discord-bot".to_string(),
+        chat_id: "ch1".to_string(),
+        message_id: "m1".to_string(),
+        reaction: "unknown_custom_emoji".to_string(),
+        ..Default::default()
+    })
+    .await?;
+
+    dcb_srv.abort();
+    Ok(())
+}

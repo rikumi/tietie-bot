@@ -102,6 +102,8 @@ pub fn parse_telegram_bot_id_from_token(token: &str) -> Option<i64> {
     id_part.parse::<i64>().ok()
 }
 
+type PuppetChatDeniedCache = HashMap<(String, String, String), (String, std::time::Instant)>;
+
 pub struct TelegramBotClient {
     token: String,
     api_root: String,
@@ -112,6 +114,10 @@ pub struct TelegramBotClient {
     self_user_id: Arc<Mutex<Option<i64>>>,
     /// Verified puppet bot token per `(from_client, from_user_id, chat_id)`.
     puppet_chat_cache: Arc<Mutex<PuppetChatCache>>,
+    /// Puppet bot tokens rejected with HTTP 401 Unauthorized, cached until the user sets a new token.
+    invalid_puppet_tokens: Arc<Mutex<HashSet<String>>>,
+    /// Temporary negative cache when a puppet bot cannot access a specific chat (400 chat not found / 403).
+    puppet_chat_denied_cache: Arc<Mutex<PuppetChatDeniedCache>>,
     /// Puppet bot token that sent `(chat_id, message_id)` so edits/deletes use the same bot.
     puppet_message_tokens: Arc<Mutex<PuppetMessageTokens>>,
     /// Known Telegram numeric user IDs of configured puppet bots, used to ignore their echoed updates.
@@ -158,6 +164,8 @@ impl TelegramBotClient {
             reactions: Arc::new(Mutex::new(ReactionStack::default())),
             self_user_id: Arc::new(Mutex::new(None)),
             puppet_chat_cache: Arc::new(Mutex::new(HashMap::new())),
+            invalid_puppet_tokens: Arc::new(Mutex::new(HashSet::new())),
+            puppet_chat_denied_cache: Arc::new(Mutex::new(HashMap::new())),
             puppet_message_tokens: Arc::new(Mutex::new(HashMap::new())),
             puppet_bot_ids: Arc::new(Mutex::new(HashSet::new())),
             pending_media_groups: Arc::new(Mutex::new(HashMap::new())),
@@ -177,6 +185,8 @@ impl TelegramBotClient {
             reactions: Arc::clone(&self.reactions),
             self_user_id: Arc::clone(&self.self_user_id),
             puppet_chat_cache: Arc::clone(&self.puppet_chat_cache),
+            invalid_puppet_tokens: Arc::clone(&self.invalid_puppet_tokens),
+            puppet_chat_denied_cache: Arc::clone(&self.puppet_chat_denied_cache),
             puppet_message_tokens: Arc::clone(&self.puppet_message_tokens),
             puppet_bot_ids: Arc::clone(&self.puppet_bot_ids),
             pending_media_groups: Arc::clone(&self.pending_media_groups),
@@ -210,18 +220,25 @@ impl TelegramBotClient {
         method: &str,
         payload: &Value,
     ) -> Result<Value> {
-        for attempt in 0..=2u8 {
+        for attempt in 0..=3u8 {
             let resp = self
                 .http
                 .post(self.endpoint_with_token(token, method))
                 .json(payload)
                 .send()
                 .await
-                .with_context(|| format!("Telegram HTTP request failed on {method}"))?;
-            let body: Value = resp
-                .json()
-                .await
-                .with_context(|| format!("Telegram invalid JSON response on {method}"))?;
+                .map_err(|err| {
+                    anyhow!(
+                        "Telegram HTTP request failed on {method}: {}",
+                        crate::log_sink::redact_url_secrets(&err.to_string())
+                    )
+                })?;
+            let body: Value = resp.json().await.map_err(|err| {
+                anyhow!(
+                    "Telegram invalid JSON response on {method}: {}",
+                    crate::log_sink::redact_url_secrets(&err.to_string())
+                )
+            })?;
             if body.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                 return Ok(body.get("result").cloned().unwrap_or(Value::Null));
             }
@@ -232,8 +249,8 @@ impl TelegramBotClient {
                 .unwrap_or("Unknown Telegram error")
                 .to_string();
             let retry_after = body.pointer("/parameters/retry_after").and_then(|v| v.as_u64());
-            if error_code == 429 && attempt < 2 {
-                if let Some(secs) = retry_after.filter(|&s| s <= 15) {
+            if error_code == 429 && attempt < 3 {
+                if let Some(secs) = retry_after.filter(|&s| s <= 35) {
                     tokio::time::sleep(Duration::from_millis(secs.max(1) * 1000 + 500)).await;
                     continue;
                 }
@@ -269,6 +286,10 @@ impl TelegramBotClient {
         {
             let mut cache = self.puppet_chat_cache.lock().await;
             cache.retain(|(fc, uid, _), _| !(fc == from_client && uid == from_user_id));
+        }
+        {
+            let mut denied = self.puppet_chat_denied_cache.lock().await;
+            denied.retain(|(fc, uid, _), _| !(fc == from_client && uid == from_user_id));
         }
         self.refresh_puppet_bot_ids().await;
     }
@@ -334,6 +355,9 @@ impl TelegramBotClient {
         if token.is_empty() {
             return None;
         }
+        if self.invalid_puppet_tokens.lock().await.contains(&token) {
+            return None;
+        }
         if let Some(bot_id) = parse_telegram_bot_id_from_token(&token) {
             self.puppet_bot_ids.lock().await.insert(bot_id);
         }
@@ -351,6 +375,14 @@ impl TelegramBotClient {
         {
             return Some(token);
         }
+        {
+            let denied = self.puppet_chat_denied_cache.lock().await;
+            if let Some((denied_tok, until)) = denied.get(&cache_key) {
+                if denied_tok == &token && std::time::Instant::now() < *until {
+                    return None;
+                }
+            }
+        }
         match self
             .call_api_with_token(&token, "getChat", &json!({ "chat_id": chat_id }))
             .await
@@ -364,6 +396,24 @@ impl TelegramBotClient {
                 Some(token)
             }
             Err(err) => {
+                if let Some(tg_err) = err.downcast_ref::<TelegramApiError>() {
+                    if tg_err.error_code == 401 {
+                        let mut bad = self.invalid_puppet_tokens.lock().await;
+                        if bad.len() > 2000 {
+                            bad.clear();
+                        }
+                        bad.insert(token);
+                    } else if matches!(tg_err.error_code, 400 | 403) {
+                        let mut denied = self.puppet_chat_denied_cache.lock().await;
+                        if denied.len() > 2000 {
+                            denied.clear();
+                        }
+                        denied.insert(
+                            cache_key,
+                            (token, std::time::Instant::now() + Duration::from_secs(600)),
+                        );
+                    }
+                }
                 tracing::warn!(
                     "[TelegramBotClient] Puppet bot for {from_client}:{from_user_id} cannot access chat {chat_id}, falling back to host bot: {err:#}"
                 );
@@ -530,6 +580,27 @@ impl TelegramBotClient {
         false
     }
 
+    fn is_reply_target_missing_error(err: &anyhow::Error) -> bool {
+        if let Some(tg_err) = err.downcast_ref::<TelegramApiError>() {
+            let lower = tg_err.description.to_ascii_lowercase();
+            return tg_err.error_code == 400
+                && (lower.contains("message to be replied not found")
+                    || lower.contains("replied message not found")
+                    || lower.contains("reply message not found"));
+        }
+        false
+    }
+
+    fn is_ignorable_reaction_error(err: &anyhow::Error) -> bool {
+        if let Some(tg_err) = err.downcast_ref::<TelegramApiError>() {
+            let lower = tg_err.description.to_ascii_lowercase();
+            return tg_err.error_code == 400
+                && (lower.contains("message to react not found")
+                    || lower.contains("reaction_invalid"));
+        }
+        false
+    }
+
     async fn prepare_telegram_sticker_upload(
         &self,
         media: &GenericMedia,
@@ -643,7 +714,14 @@ impl TelegramBotClient {
             .post(self.endpoint_with_token(token, upload.method))
             .multipart(form)
             .send()
-            .await?;
+            .await
+            .map_err(|err| {
+                anyhow!(
+                    "Telegram multipart upload failed on {}: {}",
+                    upload.method,
+                    crate::log_sink::redact_url_secrets(&err.to_string())
+                )
+            })?;
         let body: Value = resp.json().await?;
         if body.get("ok").and_then(|v| v.as_bool()) == Some(true) {
             return Ok(body.get("result").cloned().unwrap_or(Value::Null));
@@ -854,7 +932,19 @@ impl TelegramBotClient {
         let sent = if let Some(v) = converted_sticker_sent {
             v
         } else {
-            match self.call_api_with_token(token, method, &payload).await {
+            let call_res = match self.call_api_with_token(token, method, &payload).await {
+                Err(err)
+                    if payload.get("reply_to_message_id").is_some()
+                        && Self::is_reply_target_missing_error(&err) =>
+                {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.remove("reply_to_message_id");
+                    }
+                    self.call_api_with_token(token, method, &payload).await
+                }
+                other => other,
+            };
+            match call_res {
                 Ok(v) => v,
                 Err(err) if message.media.is_some() && Self::is_remote_url_fetch_error(&err) => {
                     let media = message.media.as_ref().unwrap();
@@ -2006,6 +2096,9 @@ impl GenericClient for TelegramBotClient {
             {
                 Ok(_) => return Ok(()),
                 Err(err) => {
+                    if Self::is_ignorable_reaction_error(&err) {
+                        return Ok(());
+                    }
                     tracing::warn!(
                         "[TelegramBotClient] Puppet reaction failed in {}, falling back to host bot: {err:#}",
                         reaction.chat_id
@@ -2028,15 +2121,21 @@ impl GenericClient for TelegramBotClient {
                 .push(&key, &reaction.reaction, Duration::from_secs(3600));
             json!([{ "type": "emoji", "emoji": to_telegram_reaction_emoji(&reaction.reaction) }])
         };
-        self.call_api(
-            "setMessageReaction",
-            &json!({
-                "chat_id": reaction.chat_id,
-                "message_id": msg_id,
-                "reaction": reactions_payload,
-            }),
-        )
-        .await?;
+        if let Err(err) = self
+            .call_api(
+                "setMessageReaction",
+                &json!({
+                    "chat_id": reaction.chat_id,
+                    "message_id": msg_id,
+                    "reaction": reactions_payload,
+                }),
+            )
+            .await
+        {
+            if !Self::is_ignorable_reaction_error(&err) {
+                return Err(err);
+            }
+        }
         Ok(())
     }
 

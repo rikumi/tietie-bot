@@ -28,6 +28,78 @@ const NON_RECOVERABLE_CODES: &[u16] = &[4004, 4010, 4011, 4012, 4013, 4014];
 const SPAM_MODE_INTERVAL: Duration = Duration::from_secs(3);
 const SPAM_MODE_COUNT: u32 = 10;
 const DISCORD_MSG_FLAG_LOADING: u64 = 1 << 7;
+pub(crate) const DISCORD_MAX_CONTENT_CHARS: usize = 2000;
+
+pub(crate) fn split_discord_content(content: &str, max_chars: usize) -> Vec<String> {
+    if max_chars == 0 || content.chars().count() <= max_chars {
+        return vec![content.to_string()];
+    }
+    let mut parts = Vec::new();
+    let mut rest = content;
+    while !rest.is_empty() {
+        if rest.chars().count() <= max_chars {
+            parts.push(rest.to_string());
+            break;
+        }
+        // Byte index after `max_chars` characters
+        let max_byte = rest
+            .char_indices()
+            .nth(max_chars)
+            .map(|(idx, _)| idx)
+            .unwrap_or(rest.len());
+        let window = &rest[..max_byte];
+        // Prefer breaking at a newline or space in the second half of the window
+        let min_break = max_byte / 2;
+        let split_at = window
+            .rfind('\n')
+            .filter(|&i| i >= min_break)
+            .or_else(|| window.rfind(' ').filter(|&i| i >= min_break))
+            .map(|i| i + 1)
+            .unwrap_or(max_byte);
+        let chunk = rest[..split_at].trim_end();
+        if !chunk.is_empty() {
+            parts.push(chunk.to_string());
+        } else {
+            parts.push(rest[..max_byte].to_string());
+            rest = &rest[max_byte..];
+            continue;
+        }
+        rest = rest[split_at..].trim_start_matches('\n');
+    }
+    if parts.is_empty() {
+        parts.push(content.chars().take(max_chars).collect());
+    }
+    parts
+}
+
+pub(crate) fn truncate_discord_content(content: &str, max_chars: usize) -> String {
+    if content.chars().count() <= max_chars {
+        return content.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = content.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+pub(crate) fn parse_discord_retry_after(
+    headers: &reqwest::header::HeaderMap,
+    parsed_body: &Value,
+) -> Option<Duration> {
+    let secs = parsed_body
+        .get("retry_after")
+        .and_then(|v| v.as_f64())
+        .or_else(|| {
+            headers
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<f64>().ok())
+        })?;
+    if !secs.is_finite() || secs < 0.0 || secs > 30.0 {
+        return None;
+    }
+    Some(Duration::from_millis((secs * 1000.0) as u64 + 250))
+}
 
 pub fn convert_discord_message(text: &str) -> String {
     static RTL_RE: OnceLock<Regex> = OnceLock::new();
@@ -224,35 +296,62 @@ impl DiscordUserBotClient {
     ) -> Result<Value> {
         let url = format!("{}/{}", self.api_base, endpoint.trim_start_matches('/'));
         let sp = self.super_properties_b64.lock().await.clone();
-        let mut req = self
-            .http
-            .request(method, &url)
-            .header("authorization", &self.token)
-            .header("user-agent", CHROME_UA)
-            .header("x-super-properties", sp)
-            .header("x-discord-locale", "zh-CN")
-            .header("x-discord-timezone", "Asia/Shanghai")
-            .header("origin", "https://discord.com")
-            .header("referer", "https://discord.com/channels/@me");
-        if let Some(b) = body {
-            req = req.json(b);
+        for attempt in 0..=3u8 {
+            let mut req = self
+                .http
+                .request(method.clone(), &url)
+                .header("authorization", &self.token)
+                .header("user-agent", CHROME_UA)
+                .header("x-super-properties", sp.clone())
+                .header("x-discord-locale", "zh-CN")
+                .header("x-discord-timezone", "Asia/Shanghai")
+                .header("origin", "https://discord.com")
+                .header("referer", "https://discord.com/channels/@me");
+            if let Some(b) = body {
+                req = req.json(b);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(err) => {
+                    if attempt < 3 && (err.is_timeout() || err.is_connect()) {
+                        tokio::time::sleep(Duration::from_secs(1u64 << attempt)).await;
+                        continue;
+                    }
+                    return Err(anyhow::anyhow!(
+                        "{}",
+                        crate::log_sink::redact_url_secrets(&err.to_string())
+                    ));
+                }
+            };
+            let status = resp.status().as_u16();
+            let headers = resp.headers().clone();
+            if status == 204 {
+                return Ok(Value::Null);
+            }
+            let text = resp.text().await.unwrap_or_default();
+            let parsed: Value =
+                serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+            if (200..300).contains(&status) {
+                return Ok(parsed);
+            }
+            if status == 429 && attempt < 3 {
+                if let Some(wait) = parse_discord_retry_after(&headers, &parsed) {
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+            }
+            if matches!(status, 500 | 502 | 503 | 504) && attempt < 3 {
+                tokio::time::sleep(Duration::from_secs(1u64 << attempt)).await;
+                continue;
+            }
+            return Err(DiscordUserApiError {
+                status,
+                code: parsed.get("code").and_then(|v| v.as_i64()),
+                body: text,
+            }
+            .into());
         }
-        let resp = req.send().await?;
-        let status = resp.status().as_u16();
-        if status == 204 {
-            return Ok(Value::Null);
-        }
-        let text = resp.text().await.unwrap_or_default();
-        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
-        if (200..300).contains(&status) {
-            return Ok(parsed);
-        }
-        Err(DiscordUserApiError {
-            status,
-            code: parsed.get("code").and_then(|v| v.as_i64()),
-            body: text,
-        }
-        .into())
+        unreachable!()
     }
 
     pub fn transform_message(&self, msg: &Value) -> GenericMessage {
@@ -698,28 +797,37 @@ impl GenericClient for DiscordUserBotClient {
         if content.is_empty() {
             content = "[空消息]".to_string();
         }
-        let mut body = json!({
-            "content": content,
-            "nonce": generate_snowflake_nonce(),
-            "tts": false,
-            "flags": 0
-        });
-        if let Some(replied) = &message.message_id_replied {
-            body["message_reference"] = json!({
-                "channel_id": message.chat_id,
-                "message_id": replied,
-                "fail_if_not_exists": false
+        let chunks = split_discord_content(&content, DISCORD_MAX_CONTENT_CHARS);
+        let mut first_sent: Option<Value> = None;
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let mut body = json!({
+                "content": chunk,
+                "nonce": generate_snowflake_nonce(),
+                "tts": false,
+                "flags": 0
             });
+            if idx == 0 {
+                if let Some(replied) = &message.message_id_replied {
+                    body["message_reference"] = json!({
+                        "channel_id": message.chat_id,
+                        "message_id": replied,
+                        "fail_if_not_exists": false
+                    });
+                }
+            }
+            merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
+            let sent = self
+                .rest_json(
+                    reqwest::Method::POST,
+                    &format!("channels/{}/messages", message.chat_id),
+                    Some(&body),
+                )
+                .await?;
+            if first_sent.is_none() {
+                first_sent = Some(sent);
+            }
         }
-        merge_platform_extra(&mut body, message.platform_message_extra.as_ref());
-        let sent = self
-            .rest_json(
-                reqwest::Method::POST,
-                &format!("channels/{}/messages", message.chat_id),
-                Some(&body),
-            )
-            .await?;
-        Ok(self.transform_message(&sent))
+        Ok(self.transform_message(first_sent.as_ref().unwrap_or(&Value::Null)))
     }
 
     async fn edit_message(&self, mut message: MessageToEdit) -> Result<()> {
@@ -745,7 +853,10 @@ impl GenericClient for DiscordUserBotClient {
             .filter(|u| !u.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        let content = format!("{} {media_urls}", message.text).trim().to_string();
+        let content = truncate_discord_content(
+            format!("{} {media_urls}", message.text).trim(),
+            DISCORD_MAX_CONTENT_CHARS,
+        );
         if content.is_empty() {
             return Ok(());
         }

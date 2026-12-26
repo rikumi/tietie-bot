@@ -100,6 +100,11 @@ pub fn parse_matrix_puppet_token(raw: &str) -> Option<(String, String)> {
     Some((base_url, token.to_string()))
 }
 
+fn is_matrix_invalid_token_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<MatrixApiError>()
+        .is_some_and(|e| e.status_code == 401 || e.errcode == "M_UNKNOWN_TOKEN")
+}
+
 pub async fn verify_matrix_puppet_token(
     http: &reqwest::Client,
     base_url: &str,
@@ -149,6 +154,9 @@ pub struct MatrixUserBotClient {
     puppet_sent_reactions: Arc<Mutex<HashMap<String, (String, String)>>>,
     /// Verified user-configured Matrix self-puppet accounts per `(from_client, from_user_id, room_id)`.
     custom_puppet_cache: Arc<Mutex<CustomPuppetCache>>,
+    /// Tokens known to be invalid/revoked (`HTTP 401` / `M_UNKNOWN_TOKEN`) per `(from_client, from_user_id)`,
+    /// avoiding repeated `/whoami` requests and log spam until the user configures a new token.
+    invalid_custom_puppet_tokens: Arc<Mutex<HashMap<(String, String), String>>>,
     /// Self-puppet credentials used to send `(room_id, event_id)` for subsequent edits.
     custom_puppet_message_creds: Arc<Mutex<CustomPuppetMessageCreds>>,
     /// Reactions sent by self-puppet accounts keyed by `message_id|emoji|source_user_id`.
@@ -191,6 +199,7 @@ impl MatrixUserBotClient {
             outgoing_reaction_users: Arc::new(Mutex::new(HashMap::new())),
             puppet_sent_reactions: Arc::new(Mutex::new(HashMap::new())),
             custom_puppet_cache: Arc::new(Mutex::new(HashMap::new())),
+            invalid_custom_puppet_tokens: Arc::new(Mutex::new(HashMap::new())),
             custom_puppet_message_creds: Arc::new(Mutex::new(HashMap::new())),
             custom_puppet_sent_reactions: Arc::new(Mutex::new(HashMap::new())),
             federation: Arc::new(Mutex::new(None)),
@@ -237,6 +246,17 @@ impl MatrixUserBotClient {
             .flatten()?;
         let (base_url, access_token) = parse_matrix_puppet_token(&raw_token)?;
 
+        let user_key = (from_client.to_string(), from_user_id.to_string());
+        if self
+            .invalid_custom_puppet_tokens
+            .lock()
+            .await
+            .get(&user_key)
+            .is_some_and(|bad| bad == &raw_token)
+        {
+            return None;
+        }
+
         let cache_key = (
             from_client.to_string(),
             from_user_id.to_string(),
@@ -251,9 +271,17 @@ impl MatrixUserBotClient {
         let user_id = match verify_matrix_puppet_token(&self.http, &base_url, &access_token).await {
             Ok(uid) => uid,
             Err(err) => {
-                tracing::warn!(
-                    "[MatrixUserBotClient] Custom puppet whoami failed for {from_client}:{from_user_id}: {err:#}"
-                );
+                if is_matrix_invalid_token_error(&err) {
+                    self.mark_custom_puppet_token_invalid(from_client, from_user_id, &raw_token)
+                        .await;
+                    tracing::warn!(
+                        "[MatrixUserBotClient] Custom puppet token invalid for {from_client}:{from_user_id} (cached until token changes): {err:#}"
+                    );
+                } else {
+                    tracing::warn!(
+                        "[MatrixUserBotClient] Custom puppet whoami failed for {from_client}:{from_user_id}: {err:#}"
+                    );
+                }
                 return None;
             }
         };
@@ -300,6 +328,26 @@ impl MatrixUserBotClient {
         }
         cache.insert(cache_key, puppet.clone());
         Some(puppet)
+    }
+
+    async fn mark_custom_puppet_token_invalid(
+        &self,
+        from_client: &str,
+        from_user_id: &str,
+        raw_token: &str,
+    ) {
+        {
+            let mut invalid = self.invalid_custom_puppet_tokens.lock().await;
+            if invalid.len() > 2000 {
+                invalid.clear();
+            }
+            invalid.insert(
+                (from_client.to_string(), from_user_id.to_string()),
+                raw_token.to_string(),
+            );
+        }
+        let mut cache = self.custom_puppet_cache.lock().await;
+        cache.retain(|(fc, uid, _), _| !(fc == from_client && uid == from_user_id));
     }
 
     async fn record_custom_puppet_message(
@@ -641,6 +689,7 @@ impl MatrixUserBotClient {
             outgoing_reaction_users: Arc::clone(&self.outgoing_reaction_users),
             puppet_sent_reactions: Arc::clone(&self.puppet_sent_reactions),
             custom_puppet_cache: Arc::clone(&self.custom_puppet_cache),
+            invalid_custom_puppet_tokens: Arc::clone(&self.invalid_custom_puppet_tokens),
             custom_puppet_message_creds: Arc::clone(&self.custom_puppet_message_creds),
             custom_puppet_sent_reactions: Arc::clone(&self.custom_puppet_sent_reactions),
             federation: Arc::clone(&self.federation),
@@ -1753,6 +1802,14 @@ impl GenericClient for MatrixUserBotClient {
                                     }
                                 }
                                 Err(err) => {
+                                    if is_matrix_invalid_token_error(&err) {
+                                        self.mark_custom_puppet_token_invalid(
+                                            &bridged.client_name,
+                                            &bridged.user_id,
+                                            &custom_puppet.raw_token,
+                                        )
+                                        .await;
+                                    }
                                     tracing::warn!(
                                         "[MatrixUserBotClient] Custom puppet media send failed in {}, falling back: {err:#}",
                                         message.chat_id
@@ -1843,6 +1900,14 @@ impl GenericClient for MatrixUserBotClient {
                                 });
                             }
                             Err(err) => {
+                                if is_matrix_invalid_token_error(&err) {
+                                    self.mark_custom_puppet_token_invalid(
+                                        &bridged.client_name,
+                                        &bridged.user_id,
+                                        &custom_puppet.raw_token,
+                                    )
+                                    .await;
+                                }
                                 tracing::warn!(
                                     "[MatrixUserBotClient] Custom puppet send failed in {}, falling back: {err:#}",
                                     message.chat_id
@@ -2387,6 +2452,14 @@ impl GenericClient for MatrixUserBotClient {
                                 if me.errcode == "M_DUPLICATE_ANNOTATION" {
                                     return Ok(());
                                 }
+                            }
+                            if is_matrix_invalid_token_error(&err) {
+                                self.mark_custom_puppet_token_invalid(
+                                    &reaction.client_name,
+                                    uid,
+                                    &custom_puppet.raw_token,
+                                )
+                                .await;
                             }
                             tracing::warn!(
                                 "[MatrixUserBotClient] Custom puppet reaction failed in {}, falling back: {err:#}",
